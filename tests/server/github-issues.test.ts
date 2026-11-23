@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import childProcess, { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { setProcessRunnerForTest } from '@server/bridge/github';
 import { setStorageFilePathForTest } from '@server/storage';
 import { installWebApi, type Middleware } from '@server/web-api';
 
@@ -14,7 +13,7 @@ const pat = 'synthetic-issues-test-pat';
 const loginKey = 'synthetic-viewer-login-key';
 const repo = 'fixture-owner/origin-repo';
 const endpoint = 'https://api.github.com/graphql';
-const defaultPayload = { projectId: 'project', state: 'open', labels: [] };
+const defaultPayload = { projectId: 'project', state: 'open', labels: [] as string[] };
 type PageInfo = {
   hasNextPage: boolean;
   hasPreviousPage: boolean;
@@ -41,22 +40,27 @@ async function fixture(t: TestContext) {
       if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()));
     } finally {
       setStorageFilePathForTest(null);
-      setProcessRunnerForTest(null);
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
   setStorageFilePathForTest(path.join(root, 'viewer.json'));
-  let unexpectedProcessCalls = 0;
-  setProcessRunnerForTest(async (file, args, options) => {
-    const cwd = args[0] === '-C' ? args[1] : options.cwd;
-    const subcommand = args[0] === '-C' ? args.slice(2) : args;
-    if (file === 'git' && cwd && path.dirname(path.resolve(cwd)) === root &&
-        ['remote', 'config', 'rev-parse'].includes(subcommand[0]) &&
-        /^(?:remote(?: -v| get-url origin)?|config(?: --local)?(?: --get)? remote\.origin\.url|rev-parse --(?:show-toplevel|is-inside-work-tree))$/.test(subcommand.join(' '))) {
-      return gitResult(cwd, ...subcommand);
+  const spawn = childProcess.spawn;
+  const ghCalls: string[][] = [];
+  let gitCalls = 0;
+  let ghAuthenticated = false;
+  const ghToken = 'synthetic-gh-login-token';
+  t.mock.method(childProcess, 'spawn', (file: string, args: string[], options: childProcess.SpawnOptions) => {
+    if (file === 'git') {
+      gitCalls++;
+      assert.ok(options.cwd && path.dirname(path.resolve(String(options.cwd))) === root);
+      return spawn(file, args, options);
     }
-    unexpectedProcessCalls++;
-    throw new Error('Unexpected GitHub CLI call: this fixture has a saved PAT');
+    ghCalls.push(args);
+    assert.equal(file, 'gh');
+    assert.deepEqual(args, ['auth', 'token', '--hostname', 'github.com']);
+    return spawn(process.execPath, ['-e', ghAuthenticated
+      ? `console.log(${JSON.stringify(ghToken)})`
+      : `console.error(${JSON.stringify(ghToken)}); process.exitCode = 1`], { stdio: options.stdio });
   });
 
   function gitResult(cwd: string, ...args: string[]) {
@@ -83,7 +87,9 @@ async function fixture(t: TestContext) {
     const request = new Request(input, init);
     assert.equal(request.url, endpoint, 'only the fixed GitHub GraphQL endpoint may be called');
     assert.equal(request.method, 'POST');
-    assert.equal(request.headers.get('authorization'), `Bearer ${pat}`);
+    assert.equal(request.headers.get('authorization'), `Bearer ${ghAuthenticated ? ghToken : pat}`);
+    assert.equal(request.redirect, 'error');
+    assert.ok(init?.signal instanceof AbortSignal);
     const call = await request.json() as GraphqlCall;
     calls.push(call);
     const response = responses.shift();
@@ -141,11 +147,13 @@ async function fixture(t: TestContext) {
   assert.deepEqual(saved.body, { result: { configured: true } });
 
   return {
-    project, register, ipc, calls, responses,
+    project, register, ipc, calls, responses, ghCalls,
+    gitCount: () => gitCalls,
+    setGhAuthenticated: () => { ghAuthenticated = true; },
     issues: (overrides: Partial<typeof defaultPayload & { assignee: string; direction: 'next' | 'previous'; cursor: string }> = {}) =>
       ipc(command, { ...defaultPayload, ...overrides }),
     unauthenticated: () => post('/api/ipc', { cmd: command, args: { payload: defaultPayload } }),
-    upstreamCount: () => fetchMock.mock.callCount() + unexpectedProcessCalls,
+    upstreamCount: () => fetchMock.mock.callCount() + ghCalls.length,
   };
 }
 
@@ -232,6 +240,63 @@ test('S1.2 safely rejects an unregistered project and missing/non-GitHub origins
   assert.match(errors[3], /github/i);
 });
 
+test('S1.2 rejects malformed IPC payloads and misleading origins before resolving credentials', async t => {
+  const f = await fixture(t);
+  const authInOrigin = f.project('userinfo', `https://user:${pat}@github.com/${repo}.git`);
+  const impostor = f.project('impostor', `https://github.com.example.invalid/${repo}.git`);
+  const oddPath = f.project('odd-path', 'https://github.com/unrelated/../fixture-owner/origin-repo.git');
+  await f.register(authInOrigin, impostor, oddPath);
+  const before = await f.ipc('get_viewer_storage');
+  for (const payload of [undefined, [], { ...defaultPayload, projectId: '', state: 'open' },
+    { ...defaultPayload, state: 'OPEN' }, { ...defaultPayload, labels: [''] }, { ...defaultPayload, labels: [42] },
+    { ...defaultPayload, assignee: 42 }, { ...defaultPayload, cursor: 'cursor' },
+    { ...defaultPayload, direction: 'next' }, { ...defaultPayload, cursor: 'cursor', direction: 'backward' },
+    { ...defaultPayload, token: pat }, { ...defaultPayload, projectPath: authInOrigin.path }]) {
+    const response = await f.ipc(command, payload);
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.body, { error: 'Invalid GitHub issues request' });
+  }
+  assert.equal(f.gitCount(), 0);
+  for (const { id } of [authInOrigin, impostor, oddPath]) {
+    const response = await f.issues({ projectId: id });
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.body, { error: 'Set origin to a github.com repository in the project Git configuration' });
+  }
+  assert.equal(f.upstreamCount(), 0);
+  assert.deepEqual(await f.ipc('get_viewer_storage'), before);
+});
+
+test('S1.1 uses GitHub CLI credentials for a GitHub SSH origin only when no PAT is saved', async t => {
+  const f = await fixture(t);
+  const ssh = f.project('ssh', `git@github.com:${repo}.git`);
+  await f.register(ssh);
+  const issues = [issue(8)];
+  const expected = { result: { repo, issues, pageInfo: singlePage } };
+  f.responses.push(githubPage(issues, singlePage));
+  const withPat = await f.issues({ projectId: ssh.id });
+  assert.equal(withPat.status, 200);
+  assert.deepEqual(withPat.body, expected);
+  assert.deepEqual(f.ghCalls, []);
+  assertIssueQuery(f.calls[0]);
+
+  assert.deepEqual((await f.ipc('clear_github_credential')).body, { result: { configured: false } });
+  const before = await f.ipc('get_viewer_storage');
+  const noCredential = await f.issues({ projectId: ssh.id });
+  assert.equal(noCredential.status, 200);
+  assert.deepEqual(noCredential.body, { error: 'Save a GitHub token or sign in with gh auth login --hostname github.com' });
+  assert.equal(f.calls.length, 1);
+
+  f.setGhAuthenticated();
+  f.responses.push(githubPage(issues, singlePage));
+  const withGh = await f.issues({ projectId: ssh.id });
+  assert.equal(withGh.status, 200);
+  assert.deepEqual(withGh.body, expected);
+  assert.equal(f.ghCalls.length, 2);
+  assert.equal(f.calls.length, 2);
+  assertIssueQuery(f.calls[1]);
+  assert.deepEqual(await f.ipc('get_viewer_storage'), before);
+});
+
 test('S2.1 requests bounded 25-issue pages using upstream Next and Previous cursors', async t => {
   const f = await fixture(t);
   const first = Array.from({ length: 25 }, (_, i) => issue(i + 1));
@@ -252,7 +317,7 @@ test('S2.1 requests bounded 25-issue pages using upstream Next and Previous curs
     assert.equal(f.upstreamCount(), index + 1, 'one request per displayed page, no eager fetches');
     const call = f.calls[index];
     const args = assertIssueQuery(call);
-    if ('cursor' in page.payload) assert.ok(!call.query.includes(page.payload.cursor), 'pass opaque cursors as variables');
+    if (page.payload.cursor !== undefined) assert.ok(!call.query.includes(page.payload.cursor), 'pass opaque cursors as variables');
     for (const key of ['first', 'after', 'last', 'before'] as const) {
       assert.equal(arg(args, key, call.variables) ?? null, page[key]);
     }
