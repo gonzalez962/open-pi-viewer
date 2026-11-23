@@ -93,6 +93,12 @@ In Settings, save or explicitly replace or clear a GitHub personal access token.
 
 A legacy browser copy is imported only when the backend has no token; an existing backend token wins. The browser copy is removed only after backend acknowledgement, and remains for retry on failure. This behavior applies to webserver mode; native Tauri credential handling is unchanged and has not been hardened by this change.
 
+### Browse a project's GitHub issues
+
+In the web viewer, select a registered project and choose **Tools → GitHub Issues**. The read-only dialog shows issues (not pull requests) from the project's `github.com` `origin`, independent of Kanban. Select **Open** (the default), **Closed**, or **All**. Enter comma-separated label names or a GitHub assignee login and choose **Apply filters**. Filters are combined and any applied change starts at the first page. Use **Previous** and **Next** to browse up to 25 issues per page, or open an issue directly on GitHub.
+
+The server uses the saved GitHub token or its GitHub CLI authentication. If the list cannot load, check the project's `origin`, that Issues is enabled, and that the server credential can read the repository. The Issues tool is not available in the desktop client.
+
 ### MCP arguments in web mode
 
 MCP arguments are visible to web clients and editable in the viewer. Use environment variables for secrets where the MCP server supports them; environment values, header values, and URLs remain redacted from inventory responses.

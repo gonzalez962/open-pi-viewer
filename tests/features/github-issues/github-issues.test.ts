@@ -58,6 +58,9 @@ async function withViewer(run: (page: Page) => Promise<void>, activeProject = pr
         deliverIssues(index: number, result: unknown) {
           pendingIssues[index](Response.json({ result }));
         },
+        rejectIssues(index: number, error: string) {
+          pendingIssues[index](Response.json({ error }));
+        },
       });
       // Exercise the real web shim and argument envelope, without any HTTP or native IPC.
       window.fetch = async (input, options) => {
@@ -125,10 +128,8 @@ async function deliver(page: Page, index: number, result: ReturnType<typeof issu
 test('S3.1 web Tools opens read-only GitHub Issues for the active project independently of Kanban', async () => withViewer(async page => {
   await openIssues(page);
   const request = await issueRequest(page, 0);
-  const { state } = request.payload;
-  assert.ok(['open', 'closed', 'all'].includes(state));
-  assert.deepEqual(request, { payload: { projectId: projects[1].id, labels: [], state } });
-  const result = issuePage('example/project-b', 71, 'Render a real issue row', state === 'closed' ? 'closed' : 'open');
+  assert.deepEqual(request, { payload: { projectId: projects[1].id, labels: [], state: 'open' } });
+  const result = issuePage('example/project-b', 71, 'Render a real issue row', 'open');
   await deliver(page, 0, result);
   const dialog = issuesDialog(page);
   const [issue] = result.issues;
@@ -136,9 +137,16 @@ test('S3.1 web Tools opens read-only GitHub Issues for the active project indepe
   await dialog.getByText(result.repo, { exact: false }).waitFor();
   await dialog.getByText(/\b71\b/).waitFor();
   await dialog.getByText('fixture-label', { exact: true }).waitFor();
-  assert.equal(await dialog.getByRole('link').and(dialog.locator(`a[href="${issue.url}"]`)).isVisible(), true);
+  const link = dialog.getByRole('link').and(dialog.locator(`a[href="${issue.url}"]`));
+  assert.equal(await link.isVisible(), true);
+  assert.equal(await link.getAttribute('rel'), 'noopener noreferrer');
+  assert.equal(await link.getAttribute('target'), '_blank');
+  await dialog.getByText('Open', { exact: true }).and(dialog.getByRole('listitem').getByText('Open', { exact: true })).waitFor();
   assert.equal(await page.getByRole('dialog', { name: /kanban/i }).count(), 0);
   assert.deepEqual(await page.evaluate(`window.ipcCalls.filter(({cmd}) => /kanban/.test(cmd))`), []);
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'hidden' });
+  assert.equal(await page.getByRole('button', { name: 'Tools', exact: true }).evaluate(button => button === document.activeElement), true);
 }, projects[1]));
 
 test('S3.2 changing the state filter on page two requests page one without the old cursor', async () => withViewer(async page => {
@@ -181,4 +189,65 @@ test('S3.2 a late response from the previous project does not replace the active
   assert.equal(await dialog.getByText('Active project issue', { exact: false }).isVisible(), true);
   assert.equal(await dialog.getByText('Stale project issue', { exact: false }).count(), 0);
   assert.equal(await dialog.getByText('example/project-a', { exact: false }).count(), 0);
+}));
+
+test('S2.1/S2.2/S3.2 previous uses the start cursor; labels and assignee each reset pagination', async () => withViewer(async page => {
+  await openIssues(page);
+  const dialog = issuesDialog(page);
+  const previous = dialog.getByRole('button', { name: 'Previous', exact: true });
+  const next = dialog.getByRole('button', { name: 'Next', exact: true });
+  const { payload: initial } = await issueRequest(page, 0);
+  const first = issuePage('example/project-a', 1, 'First page', 'open', true);
+  const second = issuePage(first.repo, 2, 'Second page', 'open', false, true);
+  await deliver(page, 0, first);
+  assert.equal(await previous.isDisabled(), true);
+  await next.click();
+  await issueRequest(page, 1);
+  await deliver(page, 1, second);
+  assert.equal(await next.isDisabled(), true);
+  await previous.click();
+  assert.deepEqual(await issueRequest(page, 2), { payload: { ...initial, direction: 'previous', cursor: second.pageInfo.startCursor } });
+  await deliver(page, 2, first);
+  await next.click();
+  await issueRequest(page, 3);
+  await deliver(page, 3, second);
+  await dialog.getByRole('textbox', { name: /labels/i }).fill('bug, help wanted');
+  await dialog.getByRole('button', { name: /apply filters/i }).click();
+  const withLabels = { ...initial, labels: ['bug', 'help wanted'] };
+  assert.deepEqual(await issueRequest(page, 4), { payload: withLabels });
+  await deliver(page, 4, first);
+  await next.click();
+  await issueRequest(page, 5);
+  await deliver(page, 5, second);
+  const assignee = dialog.getByRole('textbox', { name: /assignee/i });
+  await assignee.fill('octocat');
+  await assignee.press('Enter');
+  assert.deepEqual(await issueRequest(page, 6), { payload: { ...withLabels, assignee: 'octocat' } });
+  await dialog.getByRole('combobox', { name: /state/i }).selectOption('all');
+  assert.deepEqual(await issueRequest(page, 7), { payload: { ...withLabels, assignee: 'octocat', state: 'all' } });
+  await deliver(page, 7, issuePage(first.repo, 3, 'Latest filter', 'closed'));
+  await dialog.getByText('Latest filter').waitFor();
+  await deliver(page, 6, issuePage(first.repo, 4, 'Stale filter', 'open'));
+  assert.equal(await dialog.getByText('Stale filter').count(), 0);
+  assert.equal(await dialog.getByText('Latest filter').isVisible(), true);
+}));
+
+test('S1.2/S3.1 an actionable error is announced and the same request can be retried', async () => withViewer(async page => {
+  await openIssues(page);
+  const dialog = issuesDialog(page);
+  const initial = await issueRequest(page, 0);
+  const message = 'Set origin to a github.com repository in the project Git configuration';
+  await page.evaluate(message => {
+    (window as unknown as { rejectIssues(index: number, error: string): void }).rejectIssues(0, message);
+  }, message);
+  const error = dialog.getByRole('alert');
+  await error.waitFor();
+  assert.equal(await error.textContent(), message);
+  assert.equal(await dialog.getByRole('link').count(), 0);
+  await dialog.getByRole('button', { name: 'Retry', exact: true }).click();
+  assert.deepEqual(await issueRequest(page, 1), initial);
+  const result = issuePage('example/project-a', 1, 'Unused', 'open');
+  await deliver(page, 1, { ...result, issues: [] });
+  await dialog.getByRole('status').getByText('No matching issues.').waitFor();
+  assert.equal(await error.count(), 0);
 }));
