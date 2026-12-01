@@ -4,7 +4,7 @@ import {
   parseMessageBlocks,
 } from '../protocol';
 import { isMessageEmpty } from '../prompt-controls-utils';
-import { readMessageInstant, readReportedAssistantModels } from '../session';
+import { normalizeWorkingDirectory, readMessageInstant, readReportedAssistantModels } from '../session';
 import type { AuthoritativeMessage } from '../types/events';
 import type { ChatMessage, ImageContent, ToolCallBlock } from '../types/messages';
 import type { ChatSessionState } from '../types/chat-state';
@@ -16,6 +16,7 @@ export type MessagingAction =
       payload: { id: string; message: string; images?: ImageContent[] };
     }
   | { type: 'PROMPT_ACCEPTED'; payload: { id: string } }
+  | { type: 'WEB_RUNTIME_ACTIVITY'; payload: { sessionId: string; sessionFile: string; activity: 'idle' | 'busy' | 'waiting'; handledPromptId?: string } }
   | { type: 'PROMPT_REJECTED'; payload: { id: string; error: string } }
   | {
       type: 'PROMPT_QUEUED';
@@ -43,7 +44,8 @@ export type MessagingAction =
   | { type: 'ABORT_CLICKED' }
   | { type: 'ABORT_COMPLETED'; payload?: { promptId?: string | null } }
   | { type: 'CLEAR_MESSAGES' }
-  | { type: 'ADD_SYSTEM_MESSAGE'; payload: { content: string } };
+  | { type: 'ADD_SYSTEM_MESSAGE'; payload: { content: string } }
+  | { type: 'WEB_COMMAND_NOTICE'; payload: { sessionId: string; sessionFile: string; content: string } };
 
 /**
  * Insert `newMessage` before any trailing run of queued user messages, so a newly started
@@ -107,6 +109,24 @@ export function messagingReducer(
       return {
         ...state,
         statusDetail: 'Prompt accepted by Pi; streaming response...',
+      };
+    }
+
+    case 'WEB_RUNTIME_ACTIVITY': {
+      const { sessionId, sessionFile, activity, handledPromptId } = action.payload;
+      if (state.connectionStatus !== 'connected' || state.sessionId !== sessionId ||
+          !state.sessionFile || normalizeWorkingDirectory(state.sessionFile) !== normalizeWorkingDirectory(sessionFile) ||
+          (state.pendingPromptId && state.pendingPromptId !== handledPromptId)) return state;
+
+      const busy = activity !== 'idle';
+      return {
+        ...state,
+        agentActivity: busy ? 'busy' : 'idle',
+        pendingPromptId: null,
+        ...(busy ? {} : {
+          statusLabel: 'Connected',
+          statusDetail: handledPromptId ? 'Input handled by Pi' : 'Ready for next prompt',
+        }),
       };
     }
 
@@ -584,6 +604,21 @@ export function messagingReducer(
         ...state,
         messages: [],
         activeAssistantMessageId: null,
+      };
+    }
+
+    case 'WEB_COMMAND_NOTICE': {
+      const { sessionId, sessionFile, content } = action.payload;
+      if (state.connectionStatus !== 'connected' || state.sessionId !== sessionId ||
+          !state.sessionFile || normalizeWorkingDirectory(state.sessionFile) !== normalizeWorkingDirectory(sessionFile)) return state;
+      return {
+        ...state,
+        messages: [...state.messages, {
+          id: `notice-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          role: 'system',
+          content,
+          timestamp: new Date().toLocaleTimeString(),
+        }],
       };
     }
 

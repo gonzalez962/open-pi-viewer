@@ -352,6 +352,7 @@ export const App: React.FC = () => {
           hasMore: res.hasMore,
           activity: res.activity,
           activeJobs: res.activeJobs,
+          ...(isWebShim() ? { gentleMode: matched && res.sessionId && res.sessionFile ? res.gentleMode ?? null : null } : {}),
           detail:
             hydrated.length > 0
               ? `Resumed session (${hydrated.length} messages)`
@@ -2448,6 +2449,7 @@ export const App: React.FC = () => {
                   ...(preferences.speech?.sttEnabled ? ['prompt-mic-options'] : []),
                 ],
               } : undefined}
+              gentleMode={isWebShim() && isConnected ? state.gentleMode : null}
               modelInfo={effectiveModelInfo}
               speechPreferences={preferences.speech}
               onTranscription={(transcribedText) => {

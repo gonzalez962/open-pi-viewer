@@ -30,13 +30,20 @@ export function chatReducer(
   state: ChatSessionState,
   action: ChatAction
 ): ChatSessionState {
-  const next =
+  let next =
     connectionReducer(state, action) ??
     sessionsReducer(state, action) ??
     messagingReducer(state, action) ??
     toolExecutionReducer(state, action) ??
     modelsReducer(state, action) ??
     state;
+
+  // An observed mode cannot survive a runtime or session identity change.
+  const modeHydrated = action.type === 'SESSION_READY' && action.payload.gentleMode !== undefined;
+  const changedOwner = next.sessionId !== state.sessionId || next.sessionFile !== state.sessionFile;
+  if (next.gentleMode != null && (next.connectionStatus !== 'connected' || (changedOwner && !modeHydrated))) {
+    next = { ...next, gentleMode: null };
+  }
 
   if (
     action.type === 'NEW_SESSION_SUCCESS' ||

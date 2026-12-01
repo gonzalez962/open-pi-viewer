@@ -8,6 +8,11 @@ import type { ChatSessionState } from '../types/chat-state';
 import type { ModelInfo } from '../types/models';
 import type { ChatAction } from './index';
 import { sessionsReducer } from './sessions';
+import { normalizeWorkingDirectory } from '../session';
+
+function matchesSessionFile(state: ChatSessionState, sessionFile: string): boolean {
+  return Boolean(state.sessionFile && normalizeWorkingDirectory(state.sessionFile) === normalizeWorkingDirectory(sessionFile));
+}
 
 export type ConnectionAction =
   | { type: 'CONNECT_START'; payload?: { detail?: string } }
@@ -16,7 +21,7 @@ export type ConnectionAction =
       payload: { model?: ModelInfo | null; detail?: string };
     }
   | { type: 'CONNECT_FAIL'; payload: { error: string } }
-  | { type: 'DISCONNECT'; payload?: { detail?: string; sessionId?: string } }
+  | { type: 'DISCONNECT'; payload?: { detail?: string; sessionId?: string; sessionFile?: string } }
   | {
       type: 'SESSION_READY';
       payload: {
@@ -29,14 +34,17 @@ export type ConnectionAction =
         detail?: string;
         todo?: TodoSnapshot | null;
         activeJobs?: string[];
+        gentleMode?: string | null;
+        liveSnapshot?: boolean;
       };
     }
   | { type: 'SESSION_FILE_EXIT'; payload: { sessionFile: string; error?: string; detail?: string } }
+  | { type: 'WEB_GENTLE_MODE'; payload: { sessionId: string; sessionFile: string; gentleMode: string | null } }
   | { type: 'JOB_SNAPSHOT'; payload: { sessionId: string; jobs: string[] } }
   | { type: 'JOB_CHANGE'; payload: { sessionId: string; change: JobChange } }
   | { type: 'CLEAR_SESSION_JOBS'; payload: { sessionId: string } }
   | { type: 'UPDATE_TODO'; payload: { todo: TodoSnapshot } }
-  | { type: 'PROCESS_EXIT'; payload: { error?: string; sessionId?: string } }
+  | { type: 'PROCESS_EXIT'; payload: { error?: string; sessionId?: string; sessionFile?: string } }
   | { type: 'CLEAR_ERROR' }
   | { type: 'UPDATE_SUBAGENT_ACTIVITY'; payload: { tasks: SubagentTask[]; sessionFile?: string } }
   | { type: 'REPORT_SUBAGENT_TASK'; payload: { sessionId: string; sessionFile: string; report: SubagentReport } };
@@ -137,6 +145,7 @@ export function connectionReducer(
     }
 
     case 'DISCONNECT': {
+      if (action.payload?.sessionFile && (state.sessionId !== action.payload.sessionId || !matchesSessionFile(state, action.payload.sessionFile))) return state;
       return {
         ...state,
         connectionStatus: 'disconnected',
@@ -162,6 +171,8 @@ export function connectionReducer(
     case 'SESSION_READY': {
       const sessionId = action.payload.sessionId ?? state.sessionId;
       const sessionFile = action.payload.sessionFile ?? state.sessionFile;
+      if (action.payload.liveSnapshot && (!action.payload.sessionId || action.payload.sessionId !== state.sessionId ||
+          !action.payload.sessionFile || !matchesSessionFile(state, action.payload.sessionFile))) return state;
       const isNewSession = Boolean(
         (state.sessionId && sessionId !== state.sessionId) ||
         (state.sessionFile && sessionFile !== state.sessionFile)
@@ -177,6 +188,7 @@ export function connectionReducer(
         agentActivity: action.payload.activity === 'busy' || action.payload.activity === 'waiting' ? 'busy' : 'idle',
         sessionId,
         sessionFile,
+        ...(action.payload.gentleMode !== undefined ? { gentleMode: action.payload.gentleMode } : {}),
         messages: action.payload.messages,
         // A ready snapshot supersedes earlier concrete reports for its owner;
         // subsequent live events use the same fold and can replace them again.
@@ -200,7 +212,15 @@ export function connectionReducer(
       return reports === state.subagentReportsBySession ? next : { ...next, subagentReportsBySession: reports };
     }
 
+    case 'WEB_GENTLE_MODE': {
+      const { sessionId, sessionFile, gentleMode } = action.payload;
+      if (state.connectionStatus !== 'connected' || state.sessionId !== sessionId ||
+          !matchesSessionFile(state, sessionFile) || state.gentleMode === gentleMode) return state;
+      return { ...state, gentleMode };
+    }
+
     case 'PROCESS_EXIT': {
+      if (action.payload?.sessionFile && (state.sessionId !== action.payload.sessionId || !matchesSessionFile(state, action.payload.sessionFile))) return state;
       return {
         ...state,
         connectionStatus: action.payload?.error ? 'error' : 'disconnected',

@@ -18,12 +18,13 @@ class FakePi extends EventEmitter {
   commands: any[] = [];
   messages: any[] = [];
   busy = false;
+  autoReplyToPrompts = true;
   constructor(public file: string, public cwd: string) {
     super();
     this.stdin.on('data', (chunk) => {
       const command = JSON.parse(chunk.toString());
       this.commands.push(command);
-      if (command.type === 'extension_ui_response') return;
+      if (command.type === 'extension_ui_response' || (command.type === 'prompt' && !this.autoReplyToPrompts)) return;
       const data = command.type === 'get_state'
         ? { sessionId: path.basename(file), sessionFile: file, isStreaming: this.busy, model: null }
         : command.type === 'get_messages' ? { messages: this.messages } : {};
@@ -58,6 +59,43 @@ function fixture(t: any) {
   const connect = (sessionFile: string) => handleIpcCommand('connect', { payload: { workingDirectory: root, sessionFile } });
   return { root, children, file, connect };
 }
+
+test('S1–S2 projects owned Pi notify and Gentle setStatus without replaying notices', async (t) => {
+  const f = fixture(t);
+  const a = f.file('command-output');
+  const b = f.file('other-output');
+  await getOrCreatePiRpc(f.root, a);
+  await getOrCreatePiRpc(f.root, b);
+  const child = f.children[0];
+  const owner = { cwd: f.root, sessionFile: a, sessionId: path.basename(a) };
+  const events: any[] = [];
+  const stream = { write: (chunk: string) => { events.push(JSON.parse(chunk.slice(6).trim()).payload); } } as any;
+  addSseClient(stream);
+  t.after(() => removeSseClient(stream));
+
+  const notify = { type: 'extension_ui_request', id: 'notice', method: 'notify', message: '**Example** <literal>\n  indented', notifyType: 'info' };
+  const status = { type: 'extension_ui_request', method: 'setStatus', statusKey: 'gentle:mode' };
+  const live = (sessionFile: string) => handleIpcCommand('connect', { payload: { workingDirectory: f.root, sessionFile, liveOnly: true } });
+  const before = child.commands.length;
+  child.event({ ...notify, cwd: '/unrelated' });
+  child.event({ ...status, statusText: 'SUPER YOLO', cwd: '/unrelated' });
+  child.event({ ...status, statusKey: 'other-extension', statusText: 'unrelated status' });
+  assert.deepEqual(child.commands.slice(before), [], 'fire-and-forget frames never elicit a Pi command');
+  const known = await live(a);
+  const unrelated = await live(b);
+  child.event(status); // Pi omits statusText when clearing the key.
+  const cleared = await live(a);
+
+  assert.deepEqual(events.filter(event => event.method === 'notify'), [{ ...notify, ...owner }]);
+  assert.deepEqual(events.filter(event => event.type === 'web_gentle_mode'), [
+    { type: 'web_gentle_mode', ...owner, gentleMode: 'SUPER YOLO' },
+    { type: 'web_gentle_mode', ...owner, gentleMode: null },
+  ]);
+  assert.deepEqual([known.gentleMode, unrelated.gentleMode, cleared.gentleMode], ['SUPER YOLO', null, null]);
+  assert.deepEqual(known.messages, []);
+  assert.deepEqual(known.pendingExtensionPrompts, []);
+  assert.deepEqual(known.activity, 'idle');
+});
 
 test('S1.1 web prompt stays in selected project during background reattachment', async (t) => {
   const f = fixture(t);
@@ -217,7 +255,221 @@ test('pending prompts survive reconnect and cannot be answered by another sessio
   await handleIpcCommand('send_extension_ui_response', { payload: { id: 'approve', sessionFile: a, confirmed: true } });
   assert.equal(f.children[0].commands[f.children[0].commands.length - 1].type, 'extension_ui_response');
   await assert.rejects(handleIpcCommand('send_extension_ui_response', { payload: { id: 'approve', sessionFile: a, confirmed: true } }), /pending|request/i);
-  assert.deepEqual((await f.connect(a)).pendingExtensionPrompts, []);
+  const answered = await f.connect(a);
+  assert.deepEqual(answered.pendingExtensionPrompts, []);
+  assert.equal(answered.activity, 'idle');
+});
+
+test('web command replies S1.2: a same-ID select stays answerable while only the response acknowledges the prompt', async (t) => {
+  const f = fixture(t);
+  const file = f.file('origin');
+  const other = f.file('other');
+  await getOrCreatePiRpc(f.root, file);
+  await getOrCreatePiRpc(f.root, other);
+  const [child, otherChild] = f.children;
+  child.autoReplyToPrompts = false;
+  const events: any[] = [];
+  const stream = { write: (chunk: string) => { events.push(JSON.parse(chunk.slice(6).trim())); } } as any;
+  addSseClient(stream);
+  t.after(() => removeSseClient(stream));
+
+  const id = 'shared-id';
+  let acknowledged = false;
+  const promptSent = new Promise<void>(resolve => child.stdin.once('data', () => resolve()));
+  const prompt = handleIpcCommand('send_prompt', { payload: { id, message: 'Show a choice', cwd: f.root, sessionFile: file } })
+    .then(result => { acknowledged = true; return result; });
+  await promptSent;
+
+  const label = 'Second option — unchanged';
+  const request = { type: 'extension_ui_request', id, method: 'select', options: ['First option', label] };
+  const ownedRequest = { ...request, cwd: f.root, sessionFile: file, sessionId: path.basename(file) };
+  child.event(request);
+  const otherReplyBaseline = otherChild.commands.filter(command => command.type === 'extension_ui_response');
+  const snapshot = await f.connect(file);
+  await f.connect(other);
+  const visibleRequest = events.find(event => event.event === 'pi://event' && event.payload.id === id)?.payload;
+  const answer = await handleIpcCommand('send_extension_ui_response', {
+    payload: { id, method: 'select', value: label, cwd: f.root, sessionFile: file },
+  }).catch((error: Error) => error.message);
+  const acknowledgedBeforeResponse = acknowledged;
+  child.event({ type: 'response', id, command: 'prompt', success: true });
+  assert.deepEqual(await prompt, { id });
+
+  assert.deepEqual({
+    acknowledgedBeforeResponse,
+    visibleRequest,
+    activity: snapshot.activity,
+    pendingExtensionPrompts: snapshot.pendingExtensionPrompts,
+    answer,
+    originReplies: child.commands.filter(command => command.type === 'extension_ui_response'),
+    otherReplies: otherChild.commands.filter(command => command.type === 'extension_ui_response'),
+  }, {
+    acknowledgedBeforeResponse: false,
+    visibleRequest: ownedRequest,
+    activity: 'waiting',
+    pendingExtensionPrompts: [ownedRequest],
+    answer: { id, success: true },
+    originReplies: [{ type: 'extension_ui_response', id, value: label }],
+    otherReplies: otherReplyBaseline,
+  });
+  assert.deepEqual((await f.connect(file)).pendingExtensionPrompts, []);
+});
+
+test('web slash menu releases live and reattached composer state only on a handled prompt ACK', async (t) => {
+  const f = fixture(t);
+  const file = f.file('command-menu');
+  const sessionId = path.basename(file);
+  await getOrCreatePiRpc(f.root, file);
+  const child = f.children[0];
+  child.autoReplyToPrompts = false;
+  const events: any[] = [];
+  const stream = { write: (chunk: string) => events.push(JSON.parse(chunk.slice(6).trim()).payload) } as any;
+  addSseClient(stream);
+  t.after(() => removeSseClient(stream));
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const id = 'menu-command';
+  const sent = new Promise<void>(resolve => child.stdin.once('data', () => resolve()));
+  const result = handleIpcCommand('send_prompt', { payload: { id, message: '/menu', cwd: f.root, sessionFile: file } })
+    .catch((error: Error) => ({ error: error.message }));
+  await sent;
+  child.event({ type: 'extension_ui_request', id: 'menu-choice', method: 'select', options: ['Open'] });
+  assert.equal((await f.connect(file)).activity, 'waiting');
+  // Explicitly outlast the normal RPC timeout while the menu is still open.
+  t.mock.timers.tick(16_000);
+  assert.deepEqual(await handleIpcCommand('send_extension_ui_response', {
+    payload: { id: 'menu-choice', sessionFile: file, cwd: f.root, value: 'Open' },
+  }), { id: 'menu-choice', success: true });
+  assert.equal((await f.connect(file)).activity, 'busy', 'writing the dialog answer does not finish the command');
+  assert.equal(events.filter(event => event.type === 'web_runtime_activity').at(-1)?.activity, 'busy');
+  child.event({ type: 'response', command: 'get_state', id, success: true, data: { disposition: 'handled' } });
+  assert.equal((await f.connect(file)).activity, 'busy', 'an unrelated response must not acknowledge this command');
+  child.event({ type: 'response', command: 'prompt', id, success: true, data: { disposition: 'handled' } });
+  const reply = await result;
+  const snapshot = await f.connect(file);
+  assert.equal(snapshot.activity, 'idle');
+  assert.deepEqual(snapshot.pendingExtensionPrompts, []);
+  assert.deepEqual(reply, { id, handled: true });
+  assert.equal(events.filter(event => event.type === 'session_status_changed').at(-1)?.status, 'completed');
+  assert.deepEqual(events.filter(event => event.type === 'web_runtime_activity').at(-1), {
+    type: 'web_runtime_activity', cwd: f.root, sessionFile: file, sessionId, activity: 'idle', handledPromptId: id,
+  });
+  assert.equal(events.some(event => event.type === 'agent_settled'), false);
+  assert.deepEqual(child.commands.filter(command => command.type === 'extension_ui_response'), [
+    { type: 'extension_ui_response', id: 'menu-choice', value: 'Open' },
+  ]);
+  assert.equal(f.children.length, 1);
+  assert.equal(child.exitCode, null);
+});
+
+test('web timed dialog expires locally and does not suspend the next prompt deadline', async (t) => {
+  const f = fixture(t);
+  const file = f.file('timed-menu');
+  await getOrCreatePiRpc(f.root, file);
+  const child = f.children[0];
+  child.autoReplyToPrompts = false;
+  const events: any[] = [];
+  const stream = { write: (chunk: string) => events.push(JSON.parse(chunk.slice(6).trim()).payload) } as any;
+  addSseClient(stream);
+  t.after(() => removeSseClient(stream));
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const submit = async (id: string, message: string) => {
+    const sent = new Promise<void>(resolve => child.stdin.once('data', () => resolve()));
+    const result = handleIpcCommand('send_prompt', { payload: { id, message, sessionFile: file } })
+      .catch((error: Error) => ({ error: error.message }));
+    await sent;
+    return { result };
+  };
+  const { result } = await submit('menu', '/menu');
+  child.event({ type: 'extension_ui_request', id: 'timed-choice', method: 'select', options: ['Open'], timeout: 100 });
+  t.mock.timers.tick(99);
+  const waiting = await f.connect(file);
+  assert.equal(waiting.activity, 'waiting');
+  assert.equal(waiting.pendingExtensionPrompts[0].timeout, 1);
+  t.mock.timers.tick(1);
+  assert.deepEqual(events.filter(event => event.type === 'web_extension_ui_expired'), [{
+    type: 'web_extension_ui_expired', id: 'timed-choice', cwd: f.root, sessionFile: file, sessionId: path.basename(file),
+  }]);
+  child.event({ type: 'response', command: 'prompt', id: 'menu', success: true, data: { disposition: 'handled' } });
+  assert.deepEqual(await result, { id: 'menu', handled: true });
+  const snapshot = await f.connect(file);
+  assert.deepEqual({ activity: snapshot.activity, pending: snapshot.pendingExtensionPrompts }, { activity: 'idle', pending: [] });
+  await assert.rejects(handleIpcCommand('send_extension_ui_response', { payload: { id: 'timed-choice', sessionFile: file, value: 'Open' } }), /No pending extension UI request/);
+  assert.deepEqual(child.commands.filter(command => command.type === 'extension_ui_response'), []);
+  const next = await submit('next', 'next prompt');
+  t.mock.timers.tick(15_000);
+  assert.deepEqual(await next.result, { error: 'Timeout waiting for response to prompt (15000ms)' });
+});
+
+test('web prompt ACK and complete agent turn in one stdout chunk leave the project completed', async (t) => {
+  const f = fixture(t);
+  const file = f.file('quick-turn');
+  await getOrCreatePiRpc(f.root, file);
+  const child = f.children[0];
+  child.autoReplyToPrompts = false;
+  const statuses: string[] = [];
+  const stream = { write: (chunk: string) => {
+    const event = JSON.parse(chunk.slice(6).trim()).payload;
+    if (event.type === 'session_status_changed') statuses.push(event.status);
+  } } as any;
+  addSseClient(stream);
+  t.after(() => removeSseClient(stream));
+  const id = 'quick';
+  const sent = new Promise<void>(resolve => child.stdin.once('data', () => resolve()));
+  const result = handleIpcCommand('send_prompt', { payload: { id, message: 'Hello', sessionFile: file } });
+  await sent;
+  child.stdout.write([
+    { type: 'response', command: 'prompt', id, success: true, data: { disposition: 'started' } },
+    { type: 'agent_start' }, { type: 'agent_end' },
+  ].map(frame => JSON.stringify(frame) + '\n').join(''));
+  assert.deepEqual(await result, { id });
+  assert.equal((await f.connect(file)).activity, 'idle');
+  assert.equal(statuses.at(-1), 'completed');
+});
+
+test('web handled ACK leaves later dialog requests and real agent activity intact', async (t) => {
+  const f = fixture(t);
+  const file = f.file('concurrent-command');
+  await getOrCreatePiRpc(f.root, file);
+  const child = f.children[0];
+  child.autoReplyToPrompts = false;
+  const id = 'command';
+  const sent = new Promise<void>(resolve => child.stdin.once('data', () => resolve()));
+  const result = handleIpcCommand('send_prompt', { payload: { id, message: '/menu', sessionFile: file } });
+  await sent;
+  child.event({ type: 'agent_start' });
+  child.event({ type: 'extension_ui_request', id: 'other', method: 'confirm' });
+  child.event({ type: 'response', command: 'prompt', id, success: true, data: { disposition: 'handled' } });
+  assert.deepEqual(await result, { id, handled: true });
+  const waiting = await f.connect(file);
+  assert.equal(waiting.activity, 'waiting');
+  assert.deepEqual(waiting.pendingExtensionPrompts.map((request: { id: string }) => request.id), ['other']);
+  await handleIpcCommand('send_extension_ui_response', { payload: { id: 'other', sessionFile: file, confirmed: true } });
+  assert.equal((await f.connect(file)).activity, 'busy');
+  child.event({ type: 'agent_end' });
+  assert.equal((await f.connect(file)).activity, 'idle');
+});
+
+test('web dialog answer resumes a genuine run until agent events settle it', async (t) => {
+  const f = fixture(t);
+  const file = f.file('real-turn');
+  await getOrCreatePiRpc(f.root, file);
+  const child = f.children[0];
+  const statuses: string[] = [];
+  const stream = { write: (chunk: string) => {
+    const event = JSON.parse(chunk.slice(6).trim()).payload;
+    if (event.type === 'session_status_changed') statuses.push(event.status);
+  } } as any;
+  addSseClient(stream);
+  t.after(() => removeSseClient(stream));
+  child.event({ type: 'agent_start' });
+  child.event({ type: 'extension_ui_request', id: 'agent-question', method: 'confirm' });
+  assert.equal((await f.connect(file)).activity, 'waiting');
+  await handleIpcCommand('send_extension_ui_response', { payload: { id: 'agent-question', sessionFile: file, confirmed: true } });
+  assert.equal((await f.connect(file)).activity, 'busy');
+  child.event({ type: 'agent_end' });
+  assert.equal((await f.connect(file)).activity, 'idle');
+  assert.deepEqual(statuses, ['working', 'waiting', 'working', 'completed']);
 });
 
 test('explicit session answers do not depend on the globally active project', async (t) => {

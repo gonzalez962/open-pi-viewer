@@ -415,10 +415,9 @@ export function usePromptState({
       if (!res?.id) {
         throw new Error('Backend response missing required request ID');
       }
-      // Accepting a steering prompt must not disturb the in-flight prompt's state
-      // (pendingPromptId keeps tracking the running turn), so only an idle send dispatches
-      // PROMPT_ACCEPTED here.
-      if (!queuing) {
+      // An RPC-handled submission is reconciled by its session-scoped activity event,
+      // not by the streaming acceptance action. Steers leave the running turn alone.
+      if (!queuing && res.handled !== true) {
         dispatch({
           type: 'PROMPT_ACCEPTED',
           payload: { id: res.id },

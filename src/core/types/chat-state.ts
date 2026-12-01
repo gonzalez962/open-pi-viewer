@@ -26,6 +26,7 @@ export interface ChatSessionState {
   lastError: string | null;
   sessionId: string | null;
   sessionFile: string | null;
+  gentleMode?: string | null;
   isHydrated: boolean;
   isResetting: boolean;
   sessions: SessionSummary[];

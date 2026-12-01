@@ -4,6 +4,7 @@ import {
   type BridgeEventListeners,
   type BridgeStatusPayload,
 } from '@infra/bridge';
+import { isWebShim } from '@infra/web-oauth-access';
 import {
   notifyAppEvent,
   type NotifyAppEventParams,
@@ -80,6 +81,10 @@ interface QuestionTool {
   args: unknown;
 }
 
+function dialogRequestKey(cwd: string | undefined, owner: string | null | undefined, id: string): string {
+  return `${normalizeWorkingDirectory(cwd ?? '')}\0${owner ?? ''}\0${id}`;
+}
+
 interface PendingDialogRequest {
   id: string;
   cwd?: string;
@@ -108,6 +113,7 @@ export class SessionEventController {
   ) => Promise<SendExtensionUiResponseResult>;
   private readonly notifyAppEventFn: (params: NotifyAppEventParams) => void;
   private readonly pendingDialogRequests = new Map<string, PendingDialogRequest>();
+  private readonly expiredWebDialogs = new Set<string>();
   private readonly questionTools: QuestionTool[] = [];
   private readonly outcomeTracker = new AgentOutcomeTracker();
   private readonly turnDurations = new TurnDurationTracker();
@@ -238,7 +244,27 @@ export class SessionEventController {
     if (jobChange && jobSessionId) {
       this.options.dispatch({ type: 'JOB_CHANGE', payload: { sessionId: jobSessionId, change: jobChange }, targetProjectId });
     }
+    const web = isWebShim();
+    if (eventType === 'web_gentle_mode' || (web && eventType === 'extension_ui_request' && event.method === 'notify')) {
+      if (!web || !targetProjectId || typeof event.cwd !== 'string' || !event.cwd.trim() ||
+          typeof event.sessionId !== 'string' || !event.sessionId.trim() ||
+          typeof event.sessionFile !== 'string' || !event.sessionFile.trim()) return;
+      const owner = { sessionId: event.sessionId, sessionFile: event.sessionFile };
+      if (eventType === 'web_gentle_mode') {
+        if (event.gentleMode === null || (typeof event.gentleMode === 'string' && event.gentleMode.trim())) {
+          this.options.dispatch({ type: 'WEB_GENTLE_MODE', targetProjectId, payload: { ...owner, gentleMode: event.gentleMode } });
+        }
+      } else if (typeof event.message === 'string' && event.message.trim()) {
+        // Suppress the exact routine info notice, not warnings or unclassified output.
+        if (event.notifyType === 'info' && /^Skill registry refreshed \([0-9]+ skills\)$/.test(event.message)) return;
+        this.options.dispatch({ type: 'WEB_COMMAND_NOTICE', targetProjectId, payload: { ...owner, content: event.message } });
+      }
+      return;
+    }
     if (eventType === 'runtime_snapshot') {
+      if (web && (!targetProjectId || typeof event.cwd !== 'string' || !event.cwd.trim() ||
+          typeof event.sessionId !== 'string' || !event.sessionId.trim() ||
+          typeof event.sessionFile !== 'string' || !event.sessionFile.trim())) return;
       this.turnDurations.reset(turnOwner(event.cwd, event.sessionId, event.sessionFile));
       const selected = targetProjectId && this.options.getProjectSessionId
         ? this.options.getProjectSessionId(targetProjectId) : this.options.getCurrentSessionId();
@@ -262,6 +288,10 @@ export class SessionEventController {
           todo: parseTodo(event.todo) ?? todoFromHistory(event.messages as unknown[] ?? []),
           activity: event.activity as 'idle' | 'busy' | 'waiting',
           activeJobs: Array.isArray(event.activeJobs) ? event.activeJobs as string[] : undefined,
+          ...(web ? {
+            liveSnapshot: true,
+            gentleMode: typeof event.gentleMode === 'string' && event.gentleMode.trim() ? event.gentleMode : null,
+          } : {}),
           hasMore: Boolean(event.hasMore),
         },
       });
@@ -298,6 +328,31 @@ export class SessionEventController {
             status: payload.status,
           },
           targetProjectId,
+        });
+      }
+      return;
+    }
+
+    if (eventType === 'web_extension_ui_expired') {
+      if (typeof event.id === 'string' && typeof event.cwd === 'string' && eventSessionFile) {
+        const key = dialogRequestKey(event.cwd, eventSessionFile, event.id.trim());
+        this.pendingDialogRequests.delete(key);
+        this.rememberExpiredWebDialog(key);
+      }
+      return;
+    }
+
+    if (eventType === 'web_runtime_activity') {
+      const { activity, handledPromptId } = event;
+      if (eventSessionId?.trim() && eventSessionId === currentSessionId && eventSessionFile?.trim() &&
+          typeof event.cwd === 'string' && event.cwd.trim() &&
+          (this.options.resolveTargetProjectId ? targetProjectId :
+            normalizeWorkingDirectory(event.cwd) === normalizeWorkingDirectory(this.options.getCurrentConfig().workingDirectory)) &&
+          (activity === 'idle' || activity === 'busy' || activity === 'waiting')) {
+        this.options.dispatch({
+          type: 'WEB_RUNTIME_ACTIVITY', targetProjectId,
+          payload: { sessionId: eventSessionId, sessionFile: eventSessionFile, activity,
+            handledPromptId: typeof handledPromptId === 'string' ? handledPromptId : undefined },
         });
       }
       return;
@@ -510,6 +565,8 @@ export class SessionEventController {
       this.completions.clear({ type: 'disconnect', cwd: status.cwd ?? this.options.getCurrentConfig().workingDirectory, sessionId: status.sessionId, sessionFile: status.sessionFile });
     }
     const targetProjectId = this.resolveTargetProjectId(status.cwd ?? undefined);
+    const webScoped = isWebShim() && Boolean(status.sessionFile);
+    if (webScoped && (!status.cwd || !targetProjectId)) return;
     if (status.state === 'error') {
       const key = JSON.stringify([targetProjectId ?? '', status.sessionId ?? '']);
       this.emitAttention(targetProjectId, status.sessionId ?? undefined, key, 'error', `status:${status.detail ?? ''}`);
@@ -543,14 +600,14 @@ export class SessionEventController {
       this.cancelPendingDialogRequests(status.cwd ?? undefined);
       this.options.dispatch({
         type: 'DISCONNECT',
-        payload: { detail: status.detail, sessionId: status.sessionId ?? undefined },
+        payload: { detail: status.detail, sessionId: status.sessionId ?? undefined, ...(webScoped && status.sessionFile ? { sessionFile: status.sessionFile } : {}) },
         targetProjectId,
       });
     } else if (status.state === 'error') {
       this.cancelPendingDialogRequests(status.cwd ?? undefined);
       this.options.dispatch({
         type: 'PROCESS_EXIT',
-        payload: { error: status.detail, sessionId: status.sessionId ?? undefined },
+        payload: { error: status.detail, sessionId: status.sessionId ?? undefined, ...(webScoped && status.sessionFile ? { sessionFile: status.sessionFile } : {}) },
         targetProjectId,
       });
     }
@@ -618,8 +675,13 @@ export class SessionEventController {
   /**
    * Handle an interactive extension UI dialog request (select, input, confirm).
    * Prompts the user through the dialog adapter and sends the response back to Pi RPC.
-   * If any failure occurs, safely attempts cancellation so Pi is not left blocked.
+   * Adapter failures can trigger best-effort cancellation; failed web submissions are never replayed.
    */
+  private rememberExpiredWebDialog(key: string) {
+    this.expiredWebDialogs.add(key);
+    if (this.expiredWebDialogs.size > 256) this.expiredWebDialogs.delete(this.expiredWebDialogs.values().next().value!);
+  }
+
   public async handleExtensionUiRequest(request: ExtensionUiRequest): Promise<void> {
     const id = typeof request.id === 'string' ? request.id.trim() : '';
     if (!id) {
@@ -639,13 +701,24 @@ export class SessionEventController {
     const descriptions = this.descriptionsFor(request);
     const { optionDescriptions: _untrustedDescriptions, ...trustedRequest } = request;
     const dialogRequest = { ...trustedRequest, cwd: originCwd, sessionId: originSessionId, ...(descriptions ? { optionDescriptions: descriptions } : {}) };
-    const normCwd = reqCwd ? normalizeWorkingDirectory(reqCwd) : '';
-    const key = `${normCwd}\0${request.sessionId ?? request.sessionFile ?? ""}\0${id}`;
+    const web = isWebShim();
+    const requestFile = typeof request.sessionFile === 'string' ? request.sessionFile : undefined;
+    const requestSessionId = typeof request.sessionId === 'string' ? request.sessionId : undefined;
+    const owner = web ? requestFile ?? requestSessionId : requestSessionId ?? requestFile;
+    const key = dialogRequestKey(reqCwd, owner, id);
+    const deadline = web && typeof request.timeout === 'number' && Number.isFinite(request.timeout) && request.timeout > 0
+      ? Date.now() + request.timeout : undefined;
+    const expired = () => {
+      if (deadline === undefined || Date.now() < deadline) return false;
+      this.pendingDialogRequests.delete(key);
+      this.rememberExpiredWebDialog(key);
+      return true;
+    };
 
-    if (this.pendingDialogRequests.has(key)) {
+    if (this.expiredWebDialogs.has(key) || this.pendingDialogRequests.has(key)) {
       return;
     }
-    this.pendingDialogRequests.set(key, { id, cwd: reqCwd, method: request.method, sessionFile: request.sessionFile as string | undefined });
+    this.pendingDialogRequests.set(key, { id, cwd: reqCwd, method: request.method, sessionFile: requestFile });
 
     try {
       let responsePayload: ExtensionUiResponsePayload;
@@ -711,18 +784,28 @@ export class SessionEventController {
       }
 
       // Check if session was disconnected while dialog was awaiting user input
-      if (!this.pendingDialogRequests.has(key)) {
+      if (!this.pendingDialogRequests.has(key) || expired()) {
         return;
       }
       this.pendingDialogRequests.delete(key);
-      await this.sendExtensionUiResponseFn({
-        ...responsePayload,
-        ...(typeof request.sessionFile === 'string' ? { sessionFile: request.sessionFile } : {}),
-      });
+      const payload = { ...responsePayload, ...(requestFile !== undefined ? { sessionFile: requestFile } : {}) };
+      if (web) {
+        try {
+          // Never let an unowned web reply fall back to whichever session is active.
+          if (requestFile?.trim() && (await this.sendExtensionUiResponseFn(payload)).success) return;
+        } catch {
+          // Report the rejection below without sending a replacement reply.
+        }
+        this.options.dispatch({
+          type: 'ADD_SYSTEM_MESSAGE',
+          payload: { content: 'Could not send the extension dialog reply to the originating Pi session.' },
+        });
+      } else {
+        await this.sendExtensionUiResponseFn(payload);
+      }
     } catch {
-      // Async failure occurred during dialog interaction or response dispatch:
-      // Ensure async failures do not silently leave Pi blocked—attempt cancellation on failure
-      if (this.pendingDialogRequests.has(key)) {
+      // Only a request still awaiting dialog interaction can be cancelled here.
+      if (this.pendingDialogRequests.has(key) && !expired()) {
         this.pendingDialogRequests.delete(key);
         try {
           await this.sendExtensionUiResponseFn({

@@ -10,7 +10,7 @@ import {
 } from '@features/chat/session-events';
 import { executeAutoStart } from '@features/chat/hooks/useSessionEvents';
 import { ScopedExtensionUiDialogs } from '@features/chat/hooks/useExtensionUiDialog';
-import type { ChatAction } from '@core/reducer';
+import { chatReducer, INITIAL_STATE, type ChatAction } from '@core/reducer';
 import type { ConnectConfig } from '@core/types/connection';
 import type { DiscoveredEnvironment } from '@infra/bridge';
 import type {
@@ -31,6 +31,58 @@ import type { ExtensionUiDialogAdapter } from '@core/protocol';
  * `handleEventDispatch` (odd/tasks/architecture-restructure.md, T5d) that has no prior
  * coverage anywhere.
  */
+
+test('web handled command updates only the owner’s live composer without an agent completion', () => {
+  let state = chatReducer(INITIAL_STATE, { type: 'SESSION_READY', payload: {
+    sessionId: 'origin', sessionFile: '/repo/origin.jsonl', messages: [],
+  } });
+  state = chatReducer(state, { type: 'PROMPT_SUBMIT', payload: { id: 'menu', message: '/menu' } });
+  const actions: ChatAction[] = [];
+  const notifications: unknown[] = [];
+  const controller = new SessionEventController({
+    getCurrentConfig: () => ({ nodePath: 'node', piEntrypoint: 'pi.js', workingDirectory: '/repo' }),
+    getCurrentSessionId: () => 'origin',
+    resolveTargetProjectId: cwd => cwd === '/repo' ? 'owner' : undefined,
+    getProjectSessionId: () => 'origin',
+    dispatch: action => { actions.push(action); state = chatReducer(state, action); },
+    notifyAppEventFn: notification => notifications.push(notification),
+  });
+  const event = { type: 'web_runtime_activity', cwd: '/repo', sessionId: 'origin',
+    sessionFile: '/repo/origin.jsonl', activity: 'idle', handledPromptId: 'menu' };
+  controller.handleEvent({ ...event, sessionId: 'sibling', sessionFile: '/repo/sibling.jsonl' });
+  controller.handleEvent({ ...event, cwd: '/unregistered' });
+  controller.handleEvent({ ...event, sessionFile: '/repo/sibling.jsonl' });
+  controller.handleEvent({ ...event, handledPromptId: 'stale' });
+  assert.equal(state.pendingPromptId, 'menu');
+  assert.equal(state.agentActivity, 'busy');
+  controller.handleEvent(event);
+  assert.equal(state.agentActivity, 'idle');
+  assert.equal(state.pendingPromptId, null);
+  assert.equal(state.statusLabel, 'Connected');
+  assert.deepEqual(state.messages.map(message => message.content), ['/menu']);
+  assert.equal(actions.some(shouldRefreshWorkspaceOnEvent), false);
+  assert.deepEqual(notifications, []);
+});
+
+test('web reattached composer leaves waiting when its standalone dialog is no longer pending', () => {
+  let state = chatReducer(INITIAL_STATE, { type: 'SESSION_READY', payload: {
+    sessionId: 'origin', sessionFile: '/repo/origin.jsonl', activity: 'waiting', messages: [],
+  } });
+  const controller = new SessionEventController({
+    getCurrentConfig: () => ({ nodePath: 'node', piEntrypoint: 'pi.js', workingDirectory: '/repo' }),
+    getCurrentSessionId: () => 'origin',
+    dispatch: action => { state = chatReducer(state, action); },
+  });
+  const activity = { type: 'web_runtime_activity', cwd: '/repo', sessionId: 'origin',
+    sessionFile: '/repo/origin.jsonl', activity: 'idle' };
+  assert.equal(state.agentActivity, 'busy');
+  controller.handleEvent(activity);
+  assert.equal(state.agentActivity, 'idle');
+  state = chatReducer(state, { type: 'PROMPT_SUBMIT', payload: { id: 'next', message: 'Still working' } });
+  controller.handleEvent(activity);
+  assert.equal(state.agentActivity, 'busy');
+  assert.equal(state.pendingPromptId, 'next');
+});
 
 test('S1.1: legacy request captures its project and session before switching and responds to its origin', async () => {
   let cwd = '/a';
@@ -71,6 +123,91 @@ test('S1.2: snapshot restoration retains session identity and response owner', a
   await new Promise(resolve => setTimeout(resolve, 0));
   assert.deepStrictEqual(responses, [{ id: 'restored', method: 'input', value: 'value', cwd: '/repo', sessionFile: '/repo/s.jsonl' }]);
 });
+
+test('web timed dialog ignores stale restore and sends nothing when the local queue expires', async (t) => {
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { __TAURI_INTERNALS__: { __isWebIpc: true } } });
+  t.after(() => {
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+  });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const origin = { cwd: '/repo', sessionId: 'one', sessionFile: '/repo/one.jsonl' };
+  const router = new ScopedExtensionUiDialogs();
+  const responses: ExtensionUiResponsePayload[] = [];
+  const controller = new SessionEventController({
+    getCurrentConfig: () => ({ nodePath: 'node', piEntrypoint: 'pi.js', workingDirectory: origin.cwd }),
+    getCurrentSessionId: () => origin.sessionId,
+    dispatch: () => {}, dialogAdapter: router.asAdapter(),
+    sendExtensionUiResponseFn: async payload => { responses.push(payload); return { id: payload.id, success: true }; },
+  });
+  const request: ExtensionUiRequest = { type: 'extension_ui_request', ...origin, id: 'timed', method: 'select', options: ['Open'], timeout: 100 };
+  const queue = router.forOwner(origin);
+  const pending = controller.handleExtensionUiRequest(request);
+  assert.ok(queue.getActiveDialog());
+  t.mock.timers.tick(100);
+  await pending;
+  assert.equal(queue.getActiveDialog(), null);
+  controller.handleEvent({ type: 'web_extension_ui_expired', ...origin, id: request.id });
+  void controller.handleExtensionUiRequest(request);
+  assert.equal(queue.getActiveDialog(), null);
+  assert.deepEqual(responses, []);
+});
+
+for (const transport of ['web', 'native'] as const) {
+  test(
+    transport === 'web'
+      ? 'web command replies S1.1: rejected select is visible without replay after switching sessions'
+      : 'web command replies preserve native select rejection behavior',
+    async (t) => {
+      const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+      Object.defineProperty(globalThis, 'window', {
+        configurable: true,
+        value: { __TAURI_INTERNALS__: { __isWebIpc: transport === 'web' } },
+      });
+      t.after(() => {
+        if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
+        else Reflect.deleteProperty(globalThis, 'window');
+      });
+
+      const origin = { cwd: '/origin', sessionId: 'one', sessionFile: '/origin/one.jsonl' };
+      let active = origin;
+      const activeState = { ...INITIAL_STATE, connectionStatus: 'connected' as const, pendingPromptId: 'other-prompt' };
+      let state: typeof INITIAL_STATE = activeState;
+      const responses: ExtensionUiResponsePayload[] = [];
+      const router = new ScopedExtensionUiDialogs();
+      const controller = new SessionEventController({
+        getCurrentConfig: () => ({ nodePath: 'node', piEntrypoint: 'pi.js', workingDirectory: active.cwd }),
+        getCurrentSessionId: () => active.sessionId,
+        dispatch: action => { state = chatReducer(state, action); },
+        dialogAdapter: router.asAdapter(),
+        sendExtensionUiResponseFn: async payload => {
+          responses.push(payload);
+          throw new Error('No pending extension UI request for this session and ID');
+        },
+      });
+      const label = 'Second option — unchanged';
+      const pending = controller.handleExtensionUiRequest({
+        type: 'extension_ui_request', ...origin, id: 'choice', method: 'select', options: ['First option', label],
+      });
+      active = { cwd: '/other', sessionId: 'two', sessionFile: '/other/two.jsonl' };
+      const queue = router.forOwner(origin);
+      const dialog = queue.getActiveDialog();
+      assert.ok(dialog);
+      queue.resolveByItemKey(dialog.itemKey, label);
+      await pending;
+
+      assert.deepEqual(responses, [{
+        id: 'choice', method: 'select', value: label, cwd: origin.cwd, sessionFile: origin.sessionFile,
+      }], 'only the original chosen reply may be attempted');
+      assert.equal(queue.getActiveDialog(), null, 'the resolved dialog must not reopen automatically');
+      assert.deepEqual(state.messages.map(message => message.content), transport === 'web'
+        ? ['Could not send the extension dialog reply to the originating Pi session.']
+        : [], 'only web surfaces a chat notice for rejected submissions');
+      assert.deepEqual({ ...state, messages: activeState.messages }, activeState, 'the notice must not reset the active session');
+    },
+  );
+}
 
 const questionnaire = { questions: [{
   header: 'Tipo de Prueba',

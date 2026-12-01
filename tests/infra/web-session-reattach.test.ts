@@ -7,6 +7,7 @@ test('EventSource reconnect requests an identity-pinned snapshot and delivers mi
   const originals = { window: globalThis.window, EventSource: globalThis.EventSource, fetch: globalThis.fetch };
   const sources: any[] = [];
   const calls: any[] = [];
+  let misroute = false;
   class FakeSource {
     onopen?: () => void;
     onmessage?: (e: any) => void;
@@ -30,7 +31,11 @@ test('EventSource reconnect requests an identity-pinned snapshot and delivers mi
     const sessionFile = call.args.payload.sessionFile ?? '/work/a.jsonl';
     const awaitingApproval = call.args.__reattach && sessionFile === '/work/b.jsonl';
     return { ok: true, json: async () => ({ result: {
-      canonicalCwd: '/work', sessionFile, activity: awaitingApproval ? 'waiting' : 'idle', messages: [],
+      canonicalCwd: '/work',
+      sessionFile: misroute && awaitingApproval ? '/work/a.jsonl' : sessionFile,
+      sessionId: misroute && !awaitingApproval ? 'replaced' : sessionFile,
+      gentleMode: awaitingApproval ? null : 'YOLO',
+      activity: awaitingApproval ? 'waiting' : 'idle', messages: [],
       pendingExtensionPrompts: awaitingApproval ? [{ id: 'approval' }] : [],
     } }) };
   } });
@@ -38,9 +43,12 @@ test('EventSource reconnect requests an identity-pinned snapshot and delivers mi
     initWebIpcClient();
     win.dispatchEvent(new Event('pi:web-auth-ready'));
     const events: any[] = [];
+    const statuses: any[] = [];
     const ipc = win.__TAURI_INTERNALS__;
     const callback = ipc.transformCallback((event: any) => events.push(event.payload));
     await ipc.invoke('plugin:event|listen', { event: 'pi://event', handler: callback });
+    const statusCallback = ipc.transformCallback((event: any) => statuses.push(event.payload));
+    await ipc.invoke('plugin:event|listen', { event: 'pi://status-change', handler: statusCallback });
     await ipc.invoke('connect', { payload: { workingDirectory: '/work' } });
     await ipc.invoke('connect', { payload: { workingDirectory: '/work', sessionFile: '/work/b.jsonl' } });
     const beforeReconnect = calls.length;
@@ -54,14 +62,31 @@ test('EventSource reconnect requests an identity-pinned snapshot and delivers mi
       })),
     );
     assert.deepEqual(
-      events.map(({ type, cwd, sessionFile, activity, pendingExtensionPrompts }) =>
-        ({ type, cwd, sessionFile, activity, pendingExtensionPrompts }))
+      events.map(({ type, cwd, sessionId, sessionFile, gentleMode, activity, pendingExtensionPrompts }) =>
+        ({ type, cwd, sessionId, sessionFile, gentleMode, activity, pendingExtensionPrompts }))
         .sort((a, b) => a.sessionFile.localeCompare(b.sessionFile)),
       [
-        { type: 'runtime_snapshot', cwd: '/work', sessionFile: '/work/a.jsonl', activity: 'idle', pendingExtensionPrompts: [] },
-        { type: 'runtime_snapshot', cwd: '/work', sessionFile: '/work/b.jsonl', activity: 'waiting', pendingExtensionPrompts: [{ id: 'approval' }] },
+        { type: 'runtime_snapshot', cwd: '/work', sessionId: '/work/a.jsonl', sessionFile: '/work/a.jsonl', gentleMode: 'YOLO', activity: 'idle', pendingExtensionPrompts: [] },
+        { type: 'runtime_snapshot', cwd: '/work', sessionId: '/work/b.jsonl', sessionFile: '/work/b.jsonl', gentleMode: null, activity: 'waiting', pendingExtensionPrompts: [{ id: 'approval' }] },
       ],
     );
+    const beforeMisroute = events.length;
+    misroute = true;
+    sources[0].onopen();
+    await setImmediate();
+    assert.deepEqual(events.slice(beforeMisroute), [], 'a reply for a different file or session ID cannot restore a mode');
+    assert.deepEqual(statuses, [{
+      state: 'disconnected', cwd: '/work', sessionFile: '/work/a.jsonl', sessionId: '/work/a.jsonl',
+      label: 'Disconnected', detail: 'Session has been replaced',
+    }], 'invalidate only the old owner of the same file, never the replacement or the wrong-file attachment');
+
+    const beforeRetry = calls.length;
+    misroute = false;
+    sources[0].onopen();
+    await setImmediate();
+    assert.deepEqual(calls.slice(beforeRetry).map(call => call.args.payload.sessionFile), ['/work/b.jsonl']);
+    assert.equal(events.at(-1)?.sessionFile, '/work/b.jsonl');
+    assert.equal(statuses.length, 1);
   } finally { Object.assign(globalThis, originals); }
 });
 

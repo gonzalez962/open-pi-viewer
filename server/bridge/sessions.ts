@@ -363,8 +363,9 @@ export async function handleConnect(args: any = {}) {
   if (payload.liveOnly) {
     const file = typeof payload.sessionFile === 'string' ? payload.sessionFile : '';
     const live = file ? sessionPool.get(path.resolve(file)) : undefined;
-    if (!live?.isAlive() || path.resolve(live.cwd) !== path.resolve(targetCwd)) {
-      return { unavailable: true, canonicalCwd: targetCwd, sessionFile: file, sessionId: live?.sessionId ?? null };
+    if (!live?.isAlive() || !live.sessionId || !live.sessionFile || path.resolve(live.sessionFile) !== path.resolve(file) ||
+        path.resolve(live.cwd) !== path.resolve(targetCwd)) {
+      return { unavailable: true, canonicalCwd: targetCwd, sessionFile: file };
     }
     return { connected: true, canonicalCwd: targetCwd, sessionFile: file, sessionId: live.sessionId, model: live.modelInfo, ...(await live.snapshot()) };
   }
@@ -443,6 +444,9 @@ export async function handleConnect(args: any = {}) {
     canonicalCwd: targetCwd,
     activity: snapshot?.activity ?? 'idle',
     activeJobs: snapshot?.activeJobs ?? [],
+    gentleMode: live && live.sessionId === resolvedSessionId && live.sessionFile && resolvedSessionFile &&
+      path.resolve(live.sessionFile) === path.resolve(resolvedSessionFile) && path.resolve(live.cwd) === path.resolve(targetCwd)
+      ? snapshot?.gentleMode ?? null : null,
     pendingExtensionPrompts: snapshot?.pendingExtensionPrompts ?? [],
     messages: initialMessages,
     ...(todo ? { todo } : {}),
@@ -539,10 +543,11 @@ export async function handleSwitchSession(args: any = {}) {
   setActiveSessionFile(sessionPath);
   setActiveSessionId(parsed.id);
 
+  const targetCwd = getActiveCwd();
   const live = sessionPool.get(path.resolve(sessionPath));
   const snapshot = live?.isAlive() ? await live.snapshot() : null;
   // Warm target session process in pool without killing or aborting other sessions!
-  void getOrCreatePiRpc(getActiveCwd(), sessionPath).catch(() => {});
+  void getOrCreatePiRpc(targetCwd, sessionPath).catch(() => {});
 
   const totalCount = snapshot?.messages ? snapshot.messages.filter(isConversationMessage).length : parsed.messageCount;
   const allMsgs = snapshot?.messages ?? parsed.messages ?? [];
@@ -562,6 +567,10 @@ export async function handleSwitchSession(args: any = {}) {
     status: getSessionStatus(sessionPath),
     activity: snapshot?.activity,
     activeJobs: snapshot?.activeJobs,
+    canonicalCwd: targetCwd,
+    gentleMode: live && live.sessionId === parsed.id && live.sessionFile &&
+      path.resolve(live.sessionFile) === path.resolve(parsed.path) && path.resolve(live.cwd) === path.resolve(targetCwd)
+      ? snapshot?.gentleMode ?? null : null,
     pendingExtensionPrompts: snapshot?.pendingExtensionPrompts,
     error: null,
   };
