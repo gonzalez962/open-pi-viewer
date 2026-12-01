@@ -184,7 +184,7 @@ function redactedError(response: IpcResponse, ...redact: string[]): string {
 
 test('S2.1 returns only the matching PUBLIC issue body and marks detail no-store', async t => {
   const f = await fixture(t);
-  f.responses.push(githubDetail('PUBLIC', number, markdown));
+  f.responses.push(githubDetail('PUBLIC', number, markdown, 'Fixture-Owner/Origin-Repo'));
   const response = await f.ipc(detailCommand, payload);
   assert.equal(response.status, 200);
   assert.deepEqual(response.body, { result: { number, body: markdown } });
@@ -196,13 +196,13 @@ test('S2.1 returns only the matching PUBLIC issue body and marks detail no-store
 test('S2.1 denies PRIVATE, INTERNAL, unknown, null and absent visibility with one fixed redacted error', async t => {
   const f = await fixture(t);
   const before = await f.ipc('get_viewer_storage');
-  const errors = [];
+  const errors: string[] = [];
   for (const visibility of ['PRIVATE', 'INTERNAL', 'UNKNOWN', null, undefined]) {
     const withheld = `Synthetic withheld description (${String(visibility)}).`;
     f.responses.push(githubDetail(visibility, number, withheld));
     errors.push(redactedError(await f.ipc(detailCommand, payload), withheld));
     assert.equal(f.upstreamCount(), errors.length);
-    assertDetailQuery(f.calls.at(-1)!);
+    assertDetailQuery(f.calls[f.calls.length - 1]!);
   }
   assert.deepEqual(errors, errors.map(() => errors[0]), 'visibility failures must not use upstream data in their error');
   assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
@@ -217,9 +217,27 @@ test('S2.1 denies a PUBLIC response for a different repository or issue with a f
     f.responses.push(githubDetail('PUBLIC', issueNumber, withheld, identity));
     errors.push(redactedError(await f.ipc(detailCommand, payload), withheld, identity));
     assert.equal(f.upstreamCount(), errors.length);
-    assertDetailQuery(f.calls.at(-1)!);
+    assertDetailQuery(f.calls[f.calls.length - 1]!);
   }
   assert.equal(errors[0], errors[1], 'identity failures must not use upstream data in their error');
+  assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
+});
+
+test('S2.1 enforces the detail body limit in UTF-8 bytes without disclosing oversized content', async t => {
+  const f = await fixture(t);
+  const before = await f.ipc('get_viewer_storage');
+  const boundary = 'é'.repeat(128 * 1024);
+  const withheld = 'Synthetic oversized description.';
+  f.responses.push(githubDetail('PUBLIC', number, boundary), githubDetail('PUBLIC', number, boundary + withheld));
+
+  const accepted = await f.ipc(detailCommand, payload);
+  assert.equal(accepted.status, 200);
+  assertNoStore(accepted);
+  assert.deepEqual(accepted.body, { result: { number, body: boundary } });
+
+  redactedError(await f.ipc(detailCommand, payload), boundary, withheld);
+  assert.equal(f.upstreamCount(), 2);
+  f.calls.forEach(assertDetailQuery);
   assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
 });
 
@@ -232,9 +250,9 @@ test('S2.1 rejects invalid detail requests before querying GitHub or looking up 
   const before = await f.ipc('get_viewer_storage');
   const startSpawns = f.spawnCount();
   const malformed = [undefined, [], {}, { projectId: payload.projectId }, { number }, { ...payload, projectId: '' },
-    ...[0, -1, 1.5, '1', null, Number.MAX_SAFE_INTEGER + 1].map(value => ({ ...payload, number: value })),
-    { ...payload, repo: 'other-owner/other-repo' }];
-  const errors = [];
+    ...[0, -1, 1.5, '1', null, 2 ** 31, Number.MAX_SAFE_INTEGER + 1].map(value => ({ ...payload, number: value })),
+    { ...payload, repo: 'other-owner/other-repo' }, { ...payload, path: 'another-project' }];
+  const errors: string[] = [];
   for (const invalid of malformed) {
     errors.push(redactedError(await f.ipc(detailCommand, invalid)));
     assert.equal(f.upstreamCount(), 0);

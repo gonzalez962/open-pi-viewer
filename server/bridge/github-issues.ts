@@ -7,21 +7,33 @@ const PAGE_SIZE = 25;
 const GITHUB_ENDPOINT = 'https://api.github.com/graphql';
 const GITHUB_TIMEOUT_MS = 15_000;
 const RESPONSE_LIMIT = 2 * 1024 * 1024;
+const DETAIL_BODY_LIMIT = 256 * 1024;
+const MAX_GRAPHQL_INT = 2 ** 31 - 1;
 const ORIGIN_ERROR = 'Set origin to a github.com repository in the project Git configuration';
 const AUTH_ERROR = 'Save a GitHub token or sign in with gh auth login --hostname github.com';
 const REQUEST_ERROR = 'Could not list GitHub issues. Check that the repository has Issues enabled and your GitHub credential has access';
-const PAYLOAD_KEYS = new Set(['projectId', 'state', 'labels', 'assignee', 'direction', 'cursor']);
+const DETAIL_ERROR = 'Could not read this public GitHub issue';
+const PAYLOAD_KEYS = new Set(['projectId', 'state', 'labels', 'assignee', 'sort', 'direction', 'cursor']);
+const DETAIL_PAYLOAD_KEYS = new Set(['projectId', 'number']);
 
 const QUERY = `query ProjectGitHubIssues(
   $owner: String!, $name: String!, $first: Int, $after: String, $last: Int, $before: String,
-  $filter: IssueFilters
+  $filter: IssueFilters, $order: IssueOrder!
 ) {
   repository(owner: $owner, name: $name) {
     nameWithOwner
-    issues(first: $first, after: $after, last: $last, before: $before, filterBy: $filter) {
+    issues(first: $first, after: $after, last: $last, before: $before, filterBy: $filter, orderBy: $order) {
       pageInfo { hasNextPage hasPreviousPage startCursor endCursor }
-      nodes { number title state url labels(first: 100) { nodes { name } } }
+      nodes { number title state url author { login } labels(first: 100) { nodes { name } } }
     }
+  }
+}`;
+
+const DETAIL_QUERY = `query ProjectGitHubIssueDetail($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    nameWithOwner
+    visibility
+    issue(number: $number) { number body }
   }
 }`;
 
@@ -36,22 +48,32 @@ function boundedText(value: unknown, max: number): value is string {
 function parsePayload(value: unknown) {
   const invalid = new Error('Invalid GitHub issues request');
   if (!isRecord(value) || Object.keys(value).some(key => !PAYLOAD_KEYS.has(key))) throw invalid;
-  const { projectId, state, labels, assignee, direction, cursor } = value;
+  const { projectId, state, labels, assignee, sort, direction, cursor } = value;
   if (!boundedText(projectId, 256) || (state !== 'open' && state !== 'closed' && state !== 'all') ||
       !Array.isArray(labels) || labels.length > 100 || !labels.every(label => boundedText(label, 256)) ||
       (assignee !== undefined && !boundedText(assignee, 100)) ||
+      (sort !== undefined && sort !== 'asc' && sort !== 'desc') ||
       (direction !== undefined && direction !== 'next' && direction !== 'previous') ||
       (direction === undefined ? cursor !== undefined : !boundedText(cursor, 4096))) {
     throw invalid;
   }
-  return { projectId, state, labels, assignee, direction, cursor };
+  return { projectId, state, labels, assignee, sort, direction, cursor };
 }
 
-async function getOrigin(projectId: string) {
+function parseDetailPayload(value: unknown) {
+  const invalid = new Error('Invalid GitHub issue detail request');
+  if (!isRecord(value) || Object.keys(value).some(key => !DETAIL_PAYLOAD_KEYS.has(key))) throw invalid;
+  const { projectId, number } = value;
+  if (!boundedText(projectId, 256) || typeof number !== 'number' || !Number.isInteger(number) ||
+      number < 1 || number > MAX_GRAPHQL_INT) throw invalid;
+  return { projectId, number };
+}
+
+async function getOrigin(projectId: string, projectError = 'Select a registered Git project before listing GitHub issues') {
   const projects = loadViewerStorage().projects?.projects;
   const project = Array.isArray(projects) ? projects.find(item => isRecord(item) && item.id === projectId) : undefined;
   if (!isRecord(project) || typeof project.path !== 'string' || !project.path.trim() || project.path.includes('\0')) {
-    throw new Error('Select a registered Git project before listing GitHub issues');
+    throw new Error(projectError);
   }
 
   try {
@@ -118,13 +140,14 @@ function parseResponse(data: unknown) {
   }
   const issues = connection.nodes.map((node: unknown) => {
     if (!isRecord(node)) throw new Error(REQUEST_ERROR);
-    const { number, title, state, url, labels } = node;
+    const { number, title, state, url, labels, author } = node;
     const labelNodes = labels === null ? [] : isRecord(labels) ? labels.nodes : undefined;
     if (typeof number !== 'number' || !Number.isSafeInteger(number) || number < 1 || typeof title !== 'string' ||
         (state !== 'OPEN' && state !== 'CLOSED') || url !== `https://github.com/${repo}/issues/${number}` ||
         !Array.isArray(labelNodes)) throw new Error(REQUEST_ERROR);
     return {
       number, title, state: state === 'OPEN' ? 'open' as const : 'closed' as const, url,
+      author: isRecord(author) && typeof author.login === 'string' ? author.login : null,
       labels: labelNodes.map((label: unknown) => {
         if (!isRecord(label) || typeof label.name !== 'string') throw new Error(REQUEST_ERROR);
         return label.name;
@@ -135,13 +158,14 @@ function parseResponse(data: unknown) {
 }
 
 export async function listProjectGithubIssues(payload: unknown) {
-  const { projectId, state, labels, assignee, direction, cursor } = parsePayload(payload);
+  const { projectId, state, labels, assignee, sort, direction, cursor } = parsePayload(payload);
   const { owner, repo } = await getOrigin(projectId);
   const token = await getGithubIssuesToken();
   const previous = direction === 'previous';
   const variables = {
     owner, name: repo, first: previous ? null : PAGE_SIZE, after: direction === 'next' ? cursor : null,
     last: previous ? PAGE_SIZE : null, before: previous ? cursor : null,
+    order: { field: 'CREATED_AT', direction: sort === 'asc' ? 'ASC' : 'DESC' },
     filter: {
       states: state === 'all' ? ['OPEN', 'CLOSED'] : [state === 'open' ? 'OPEN' : 'CLOSED'],
       ...(labels.length > 0 ? { labels } : {}),
@@ -149,18 +173,42 @@ export async function listProjectGithubIssues(payload: unknown) {
     },
   };
 
+  return requestGithubIssues(token, QUERY, variables, REQUEST_ERROR, parseResponse);
+}
+
+export async function getProjectGithubIssueDetail(payload: unknown) {
+  const { projectId, number } = parseDetailPayload(payload);
+  const { owner, repo } = await getOrigin(projectId, 'Select a registered Git project before reading GitHub issues');
+  const token = await getGithubIssuesToken();
+  return requestGithubIssues(token, DETAIL_QUERY, { owner, name: repo, number }, DETAIL_ERROR, data => {
+    if (!isRecord(data) || data.errors || !isRecord(data.data) || !isRecord(data.data.repository)) {
+      throw new Error(DETAIL_ERROR);
+    }
+    const { nameWithOwner, visibility, issue } = data.data.repository;
+    if (visibility !== 'PUBLIC' || typeof nameWithOwner !== 'string' ||
+        !/^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(nameWithOwner) ||
+        nameWithOwner.toLowerCase() !== `${owner}/${repo}`.toLowerCase() ||
+        !isRecord(issue) || issue.number !== number || typeof issue.body !== 'string' ||
+        Buffer.byteLength(issue.body, 'utf8') > DETAIL_BODY_LIMIT) throw new Error(DETAIL_ERROR);
+    return { number, body: issue.body };
+  });
+}
+
+async function requestGithubIssues<T>(
+  token: string, query: string, variables: object, requestError: string, parse: (data: unknown) => T,
+): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), GITHUB_TIMEOUT_MS);
   try {
     const response = await fetch(GITHUB_ENDPOINT, {
       method: 'POST', redirect: 'error', signal: controller.signal,
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', 'User-Agent': 'open-pi-viewer' },
-      body: JSON.stringify({ query: QUERY, variables }),
+      body: JSON.stringify({ query, variables }),
     });
-    if (!response.ok) throw new Error(REQUEST_ERROR);
-    return parseResponse(await readResponse(response));
+    if (!response.ok) throw new Error(requestError);
+    return parse(await readResponse(response));
   } catch {
-    throw new Error(REQUEST_ERROR);
+    throw new Error(requestError);
   } finally {
     clearTimeout(timer);
     controller.abort();

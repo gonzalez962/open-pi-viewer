@@ -313,6 +313,9 @@ export function installWebApi(app: MiddlewareApp, server: EventEmitter | null, a
     req.on("end", async () => {
       try {
         const { cmd, args } = JSON.parse(body || "{}");
+        if (cmd === "get_project_github_issue_detail") {
+          res.setHeader("Cache-Control", "no-store");
+        }
         if (isTerminalCommand(cmd)) {
           const terminalAccess = validateTerminalAccess(req, webAuth);
           if (!terminalAccess.ok) {

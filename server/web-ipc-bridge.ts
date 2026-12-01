@@ -87,7 +87,7 @@ export {
 
 import { handleDeleteMcpServer, handleDeletePiResource } from './bridge/resource-deletion';
 import { listProjectWorktrees, createProjectWorktree } from './bridge/worktrees';
-import { listProjectGithubIssues } from './bridge/github-issues';
+import { getProjectGithubIssueDetail, listProjectGithubIssues } from './bridge/github-issues';
 
 import {
   handlePickDirectory,
@@ -391,6 +391,8 @@ export async function handleIpcCommand(cmd: string, args: any = {}, context: Web
       return await listGithubRepositories(args.payload || args);
     case 'list_project_github_issues':
       return await listProjectGithubIssues(args?.payload);
+    case 'get_project_github_issue_detail':
+      return await getProjectGithubIssueDetail(args?.payload);
     case 'clone_github_repository':
       return await cloneGithubRepository(args.payload || args);
     case 'create_github_repository':
