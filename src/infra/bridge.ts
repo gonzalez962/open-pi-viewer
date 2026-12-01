@@ -64,7 +64,7 @@ export function saveProjectKanbanPi(workingDirectory: string, board: KanbanBoard
 }
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { isWebShim } from './web-oauth-access';
-import type { GitHubIssuesPage, ListProjectGitHubIssuesPayload } from '@core/types/github-issues';
+import type { GetProjectGitHubIssueDetailPayload, GitHubIssueDetail, GitHubIssuesPage, ListProjectGitHubIssuesPayload } from '@core/types/github-issues';
 import type { SpeechPreferences } from '@core/types/speech';
 import type { ConnectConfig, ConnectResult, ConnectSessionOptions } from '@core/types/connection';
 import type { ModelInfo, ModelThinkingLevelsMap, SessionStats, ThinkingLevel } from '@core/types/models';
@@ -164,6 +164,11 @@ import type {
 export async function listProjectGitHubIssuesPi(payload: ListProjectGitHubIssuesPayload): Promise<GitHubIssuesPage> {
   if (!isWebShim()) throw new Error('GitHub Issues requires the web viewer');
   return invoke<GitHubIssuesPage>('list_project_github_issues', { payload });
+}
+
+export async function getProjectGitHubIssueDetailPi(payload: GetProjectGitHubIssueDetailPayload): Promise<GitHubIssueDetail> {
+  if (!isWebShim()) throw new Error('GitHub Issues requires the web viewer');
+  return invoke<GitHubIssueDetail>('get_project_github_issue_detail', { payload });
 }
 
 export interface BridgeStatusPayload {

@@ -14,7 +14,7 @@ const listCommand = 'list_project_github_issues';
 const detailCommand = 'get_project_github_issue_detail';
 type IssueCommand = typeof listCommand | typeof detailCommand;
 type Call = { cmd: string; args: { payload?: { workingDirectory?: string } } };
-type MockIpc = { calls: Call[]; deliver(cmd: IssueCommand, index: number, result: unknown): void };
+type MockIpc = { calls: Call[]; deliver(cmd: IssueCommand, index: number, response: { result: unknown } | { error: string }): void };
 
 const guideUrl = 'https://docs.example.invalid/synthetic-guide';
 const imageUrl = 'https://media.example.invalid/synthetic-image.png';
@@ -33,6 +33,8 @@ const markdown = [
   '<i data-fixture-html="yes">Harmless HTML sample</i>',
   '',
   '[Local fixture](fixture:preview)',
+  '[Unencrypted guide](http://docs.example.invalid/plain-guide)',
+  '[Fixture contact](mailto:hello@example.invalid)',
   '',
   `[Synthetic guide](${guideUrl})`,
   '',
@@ -89,7 +91,7 @@ async function withViewer(run: (page: Page, blockedRequests: string[]) => Promis
       const pending: Record<IssueCommand, Array<(value: Response) => void>> = { [listCommand]: [], [detailCommand]: [] };
       const ipc: MockIpc = {
         calls,
-        deliver(cmd, index, result) { pending[cmd][index](Response.json({ result })); },
+        deliver(cmd, index, response) { pending[cmd][index](Response.json(response)); },
       };
       Object.assign(window, { fixtureIpc: ipc });
       // Exercise the real web IPC shim but never send HTTP or native IPC.
@@ -144,12 +146,16 @@ function requests(page: Page, cmd: IssueCommand) {
     .filter(call => call.cmd === cmd).map(call => call.args), cmd);
 }
 
-async function deliver(page: Page, cmd: IssueCommand, index: number, result: unknown) {
-  await page.evaluate(async ({ cmd, index, result }) => {
-    (window as unknown as { fixtureIpc: MockIpc }).fixtureIpc.deliver(cmd, index, result);
+function deliver(page: Page, cmd: IssueCommand, index: number, result: unknown) {
+  return deliverResponse(page, cmd, index, { result });
+}
+
+async function deliverResponse(page: Page, cmd: IssueCommand, index: number, response: { result: unknown } | { error: string }) {
+  await page.evaluate(async ({ cmd, index, response }) => {
+    (window as unknown as { fixtureIpc: MockIpc }).fixtureIpc.deliver(cmd, index, response);
     // Flush the released promise and give React a render turn before asserting absence.
     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-  }, { cmd, index, result });
+  }, { cmd, index, response });
 }
 
 function issue(number: number, title: string, repo = 'example/project-a') {
@@ -218,6 +224,7 @@ test('S1.1/S3.1 opens Markdown inline on demand and returns to the same filtered
   assert.equal(await dialog.getByRole('heading', { name: 'Fixture description', exact: true }).count(), 0);
   await deliver(page, detailCommand, 0, { number: selected.number, body: markdown });
   await dialog.getByRole('heading', { name: 'Fixture description', exact: true }).waitFor();
+  await assertGitHubLink(page, selected);
   await dialog.getByRole('listitem').getByText('First fixture item', { exact: true }).waitFor();
   await dialog.locator('strong').filter({ hasText: /^bold$/ }).waitFor();
   await dialog.locator('em').filter({ hasText: /^emphasis$/ }).waitFor();
@@ -315,6 +322,28 @@ test('S1.1 ignores a stale detail response from another project even for the sam
   assert.equal(await dialog.getByText(current, { exact: true }).isVisible(), true);
 }));
 
+test('S1.1 explains unavailable public detail without echoing transport errors', async () => withViewer(async page => {
+  const selected = issue(11, 'Unavailable fixture issue');
+  await openIssues(page);
+  await request(page, listCommand, 0);
+  await deliver(page, listCommand, 0, issuePage([selected]));
+  const dialog = issuesDialog(page);
+  const details = [
+    { error: 'Could not read this public GitHub issue', message: 'Could not read this issue. Only public GitHub issue descriptions can be opened here.' },
+    { error: 'Fixture transport diagnostic', message: 'Could not load the issue description.' },
+  ];
+  for (const [index, { error, message }] of details.entries()) {
+    await issueTitle(page, selected.title).click();
+    assert.deepEqual(await request(page, detailCommand, index), { payload: { projectId: projects[0].id, number: selected.number } });
+    await deliverResponse(page, detailCommand, index, { error });
+    await dialog.getByRole('alert').getByText(message, { exact: true }).waitFor();
+    assert.equal(await dialog.getByText(error, { exact: true }).count(), 0);
+    await assertGitHubLink(page, selected);
+    await backToList(page).click();
+  }
+  assert.equal((await requests(page, listCommand)).length, 1);
+}));
+
 test('S3.1 SSR renders permitted issue Markdown without active HTML, unsafe links, media, or actions', async () => {
   // Load inside this case so the missing renderer is attributed to SSR at the tests-only checkpoint.
   const rendererPath = '../../../src/features/github-issues/GitHubIssueMarkdown.tsx';
@@ -329,11 +358,11 @@ test('S3.1 SSR renders permitted issue Markdown without active HTML, unsafe link
   assert.match(html, /<pre\b[^>]*>\s*<code\b[^>]*>fixture output\s*<\/code>\s*<\/pre>/);
   assert.doesNotMatch(html, /<(?:i|img|picture|iframe|embed|object|audio|video|source|button|input|form)\b/i);
   assert.doesNotMatch(html, /\b(?:href|src|srcset)="(?:fixture:|https:\/\/media\.example\.invalid)/i);
-  for (const [anchor] of html.matchAll(/<a\b[^>]*>/gi)) {
-    const destination = anchor.match(/\shref="([^"]*)"/i)?.[1];
-    if (destination === undefined) continue;
-    assert.equal(destination, guideUrl);
-    assert.match(anchor, /\btarget="_blank"/);
-    assert.ok(anchor.match(/\brel="([^"]*)"/)?.[1].split(/\s+/).includes('noopener'));
-  }
+  const anchors = [...html.matchAll(/<a\b[^>]*>/gi)].map(([anchor]) => anchor);
+  assert.equal(anchors.length, 1);
+  const [anchor] = anchors;
+  assert.equal(anchor.match(/\shref="([^"]*)"/i)?.[1], guideUrl);
+  assert.match(anchor, /\btarget="_blank"/);
+  const rel = anchor.match(/\brel="([^"]*)"/)?.[1].split(/\s+/);
+  assert.ok(rel?.includes('noopener') && rel.includes('noreferrer'));
 });

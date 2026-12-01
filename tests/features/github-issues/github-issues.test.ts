@@ -13,24 +13,28 @@ type Payload = {
   state: 'open' | 'closed' | 'all';
   labels: string[];
   assignee?: string;
+  sort?: 'asc' | 'desc';
   direction?: 'next' | 'previous';
   cursor?: string;
 };
 
 let browser: Browser;
 let appScript: string;
+let appStyles: string;
 before(async () => {
   const bundle = await build({
     stdin: { resolveDir: process.cwd(), loader: 'tsx', contents: `
       import './src/infra/web-ipc-client';
+      import './src/features/settings/settings.css';
       import { createRoot } from 'react-dom/client';
       import { App } from './src/app/App';
       createRoot(document.getElementById('root')).render(<App />);
     ` },
     bundle: true, write: false, platform: 'browser', format: 'iife', tsconfig: 'tsconfig.app.json',
-    loader: { '.css': 'empty' }, define: { 'process.env.NODE_ENV': '"test"' },
+    outdir: 'unused-browser-test-output', define: { 'process.env.NODE_ENV': '"test"' },
   });
-  appScript = bundle.outputFiles[0].text;
+  appScript = bundle.outputFiles.find(file => file.path.endsWith('.js'))!.text;
+  appStyles = bundle.outputFiles.find(file => file.path.endsWith('.css'))!.text;
   browser = await chromium.launch({ headless: true });
 });
 after(async () => { await browser?.close(); });
@@ -80,6 +84,7 @@ async function withViewer(run: (page: Page) => Promise<void>, activeProject = pr
         }
       };
     }, { projects, activeProject });
+    await page.addStyleTag({ content: appStyles });
     await page.addScriptTag({ content: appScript });
     await page.locator('.project-tile[aria-current="true"]').waitFor();
     assert.equal(await page.locator('.project-tile[aria-current="true"]').getAttribute('aria-label'), activeProject.customName);
@@ -144,10 +149,58 @@ test('S3.1 web Tools opens read-only GitHub Issues for the active project indepe
   await dialog.getByText('Open', { exact: true }).and(dialog.getByRole('listitem').getByText('Open', { exact: true })).waitFor();
   assert.equal(await page.getByRole('dialog', { name: /kanban/i }).count(), 0);
   assert.deepEqual(await page.evaluate(`window.ipcCalls.filter(({cmd}) => /kanban/.test(cmd))`), []);
+  await page.mouse.click(5, 5);
+  assert.equal(await dialog.isVisible(), true, 'clicking the backdrop must not close Issues');
   await page.keyboard.press('Escape');
+  assert.equal(await dialog.isVisible(), true, 'Escape must not close Issues');
+  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
   await dialog.waitFor({ state: 'hidden' });
   assert.equal(await page.getByRole('button', { name: 'Tools', exact: true }).evaluate(button => button === document.activeElement), true);
 }, projects[1]));
+
+test('S4.1 defaults to newest first and starts without a cursor when order changes', async () => withViewer(async page => {
+  await openIssues(page);
+  const { payload: initial } = await issueRequest(page, 0);
+  const dialog = issuesDialog(page);
+  const sort = dialog.getByRole('combobox', { name: 'Sort by' });
+  await sort.waitFor();
+  assert.equal(await sort.inputValue(), 'desc');
+  const first = issuePage('example/project-a', 25, 'Newest issue first', 'open', true);
+  await deliver(page, 0, first);
+  await dialog.getByRole('button', { name: /next/i }).click();
+  assert.deepEqual(await issueRequest(page, 1), { payload: { ...initial, direction: 'next', cursor: first.pageInfo.endCursor } });
+  await deliver(page, 1, issuePage(first.repo, 1, 'Page two', 'open', false, true));
+  await sort.selectOption('asc');
+  assert.deepEqual(await issueRequest(page, 2), { payload: { ...initial, sort: 'asc' } });
+}));
+
+test('S4.2/S4.3 shows the author and a dedicated GitHub link in a centered dialog', async () => withViewer(async page => {
+  await openIssues(page);
+  await issueRequest(page, 0);
+  const result = issuePage('example/project-a', 42, 'A focused issue', 'open');
+  await deliver(page, 0, { ...result, issues: result.issues.map(issue => ({ ...issue, author: 'fixture-creator' })) });
+  const dialog = issuesDialog(page);
+  await dialog.getByText('@fixture-creator', { exact: true }).waitFor();
+  const link = dialog.getByRole('link', { name: 'Open on GitHub #42', exact: true });
+  assert.equal(await link.getAttribute('href'), result.issues[0].url);
+  for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 720 }]) {
+    await page.setViewportSize(viewport);
+    const box = await dialog.locator('.modal-container').boundingBox();
+    assert.ok(box);
+    assert.ok(Math.abs(box.x + box.width / 2 - viewport.width / 2) <= 2, 'horizontally centered');
+    assert.ok(Math.abs(box.y + box.height / 2 - viewport.height / 2) <= 2, 'vertically centered');
+    assert.ok(box.x >= 0 && box.y >= 0 && box.height <= viewport.height, 'dialog fits the viewport');
+  }
+}));
+
+test('Issues reuses the resource modal shell and aligns the filter button with the fields', async () => withViewer(async page => {
+  await openIssues(page);
+  const dialog = issuesDialog(page);
+  assert.equal(await dialog.locator('.modal-container.ext-modal .modal-form .modal-scrollable-body').count(), 1);
+  const controls = await dialog.locator('input, select, button[type=submit]').evaluateAll(items => items.map(item => item.getBoundingClientRect().height));
+  assert.equal(controls.length, 5);
+  assert.ok(controls.every(height => height > 0 && height === controls[0]), `control heights: ${controls.join(', ')}`);
+}));
 
 test('S3.2 changing the state filter on page two requests page one without the old cursor', async () => withViewer(async page => {
   await openIssues(page);

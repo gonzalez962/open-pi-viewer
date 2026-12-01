@@ -95,7 +95,9 @@ A legacy browser copy is imported only when the backend has no token; an existin
 
 ### Browse a project's GitHub issues
 
-In the web viewer, select a registered project and choose **Tools → GitHub Issues**. The read-only dialog shows issues (not pull requests) from the project's `github.com` `origin`, independent of Kanban. Select **Open** (the default), **Closed**, or **All**. Enter comma-separated label names or a GitHub assignee login and choose **Apply filters**. Filters are combined and any applied change starts at the first page. Use **Previous** and **Next** to browse up to 25 issues per page, or open an issue directly on GitHub.
+In the web viewer, select a registered project and choose **Tools → GitHub Issues**. The read-only dialog shows issues (not pull requests) from the project's `github.com` `origin`, independent of Kanban. Select **Open** (the default), **Closed**, or **All**. Enter comma-separated label names or a GitHub assignee login and choose **Apply filters**. Filters are combined. Issues are sorted by creation date, newest first by default; use **Sort by** to show the oldest first. Applying filters or changing the order starts at the first page. Use **Previous** and **Next** to browse up to 25 issues per page. Each row shows the author when available and includes an **Open on GitHub** link.
+
+Select an issue title to read its description inside the dialog. Only descriptions from public repositories can be opened here. **Back to issues** returns to the same page with the same filters and sort order. **Open on GitHub** remains available separately. The viewer renders basic Markdown without loading images or embeds; description links open only for absolute HTTPS destinations.
 
 The server uses the saved GitHub token or its GitHub CLI authentication. If the list cannot load, check the project's `origin`, that Issues is enabled, and that the server credential can read the repository. The Issues tool is not available in the desktop client.
 
