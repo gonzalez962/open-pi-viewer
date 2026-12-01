@@ -984,6 +984,23 @@
   padding-top: 2px;
 }
 
+.prompt-gentle-mode {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-md);
+  color: var(--fg-default);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.prompt-gentle-mode svg {
+  flex: none;
+}
+
 /* Keep the desktop flex layout and mobile popover anchor unchanged. */
 .prompt-secondary-controls:not([hidden]),
 .prompt-secondary-slot:not([hidden]) {

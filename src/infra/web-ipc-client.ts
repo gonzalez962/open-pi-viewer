@@ -21,7 +21,7 @@ export function initWebIpcClient(): void {
   let nextCallbackId = 1;
   const callbacks = new Map<number, (payload: any) => void>();
   const eventListeners = new Map<string, Set<number>>();
-  const attachedSessions = new Map<string, Record<string, unknown>>();
+  const attachedSessions = new Map<string, { payload: { workingDirectory: string; sessionFile: string }; sessionId?: string }>();
   const attachmentKey = (cwd: string, file: string) => JSON.stringify([cwd, file]);
   let foreground: { cwd: string; sessionFile: string } | null = null;
   const publish = (event: string, payload: any) => {
@@ -39,21 +39,25 @@ export function initWebIpcClient(): void {
 
   const connectEvents = (ready?: () => void): void => {
     sse?.close();
-    sse = new EventSource('/api/events');
-    sse.onopen = () => {
+    const stream = new EventSource('/api/events');
+    sse = stream;
+    stream.onopen = () => {
       ready?.();
-      // Reconcile missed output and dialogs whenever EventSource reconnects.
-      for (const args of attachedSessions.values()) {
-        void win.__TAURI_INTERNALS__.invoke('connect', { ...args, payload: { ...(args.payload as object), liveOnly: true }, __reattach: true }).then((snapshot: any) => {
-          if (snapshot.unavailable) {
-            const payload = args.payload as { workingDirectory: string; sessionFile: string };
-            attachedSessions.delete(attachmentKey(payload.workingDirectory, payload.sessionFile));
-            publish('pi://status-change', { state: 'disconnected', cwd: payload.workingDirectory, sessionFile: payload.sessionFile, sessionId: snapshot.sessionId, label: 'Disconnected', detail: 'Session is no longer running' });
+      // Refresh live state and pending dialogs; transient notices are never replayed.
+      for (const [key, attachment] of attachedSessions.entries()) {
+        const { payload, sessionId } = attachment;
+        void win.__TAURI_INTERNALS__.invoke('connect', { payload: { ...payload, liveOnly: true }, __reattach: true }).then((snapshot: any) => {
+          if (sse !== stream || attachedSessions.get(key) !== attachment) return;
+          const sameLocation = snapshot.canonicalCwd === payload.workingDirectory && snapshot.sessionFile === payload.sessionFile;
+          const replaced = sameLocation && sessionId && typeof snapshot.sessionId === 'string' &&
+            snapshot.sessionId.trim() && snapshot.sessionId !== sessionId;
+          if (snapshot.unavailable || replaced) {
+            attachedSessions.delete(key);
+            publish('pi://status-change', { state: 'disconnected', cwd: payload.workingDirectory, sessionFile: payload.sessionFile, sessionId, label: 'Disconnected', detail: snapshot.unavailable ? 'Session is no longer running' : 'Session has been replaced' });
             return;
           }
-          const current = attachedSessions.get(attachmentKey(snapshot.canonicalCwd, snapshot.sessionFile));
-          if ((current?.payload as any)?.sessionFile !== snapshot.sessionFile) return;
-          publish('pi://event', { type: 'runtime_snapshot', cwd: snapshot.canonicalCwd, ...snapshot });
+          if (!sameLocation || (sessionId && snapshot.sessionId !== sessionId)) return;
+          publish('pi://event', { ...snapshot, type: 'runtime_snapshot', cwd: snapshot.canonicalCwd });
         }).catch((error: unknown) => console.warn('[Web IPC reattach]', error));
       }
     };
@@ -201,6 +205,7 @@ export function initWebIpcClient(): void {
         foreground = { cwd: data.result.canonicalCwd, sessionFile: data.result.sessionFile };
         attachedSessions.set(attachmentKey(data.result.canonicalCwd, data.result.sessionFile), {
           payload: { ...(args as any)?.payload, sessionFile: data.result.sessionFile, workingDirectory: data.result.canonicalCwd },
+          sessionId: data.result.sessionId,
         });
       }
       if (cmd === 'stop_session' && (args as any)?.payload?.sessionFile) {
@@ -211,12 +216,12 @@ export function initWebIpcClient(): void {
       }
       if (cmd === 'new_session' && creationCwd && data.result?.sessionFile && !data.result?.error && !data.result?.cancelled) {
         const created = { cwd: data.result.canonicalCwd || creationCwd, sessionFile: data.result.sessionFile };
-        attachedSessions.set(attachmentKey(created.cwd, created.sessionFile), { payload: { workingDirectory: created.cwd, sessionFile: created.sessionFile } });
+        attachedSessions.set(attachmentKey(created.cwd, created.sessionFile), { payload: { workingDirectory: created.cwd, sessionFile: created.sessionFile }, sessionId: data.result.sessionId });
         if (foreground === creationForeground && creationForeground?.cwd === created.cwd) foreground = created;
       }
       if (cmd === 'switch_session' && foreground && data.result?.sessionFile && !data.result?.error && !data.result?.cancelled) {
         foreground = { ...foreground, sessionFile: data.result.sessionFile };
-        attachedSessions.set(attachmentKey(foreground.cwd, foreground.sessionFile), { payload: { workingDirectory: foreground.cwd, sessionFile: foreground.sessionFile } });
+        attachedSessions.set(attachmentKey(foreground.cwd, foreground.sessionFile), { payload: { workingDirectory: foreground.cwd, sessionFile: foreground.sessionFile }, sessionId: data.result.sessionId });
       }
       return data.result;
     },

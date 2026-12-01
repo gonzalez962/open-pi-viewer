@@ -8,9 +8,11 @@ import {
   switchSessionPi,
 } from '@infra/bridge';
 import { parseTodo, todoFromHistory } from '@core/todo';
-import { hydrateChatMessages, recordSessionSwitched, saveSessionRecord } from '@core/session';
+import { isWebShim } from '@infra/web-oauth-access';
+import { isSameProjectPath } from '@features/projects/projects';
+import { hydrateChatMessages, normalizeWorkingDirectory, recordSessionSwitched, saveSessionRecord } from '@core/session';
 import type { ChatAction } from '@core/reducer';
-import type { ConnectConfig, ConnectionState } from '@core/types/connection';
+import type { ConnectConfig, ConnectionState, ConnectResult } from '@core/types/connection';
 import type { SessionSummary } from '@core/types/sessions';
 import type { TranslationKey } from '@shared/i18n';
 import {
@@ -190,10 +192,15 @@ export function useSessions({
         },
       });
 
-      if (result.activity !== undefined || result.activeJobs !== undefined) {
+      const webResult = result as typeof result & Pick<ConnectResult, 'gentleMode' | 'canonicalCwd'>;
+      const gentleMode = isWebShim() && targetProjectId && webResult.canonicalCwd &&
+        isSameProjectPath(webResult.canonicalCwd, targetCwd) &&
+        normalizeWorkingDirectory(result.sessionFile) === normalizeWorkingDirectory(session.path) && result.sessionId === session.id
+        ? webResult.gentleMode : undefined;
+      if (result.activity !== undefined || result.activeJobs !== undefined || gentleMode !== undefined) {
         dispatch({
           type: 'SESSION_READY', targetProjectId,
-          payload: { sessionId: result.sessionId, sessionFile: result.sessionFile, messages: hydrated, activity: result.activity, activeJobs: result.activeJobs, hasMore: result.hasMore, todo: parseTodo((result as typeof result & { todo?: unknown }).todo) ?? todoFromHistory(result.messages || []) },
+          payload: { sessionId: result.sessionId, sessionFile: result.sessionFile, messages: hydrated, activity: result.activity, activeJobs: result.activeJobs, ...(gentleMode !== undefined ? { gentleMode } : {}), hasMore: result.hasMore, todo: parseTodo((result as typeof result & { todo?: unknown }).todo) ?? todoFromHistory(result.messages || []) },
         });
       }
       restoreExtensionPrompts?.((result.pendingExtensionPrompts ?? []).map(request => ({

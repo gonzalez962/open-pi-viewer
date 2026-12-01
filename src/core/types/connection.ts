@@ -27,6 +27,7 @@ export interface ConnectResult {
   activity?: 'idle' | 'busy' | 'waiting';
   pendingExtensionPrompts?: ExtensionUiRequest[];
   activeJobs?: string[];
+  gentleMode?: string | null;
   connected: boolean;
   model: ModelInfo | null;
   sessionId?: string;

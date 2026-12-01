@@ -36,6 +36,7 @@ export interface PromptControlsProps {
   defaultThinkingLevel?: ThinkingLevel | null;
   availableThinkingLevels: ThinkingLevel[];
   sessionStats: SessionStats | null;
+  gentleMode?: string | null;
   isHighContext?: boolean;
   isConnected: boolean;
   isBusy: boolean;
@@ -86,6 +87,7 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
   defaultThinkingLevel,
   availableThinkingLevels,
   sessionStats,
+  gentleMode,
   isHighContext: isHighContextProp,
   isConnected,
   isBusy,
@@ -148,6 +150,9 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
   const stopId = useId();
   const secondaryControlsHidden = mobileOptions?.open === false;
   const pendingAttachmentCount = attachedFiles?.length ?? 0;
+  const displayedGentleMode = gentleMode?.trim().replace(/^Permissions:\s*/i, '');
+  const normalizedGentleMode = displayedGentleMode?.toLowerCase().replace(/\s+/g, '-');
+  const showGentleFire = normalizedGentleMode === 'yolo' || normalizedGentleMode === 'super-yolo';
 
   const modelRef = useRef<HTMLDivElement>(null);
   const profileRef = useRef<HTMLDivElement>(null);
@@ -1575,6 +1580,12 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
       )}
       {attachmentNotice && <span className="prompt-attachment-notice" role="status">{attachmentNotice}</span>}
       {selectors}
+      {normalizedGentleMode && (
+        <span className="prompt-gentle-mode" role="status" aria-label="Gentle" title="Permissions">
+          {showGentleFire && <span aria-hidden="true">🔥</span>}
+          <span>{displayedGentleMode}</span>
+        </span>
+      )}
     </div>
   );
 };

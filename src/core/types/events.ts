@@ -52,6 +52,8 @@ export interface SendPromptPayload {
 export interface SendPromptResult {
   id: string;
   accepted: boolean;
+  /** Web RPC: Pi handled the submission without starting a run for it. */
+  handled?: true;
 }
 
 export interface RpcResponse {
@@ -124,6 +126,9 @@ export interface ExtensionUiRequest extends RpcEventBase {
   method: string;
   title?: string;
   message?: string;
+  notifyType?: string;
+  statusKey?: string;
+  statusText?: string;
   options?: string[];
   optionDescriptions?: Array<string | undefined>;
   placeholder?: string;
