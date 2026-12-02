@@ -325,8 +325,8 @@ test('S1.1 ignores a stale detail response from another project even for the sam
 }));
 
 const deniedDetailMessages = {
-  en: 'Could not read this issue. Check GitHub access permissions and the server setting for private issues.',
-  es: 'No se pudo leer este issue. Revisa los permisos de acceso en GitHub y la configuración del servidor para issues privados.',
+  en: 'Could not read this issue. Check GitHub access permissions.',
+  es: 'No se pudo leer este issue. Revisa los permisos de acceso en GitHub.',
 } as const;
 
 for (const language of ['en', 'es'] as const) {

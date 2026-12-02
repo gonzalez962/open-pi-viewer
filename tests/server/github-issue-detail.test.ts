@@ -14,7 +14,7 @@ const listCommand = 'list_project_github_issues';
 const pat = 'synthetic-issue-detail-pat';
 const loginKey = 'synthetic-issue-detail-viewer-key';
 const cliToken = 'synthetic-issue-detail-stored-gh-token';
-const privateOptIn = 'PI_VIEWER_GITHUB_PRIVATE_ISSUES_ENABLED';
+const legacyPrivateFlag = 'PI_VIEWER_GITHUB_PRIVATE_ISSUES_ENABLED';
 const githubTokenOverrides = ['GH_TOKEN', 'github_token', 'GH_ENTERPRISE_TOKEN', 'GitHub_Enterprise_Token'];
 const hiddenIssue = { errors: [{ message: 'Synthetic repository permission denied' }] };
 const repo = 'fixture-owner/origin-repo';
@@ -30,7 +30,6 @@ type IpcResponse = {
 };
 
 type FixtureOptions = {
-  optIn?: string;
   authEnabled?: boolean;
   savedPat?: boolean;
   storedGh?: boolean;
@@ -38,8 +37,9 @@ type FixtureOptions = {
 };
 
 async function fixture(t: TestContext, options: FixtureOptions = {}) {
-  const { optIn, authEnabled = true, savedPat = true, storedGh = false, ambientTokens = false } = options;
-  const env = [[privateOptIn, optIn], ...githubTokenOverrides.map(key =>
+  const { authEnabled = true, savedPat = true, storedGh = false, ambientTokens = false } = options;
+  // Keep the default-access check independent of the parent environment.
+  const env = [[legacyPrivateFlag, undefined], ...githubTokenOverrides.map(key =>
     [key, ambientTokens ? `synthetic-ambient-${key}` : undefined] as const)] as const;
   for (const [key, value] of env) {
     const previous = process.env[key];
@@ -352,8 +352,8 @@ function assertSessionRequired(response: IpcResponse) {
   assert.deepEqual(response.body, { error: 'Unauthorized: Web login session required' });
 }
 
-test('S1.1 keeps the public PAT fast path even when private detail is enabled', async t => {
-  const f = await fixture(t, { optIn: 'true', storedGh: true });
+test('S1.1 keeps the public PAT fast path when stored gh is available', async t => {
+  const f = await fixture(t, { storedGh: true });
   f.responses.push(githubDetail('PUBLIC', number, markdown));
   const response = await f.ipc(detailCommand, payload);
   assert.equal(response.status, 200);
@@ -364,8 +364,8 @@ test('S1.1 keeps the public PAT fast path even when private detail is enabled', 
   assertDetailQuery(f.calls[0]);
 });
 
-test('S1.1 falls back from PAT private or hidden detail to the stored gh login', async t => {
-  const f = await fixture(t, { optIn: 'true', storedGh: true, ambientTokens: true });
+test('S1.1 falls back from PAT private or hidden detail to the stored gh login without a feature flag', async t => {
+  const f = await fixture(t, { storedGh: true, ambientTokens: true });
   const before = await f.ipc('get_viewer_storage');
   for (const [index, patResult] of [githubDetail('PRIVATE', number, 'Synthetic PAT body'), hiddenIssue].entries()) {
     f.responses.push(patResult, githubDetail('PRIVATE', number, markdown));
@@ -380,22 +380,8 @@ test('S1.1 falls back from PAT private or hidden detail to the stored gh login',
   assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
 });
 
-test('S1.2 only the exact server opt-in true allows private gh delegation', async t => {
-  for (const optIn of [undefined, 'false', '1', 'TRUE', ' true ']) {
-    await t.test(`opt-in ${optIn === undefined ? 'unset' : JSON.stringify(optIn)}`, async t => {
-      const f = await fixture(t, { optIn, storedGh: true });
-      const before = await f.ipc('get_viewer_storage');
-      f.responses.push(githubDetail('PRIVATE', number, markdown));
-      redactedError(await f.ipc(detailCommand, payload), markdown);
-      assert.deepEqual(f.authorizations, [`Bearer ${pat}`]);
-      assertStoredGhLookups(f.ghCalls, 0);
-      assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
-    });
-  }
-});
-
 test('S1.2 no Viewer session is denied before any origin or credential lookup', async t => {
-  const f = await fixture(t, { optIn: 'true', storedGh: true });
+  const f = await fixture(t, { storedGh: true });
   const before = await f.ipc('get_viewer_storage');
   assertSessionRequired(await f.ipc(detailCommand, payload, false));
   assert.equal(f.spawnCount(), 0);
@@ -404,7 +390,7 @@ test('S1.2 no Viewer session is denied before any origin or credential lookup', 
 });
 
 test('S1.2 disabled Viewer authentication cannot delegate private access', async t => {
-  const f = await fixture(t, { optIn: 'true', authEnabled: false, storedGh: true });
+  const f = await fixture(t, { authEnabled: false, storedGh: true });
   const before = await f.ipc('get_viewer_storage');
   f.responses.push(githubDetail('PRIVATE', number, markdown));
   redactedError(await f.ipc(detailCommand, payload), markdown);
@@ -414,7 +400,7 @@ test('S1.2 disabled Viewer authentication cannot delegate private access', async
 });
 
 test('S1.2 without a stored gh login neither the PAT nor ambient tokens grant private access', async t => {
-  const f = await fixture(t, { optIn: 'true', ambientTokens: true });
+  const f = await fixture(t, { ambientTokens: true });
   const before = await f.ipc('get_viewer_storage');
   f.responses.push(githubDetail('PRIVATE', number, markdown));
   redactedError(await f.ipc(detailCommand, payload), markdown, 'Synthetic stored gh login unavailable');
@@ -423,8 +409,8 @@ test('S1.2 without a stored gh login neither the PAT nor ambient tokens grant pr
   assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
 });
 
-test('S1.2 detail accepts neither client opt-in, token nor a project path', async t => {
-  const f = await fixture(t, { optIn: 'true', storedGh: true });
+test('S1.2 detail rejects unexpected client fields', async t => {
+  const f = await fixture(t, { storedGh: true });
   const before = await f.ipc('get_viewer_storage');
   for (const extra of [{ privateIssuesEnabled: true }, { token: 'synthetic-client-token' }, { path: 'another-project' }]) {
     redactedError(await f.ipc(detailCommand, { ...payload, ...extra }), 'synthetic-client-token', 'another-project');
@@ -435,7 +421,7 @@ test('S1.2 detail accepts neither client opt-in, token nor a project path', asyn
 });
 
 test('S1.2 logout before the deferred upstream reply prevents private detail release', async t => {
-  const f = await fixture(t, { optIn: 'true', savedPat: false, storedGh: true });
+  const f = await fixture(t, { savedPat: false, storedGh: true });
   let markStarted!: () => void;
   const started = new Promise<void>(resolve => { markStarted = resolve; });
   let releaseReply!: () => void;
@@ -464,7 +450,7 @@ test('S1.2 logout before the deferred upstream reply prevents private detail rel
 });
 
 test('S1.3 rejects gh permission failures, malformed or mismatched responses, and oversized private detail', async t => {
-  const f = await fixture(t, { optIn: 'true', savedPat: false, storedGh: true });
+  const f = await fixture(t, { savedPat: false, storedGh: true });
   const before = await f.ipc('get_viewer_storage');
   const boundary = 'é'.repeat(128 * 1024);
   f.responses.push(githubDetail('PRIVATE', number, boundary));
