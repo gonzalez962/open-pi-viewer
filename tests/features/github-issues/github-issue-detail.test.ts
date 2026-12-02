@@ -208,7 +208,7 @@ test('S1.1/S3.1 opens Markdown inline on demand and returns to the same filtered
   await next.click();
   const nextPage = { ...sorted, direction: 'next', cursor: first.pageInfo.endCursor };
   assert.deepEqual(await request(page, listCommand, 3), { payload: nextPage });
-  const selected = issue(17, 'Selected fixture issue');
+  const selected = { ...issue(17, 'Selected fixture issue'), labels: ['bug', 'help wanted'] };
   const neighbor = issue(25, 'Neighbor fixture issue');
   const second = issuePage([selected, neighbor], { previous: true });
   await deliver(page, listCommand, 3, second);
@@ -227,6 +227,27 @@ test('S1.1/S3.1 opens Markdown inline on demand and returns to the same filtered
   await deliver(page, detailCommand, 0, { number: selected.number, body: markdown });
   await dialog.getByRole('heading', { name: 'Fixture description', exact: true }).waitFor();
   await assertGitHubLink(page, selected);
+  for (const label of selected.labels) {
+    assert.equal(await dialog.locator('.github-issues-detail-header').getByText(label, { exact: true }).isVisible(), true);
+  }
+  const description = dialog.locator('.github-issue-markdown');
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    const alignment = await description.evaluate(element => {
+      const body = element.closest('.modal-scrollable-body')!;
+      const style = getComputedStyle(body);
+      const bounds = body.getBoundingClientRect();
+      const content = element.getBoundingClientRect();
+      const leftPadding = parseFloat(style.paddingLeft);
+      const rightPadding = parseFloat(style.paddingRight);
+      return { leftPadding, rightPadding, leftGap: content.left - bounds.left - body.clientLeft,
+        rightGap: bounds.left + body.clientLeft + body.clientWidth - content.right };
+    });
+    assert.ok(alignment.leftPadding > 0 && alignment.rightPadding > 0);
+    assert.ok(Math.abs(alignment.leftGap - alignment.leftPadding) < 1);
+    assert.ok(Math.abs(alignment.rightGap - alignment.rightPadding) < 1);
+  }
+  await page.setViewportSize({ width: 1280, height: 900 });
   await dialog.getByRole('listitem').getByText('First fixture item', { exact: true }).waitFor();
   await dialog.locator('strong').filter({ hasText: /^bold$/ }).waitFor();
   await dialog.locator('em').filter({ hasText: /^emphasis$/ }).waitFor();
@@ -239,8 +260,10 @@ test('S1.1/S3.1 opens Markdown inline on demand and returns to the same filtered
   assert.equal(page.url(), `${origin}/`, 'detail is inline, not a navigation');
   assert.equal(page.context().pages().length, 1, 'selection does not open GitHub');
 
-  await backToList(page).click();
-  await issueTitle(page, selected.title).waitFor();
+  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+  const restoredTitle = issueTitle(page, selected.title);
+  assert.equal(await restoredTitle.isVisible(), true, 'closing detail with × returns to the list');
+  assert.equal(await restoredTitle.evaluate(button => button === document.activeElement), true);
   await assertGitHubLink(page, selected);
   assert.deepEqual(await shownUrls(), expectedOrder);
   assert.equal(await dialog.getByRole('heading', { name: 'Fixture description', exact: true }).count(), 0);
@@ -276,7 +299,11 @@ test('S1.1 ignores a stale selection response after Back and a stale detail resp
   assert.equal(await page.getByText(oldSelection, { exact: true }).count(), 0);
   assert.equal(await backToList(page).isVisible(), true, 'the current detail view remains active');
 
-  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+  const close = dialog.getByRole('button', { name: 'Close', exact: true });
+  await close.click();
+  assert.equal(await issueTitle(page, second.title).isVisible(), true, '× closes only the pending detail');
+  assert.equal((await requests(page, listCommand)).length, 1, 'closing detail does not refetch the list');
+  await close.click();
   await dialog.waitFor({ state: 'hidden' });
   await openIssues(page);
   await request(page, listCommand, 1);

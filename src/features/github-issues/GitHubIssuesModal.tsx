@@ -130,7 +130,7 @@ function ProjectIssues({ projectId, locale, onClose }: Props) {
     title={t('github_issues.title')}
     isOpen
     className="github-issues-dialog"
-    onClose={onClose}
+    onClose={viewingDetail ? () => setDetail(null) : onClose}
     closeButtonOnly
     onSubmit={(event) => { event.preventDefault(); if (!viewingDetail) applyFilters(request.state); }}
     footer={detail
@@ -142,7 +142,12 @@ function ProjectIssues({ projectId, locale, onClose }: Props) {
   >
     {detail && <>
       <header className="github-issues-detail-header">
-        <h3><span className="github-issues-number">#{detail.issue.number}</span> {detail.issue.title}</h3>
+        <div className="github-issues-summary">
+          <h3><span className="github-issues-number">#{detail.issue.number}</span> {detail.issue.title}</h3>
+          {detail.issue.labels.length > 0 && <div className="github-issues-meta">
+            {detail.issue.labels.map(label => <span key={label}>{label}</span>)}
+          </div>}
+        </div>
         <GitHubIssueLink issue={detail.issue} label={t('github_issues.open_on_github')} />
       </header>
       {detail.status === 'loading' && <p role="status">{t('github_issues.detail_loading')}</p>}
