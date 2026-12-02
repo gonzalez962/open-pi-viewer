@@ -336,7 +336,9 @@ for (const language of ['en', 'es'] as const) {
     await request(page, listCommand, 0);
     await deliver(page, listCommand, 0, issuePage([selected]));
     const dialog = issuesDialog(page);
-    const details = [{ error: 'Could not read this GitHub issue', message: deniedDetailMessages[language] }];
+    const details: { error: string; message: string }[] = [
+      { error: 'Could not read this GitHub issue', message: deniedDetailMessages[language] },
+    ];
     if (language === 'en') {
       details.push({ error: 'Fixture transport diagnostic', message: 'Could not load the issue description.' });
     }

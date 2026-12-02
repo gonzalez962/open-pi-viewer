@@ -27,6 +27,7 @@ type Detail = { issue: Issue } & ({ status: 'loading' } | { status: 'ready'; bod
 function detailError(cause: unknown): TranslationKey {
   // Match only known bridge errors; never display the raw diagnostic.
   switch (cause instanceof Error ? cause.message : cause) {
+    case 'Could not read this GitHub issue': return 'github_issues.detail_denied';
     case 'Could not read this public GitHub issue': return 'github_issues.detail_public_only';
     case 'Set origin to a github.com repository in the project Git configuration': return 'github_issues.detail_origin';
     case 'Save a GitHub token or sign in with gh auth login --hostname github.com': return 'github_issues.detail_auth';
