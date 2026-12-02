@@ -12,7 +12,9 @@ const MAX_GRAPHQL_INT = 2 ** 31 - 1;
 const ORIGIN_ERROR = 'Set origin to a github.com repository in the project Git configuration';
 const AUTH_ERROR = 'Save a GitHub token or sign in with gh auth login --hostname github.com';
 const REQUEST_ERROR = 'Could not list GitHub issues. Check that the repository has Issues enabled and your GitHub credential has access';
-const DETAIL_ERROR = 'Could not read this public GitHub issue';
+export const DETAIL_ERROR = 'Could not read this GitHub issue';
+export const PRIVATE_ISSUE_DETAIL = Symbol('private GitHub issue detail');
+const GITHUB_TOKEN_OVERRIDES = new Set(['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN']);
 const PAYLOAD_KEYS = new Set(['projectId', 'state', 'labels', 'assignee', 'sort', 'direction', 'cursor']);
 const DETAIL_PAYLOAD_KEYS = new Set(['projectId', 'number']);
 
@@ -94,13 +96,17 @@ async function getOrigin(projectId: string, projectError = 'Select a registered 
 }
 
 async function getGithubIssuesToken() {
-  const saved = getSavedGithubPat();
-  if (saved) return saved;
+  return getSavedGithubPat() || getGithubCliToken();
+}
 
+async function getGithubCliToken(storedOnly = false) {
   // Use gh only for credential lookup so both auth paths share the same no-redirect transport.
   try {
     const env: NodeJS.ProcessEnv = { ...getAgnosticExecEnv(), GH_PROMPT_DISABLED: '1' };
-    for (const key of Object.keys(env)) if (key.toUpperCase() === 'GH_DEBUG') delete env[key];
+    for (const key of Object.keys(env)) {
+      const name = key.toUpperCase();
+      if (name === 'GH_DEBUG' || (storedOnly && GITHUB_TOKEN_OVERRIDES.has(name))) delete env[key];
+    }
     const result = await defaultProcessRunner('gh', ['auth', 'token', '--hostname', 'github.com'], {
       env, timeout: 5_000, maxBuffer: 8_192,
     });
@@ -176,22 +182,39 @@ export async function listProjectGithubIssues(payload: unknown) {
   return requestGithubIssues(token, QUERY, variables, REQUEST_ERROR, parseResponse);
 }
 
-export async function getProjectGithubIssueDetail(payload: unknown) {
+export async function getProjectGithubIssueDetail(payload: unknown, hasLivePrivateIssueSession?: () => boolean) {
   const { projectId, number } = parseDetailPayload(payload);
   const { owner, repo } = await getOrigin(projectId, 'Select a registered Git project before reading GitHub issues');
-  const token = await getGithubIssuesToken();
-  return requestGithubIssues(token, DETAIL_QUERY, { owner, name: repo, number }, DETAIL_ERROR, data => {
-    if (!isRecord(data) || data.errors || !isRecord(data.data) || !isRecord(data.data.repository)) {
-      throw new Error(DETAIL_ERROR);
+  const variables = { owner, name: repo, number };
+  const readDetail = (token: string, allowPrivate = false) =>
+    requestGithubIssues(token, DETAIL_QUERY, variables, DETAIL_ERROR, data => {
+      if (!isRecord(data) || data.errors || !isRecord(data.data) || !isRecord(data.data.repository)) {
+        throw new Error(DETAIL_ERROR);
+      }
+      const { nameWithOwner, visibility, issue } = data.data.repository;
+      if ((visibility !== 'PUBLIC' && !(allowPrivate && visibility === 'PRIVATE')) ||
+          typeof nameWithOwner !== 'string' || !/^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(nameWithOwner) ||
+          nameWithOwner.toLowerCase() !== `${owner}/${repo}`.toLowerCase() ||
+          !isRecord(issue) || issue.number !== number || typeof issue.body !== 'string' ||
+          Buffer.byteLength(issue.body, 'utf8') > DETAIL_BODY_LIMIT) throw new Error(DETAIL_ERROR);
+      // The HTTP bridge checks this server-only marker before releasing the body.
+      return visibility === 'PRIVATE' ? { number, body: issue.body, [PRIVATE_ISSUE_DETAIL]: true } : { number, body: issue.body };
+    });
+
+  if (!hasLivePrivateIssueSession?.()) return readDetail(await getGithubIssuesToken());
+
+  const saved = getSavedGithubPat();
+  const hasAmbientOverride = Object.keys(process.env).some(key => GITHUB_TOKEN_OVERRIDES.has(key.toUpperCase()));
+  if (saved || hasAmbientOverride) {
+    try {
+      return await readDetail(saved || await getGithubCliToken());
+    } catch {
+      // A PAT or ambient credential may serve public detail, never private detail.
     }
-    const { nameWithOwner, visibility, issue } = data.data.repository;
-    if (visibility !== 'PUBLIC' || typeof nameWithOwner !== 'string' ||
-        !/^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(nameWithOwner) ||
-        nameWithOwner.toLowerCase() !== `${owner}/${repo}`.toLowerCase() ||
-        !isRecord(issue) || issue.number !== number || typeof issue.body !== 'string' ||
-        Buffer.byteLength(issue.body, 'utf8') > DETAIL_BODY_LIMIT) throw new Error(DETAIL_ERROR);
-    return { number, body: issue.body };
-  });
+  }
+
+  if (!hasLivePrivateIssueSession()) throw new Error(DETAIL_ERROR);
+  return readDetail(await getGithubCliToken(true), true);
 }
 
 async function requestGithubIssues<T>(

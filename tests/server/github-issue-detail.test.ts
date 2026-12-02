@@ -15,7 +15,7 @@ const pat = 'synthetic-issue-detail-pat';
 const loginKey = 'synthetic-issue-detail-viewer-key';
 const cliToken = 'synthetic-issue-detail-stored-gh-token';
 const privateOptIn = 'PI_VIEWER_GITHUB_PRIVATE_ISSUES_ENABLED';
-const githubTokenOverrides = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'];
+const githubTokenOverrides = ['GH_TOKEN', 'github_token', 'GH_ENTERPRISE_TOKEN', 'GitHub_Enterprise_Token'];
 const hiddenIssue = { errors: [{ message: 'Synthetic repository permission denied' }] };
 const repo = 'fixture-owner/origin-repo';
 const number = 1;
@@ -92,7 +92,7 @@ async function fixture(t: TestContext, options: FixtureOptions = {}) {
     let exitCode = 0;
     if (file === 'gh') {
       ghCalls.push({ args, overrides: githubTokenOverrides.filter(key =>
-        !options.env || Object.keys(options.env).some(name => name.toUpperCase() === key)) });
+        !options.env || Object.keys(options.env).some(name => name.toUpperCase() === key.toUpperCase())) });
       assert.deepEqual(args, ['auth', 'token', '--hostname', 'github.com']);
       if (storedGh) stdout = `${cliToken}\n`;
       else {

@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { EventEmitter } from 'node:events';
 import { handleIpcCommand, addSseClient, removeSseClient } from './web-ipc-bridge';
 import { createOAuthAccess } from './bridge/oauth-access';
+import { DETAIL_ERROR, PRIVATE_ISSUE_DETAIL } from './bridge/github-issues';
 import { oauthManager } from './bridge/oauth';
 import { createWebAuth, validateSameOrigin, type WebAuthConfig } from './bridge/web-auth';
 import { openDownloadWorkspaceFile } from './bridge/paths';
@@ -305,6 +306,11 @@ export function installWebApi(app: MiddlewareApp, server: EventEmitter | null, a
       return;
     }
 
+    // Capture the Viewer identity before reading untrusted IPC data, separately from provider OAuth.
+    const owner = webAuth.isEnabled() && process.env.PI_VIEWER_GITHUB_PRIVATE_ISSUES_ENABLED === 'true'
+      ? webAuth.authenticate(req) : null;
+    // Recheck the original request cookie: the owner may still exist after a token rotation.
+    const hasLivePrivateIssueSession = owner !== null ? () => webAuth.authenticate(req) === owner : undefined;
     let body = "";
     req.on("data", (chunk) => {
       body += chunk;
@@ -363,7 +369,11 @@ export function installWebApi(app: MiddlewareApp, server: EventEmitter | null, a
           res.end(JSON.stringify({ error: access.error }));
           return;
         }
-        const result = await handleIpcCommand(cmd, args, { oauthOwner: access.owner });
+        const result = await handleIpcCommand(cmd, args, { oauthOwner: access.owner, hasLivePrivateIssueSession });
+        if (cmd === "get_project_github_issue_detail" && result && typeof result === "object" &&
+            PRIVATE_ISSUE_DETAIL in result && !hasLivePrivateIssueSession?.()) {
+          throw new Error(DETAIL_ERROR);
+        }
         res.setHeader("Content-Type", "application/json");
         res.statusCode = 200;
         res.end(JSON.stringify({ result }));
