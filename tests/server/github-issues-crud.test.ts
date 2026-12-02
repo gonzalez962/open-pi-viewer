@@ -152,9 +152,9 @@ async function fixture(t: TestContext, options: FixtureOptions = {}) {
   const base = `http://127.0.0.1:${address.port}`;
   // A TLS-terminating proxy still connects to the fixture over HTTP.
   const ingressOrigin = secureCookie ? base.replace('http:', 'https:') : base;
-  const post = (route: string, input: unknown, cookie?: string, origin: string | null = ingressOrigin) => new Promise<IpcResponse>((resolve, reject) => {
+  const post = (route: string, input: unknown, cookie?: string, origin: string | null = ingressOrigin, host?: string) => new Promise<IpcResponse>((resolve, reject) => {
     const req = http.request(base + route, {
-      method: 'POST', headers: { ...(origin === null ? {} : { origin }), 'content-type': 'application/json', ...(cookie ? { cookie } : {}) },
+      method: 'POST', headers: { ...(origin === null ? {} : { origin }), ...(host ? { host } : {}), 'content-type': 'application/json', ...(cookie ? { cookie } : {}) },
     }, res => {
       let raw = '';
       res.setEncoding('utf8');
@@ -192,7 +192,7 @@ async function fixture(t: TestContext, options: FixtureOptions = {}) {
   }
 
   return {
-    ipc, calls, responses, ghCalls, authorizations, base,
+    ipc, post, calls, responses, ghCalls, authorizations, base,
     logout: () => post('/api/auth/logout', {}, cookie),
     upstreamCount: () => upstream.mock.callCount(),
     spawnCount: () => spawn.mock.callCount(),
@@ -290,6 +290,17 @@ test('External perimeter S1.2 refuses capabilities and writes without a stored g
     assert.equal(reply.cacheControl, 'no-store');
   }
   assert.deepEqual(f.ghCalls, [storedAuth, storedAuth]);
+});
+
+test('External perimeter S1.3 does not authorize terminal IPC on a non-loopback host', async t => {
+  const f = await fixture(t, { authEnabled: false, secureCookie: true });
+  const before = await f.ipc('get_viewer_storage');
+  const host = 'viewer.example.invalid';
+  assertError(await f.post('/api/ipc', { cmd: 'terminal_list' }, undefined, `https://${host}`, host),
+    403, 'Access denied: remote shell execution requires authentication');
+  assert.equal(f.upstreamCount(), 0);
+  assert.equal(f.spawnCount(), 0);
+  assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
 });
 
 test('S1.1b denies a missing session and an absent or foreign origin before dispatch', async t => {

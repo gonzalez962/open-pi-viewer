@@ -21,7 +21,7 @@ export interface MiddlewareApp {
   use(route: string, handler: Middleware): void;
 }
 
-function hasGithubIssueWriteOrigin(req: IncomingMessage, secureCookie: boolean): boolean {
+function hasGithubIssueOrigin(req: IncomingMessage, secureCookie: boolean): boolean {
   const source = req.headers.origin || req.headers.referer;
   if (!source || !validateSameOrigin(req)) return false;
   // Use the actual socket or the explicit HTTPS reverse proxy setting, not forwarded headers.
@@ -319,9 +319,10 @@ export function installWebApi(app: MiddlewareApp, server: EventEmitter | null, a
     }
 
     // Capture the Viewer identity before reading untrusted IPC data, separately from provider OAuth.
-    const owner = webAuth.isEnabled() ? webAuth.authenticate(req) : null;
+    const authEnabled = webAuth.isEnabled();
+    const owner = authEnabled ? webAuth.authenticate(req) : null;
     // Recheck the original request cookie: the owner may still exist after a token rotation.
-    const hasLivePrivateIssueSession = owner !== null ? () => webAuth.authenticate(req) === owner : undefined;
+    const hasLiveViewerSession = owner !== null ? () => webAuth.authenticate(req) === owner : undefined;
     let body = "";
     req.on("data", (chunk) => {
       body += chunk;
@@ -331,10 +332,17 @@ export function installWebApi(app: MiddlewareApp, server: EventEmitter | null, a
       let githubIssueWrite = false;
       try {
         const { cmd, args } = JSON.parse(body || "{}");
-        if (cmd === "get_project_github_issue_detail") {
+        const githubIssueDetail = cmd === "get_project_github_issue_detail";
+        if (githubIssueDetail) {
           res.setHeader("Cache-Control", "no-store");
         }
         githubIssueWrite = isGithubIssueWriteCommand(cmd);
+        const hasIssueOrigin = (githubIssueWrite || (githubIssueDetail && !authEnabled)) &&
+          hasGithubIssueOrigin(req, secureCookie);
+        // Without Viewer auth, only these Issues commands may rely on the operator's perimeter.
+        const canAccessProtectedIssue = githubIssueDetail || githubIssueWrite
+          ? (authEnabled ? hasLiveViewerSession : hasIssueOrigin ? () => true : undefined)
+          : undefined;
         if (githubIssueWrite) {
           res.setHeader('Cache-Control', 'no-store');
           res.setHeader('Content-Type', 'application/json');
@@ -342,13 +350,10 @@ export function installWebApi(app: MiddlewareApp, server: EventEmitter | null, a
             res.statusCode = status;
             res.end(JSON.stringify({ error }));
           };
-          if (!webAuth.isEnabled()) {
-            return reject(403, 'Viewer authentication is required for GitHub issue writes');
-          }
-          if (!hasGithubIssueWriteOrigin(req, secureCookie)) {
+          if (!hasIssueOrigin) {
             return reject(403, 'Origin validation failed: access denied');
           }
-          if (!hasLivePrivateIssueSession?.()) {
+          if (!canAccessProtectedIssue?.()) {
             return reject(401, GITHUB_ISSUE_WRITE_SESSION_ERROR);
           }
         }
@@ -401,11 +406,11 @@ export function installWebApi(app: MiddlewareApp, server: EventEmitter | null, a
         }
         const result = await handleIpcCommand(cmd, args, {
           oauthOwner: access.owner,
-          hasLivePrivateIssueSession,
-          hasLiveGithubIssueWriteSession: githubIssueWrite ? hasLivePrivateIssueSession : undefined,
+          hasLivePrivateIssueSession: githubIssueDetail ? canAccessProtectedIssue : undefined,
+          hasLiveGithubIssueWriteSession: githubIssueWrite ? canAccessProtectedIssue : undefined,
         });
-        if (cmd === "get_project_github_issue_detail" && result && typeof result === "object" &&
-            PRIVATE_ISSUE_DETAIL in result && !hasLivePrivateIssueSession?.()) {
+        if (githubIssueDetail && result && typeof result === "object" &&
+            PRIVATE_ISSUE_DETAIL in result && !canAccessProtectedIssue?.()) {
           throw new Error(DETAIL_ERROR);
         }
         res.setHeader("Content-Type", "application/json");
