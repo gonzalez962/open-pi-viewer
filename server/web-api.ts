@@ -307,8 +307,7 @@ export function installWebApi(app: MiddlewareApp, server: EventEmitter | null, a
     }
 
     // Capture the Viewer identity before reading untrusted IPC data, separately from provider OAuth.
-    const owner = webAuth.isEnabled() && process.env.PI_VIEWER_GITHUB_PRIVATE_ISSUES_ENABLED === 'true'
-      ? webAuth.authenticate(req) : null;
+    const owner = webAuth.isEnabled() ? webAuth.authenticate(req) : null;
     // Recheck the original request cookie: the owner may still exist after a token rotation.
     const hasLivePrivateIssueSession = owner !== null ? () => webAuth.authenticate(req) === owner : undefined;
     let body = "";

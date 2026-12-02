@@ -24,7 +24,7 @@
   "github_issues.detail_loading": "Cargando la descripción del issue…",
   "github_issues.detail_empty": "Este issue no tiene descripción.",
   "github_issues.detail_error": "No se pudo cargar la descripción del issue.",
-  "github_issues.detail_denied": "No se pudo leer este issue. Revisa los permisos de acceso en GitHub y la configuración del servidor para issues privados.",
+  "github_issues.detail_denied": "No se pudo leer este issue. Revisa los permisos de acceso en GitHub.",
   "github_issues.detail_public_only": "No se pudo leer este issue. Aquí solo se pueden abrir descripciones de issues públicos de GitHub.",
   "github_issues.detail_origin": "Configura el origin de Git del proyecto con un repositorio de github.com.",
   "github_issues.detail_auth": "Conecta GitHub en el visor o inicia sesión con GitHub CLI en el servidor.",

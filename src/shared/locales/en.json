@@ -24,7 +24,7 @@
   "github_issues.detail_loading": "Loading issue description…",
   "github_issues.detail_empty": "This issue has no description.",
   "github_issues.detail_error": "Could not load the issue description.",
-  "github_issues.detail_denied": "Could not read this issue. Check GitHub access permissions and the server setting for private issues.",
+  "github_issues.detail_denied": "Could not read this issue. Check GitHub access permissions.",
   "github_issues.detail_public_only": "Could not read this issue. Only public GitHub issue descriptions can be opened here.",
   "github_issues.detail_origin": "Set the project's Git origin to a github.com repository.",
   "github_issues.detail_auth": "Connect GitHub in the viewer or sign in with the GitHub CLI on the server.",
