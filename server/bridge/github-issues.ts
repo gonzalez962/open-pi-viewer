@@ -217,6 +217,189 @@ export async function getProjectGithubIssueDetail(payload: unknown, hasLivePriva
   return readDetail(await getGithubCliToken(true), true);
 }
 
+const WRITE_TARGET_ERROR = 'Could not verify the GitHub issue target';
+const WRITE_DENIED = 'GitHub denied this issue operation';
+export const GITHUB_ISSUE_WRITE_SESSION_ERROR = 'Unauthorized: Web login session required';
+export class GithubIssueWriteSessionError extends Error {
+  constructor() { super(GITHUB_ISSUE_WRITE_SESSION_ERROR); }
+}
+
+export function isGithubIssueWriteCommand(cmd: unknown): boolean {
+  return cmd === 'get_project_github_issue_write_capabilities' || cmd === 'mutate_project_github_issue';
+}
+
+const REPO_WRITE_FIELDS = 'id nameWithOwner hasIssuesEnabled isArchived';
+const ISSUE_WRITE_RESULT_FIELDS = 'id number url state repository { nameWithOwner }';
+const REPO_WRITE_QUERY = `query ProjectGitHubIssueCreation($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) { ${REPO_WRITE_FIELDS} }
+}`;
+const ISSUE_WRITE_QUERY = `query ProjectGitHubIssueWriteTarget($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    ${REPO_WRITE_FIELDS}
+    issue(number: $number) { id number url state locked viewerCanUpdate viewerCanClose viewerCanReopen }
+  }
+}`;
+const CREATE_ISSUE = `mutation ProjectCreateGitHubIssue($input: CreateIssueInput!) {
+  createIssue(input: $input) { issue { ${ISSUE_WRITE_RESULT_FIELDS} } }
+}`;
+const ADD_COMMENT = `mutation ProjectCommentOnGitHubIssue($input: AddCommentInput!) {
+  addComment(input: $input) {
+    subject { ... on Issue { ${ISSUE_WRITE_RESULT_FIELDS} } }
+    commentEdge { node { issue { id } } }
+  }
+}`;
+const UPDATE_ISSUE = `mutation ProjectEditGitHubIssue($input: UpdateIssueInput!) {
+  updateIssue(input: $input) { issue { ${ISSUE_WRITE_RESULT_FIELDS} } }
+}`;
+const CLOSE_ISSUE = `mutation ProjectCloseGitHubIssue($input: CloseIssueInput!) {
+  closeIssue(input: $input) { issue { ${ISSUE_WRITE_RESULT_FIELDS} } }
+}`;
+const REOPEN_ISSUE = `mutation ProjectReopenGitHubIssue($input: ReopenIssueInput!) {
+  reopenIssue(input: $input) { issue { ${ISSUE_WRITE_RESULT_FIELDS} } }
+}`;
+
+type IssueWrite = { projectId: string } & (
+  | { operation: 'create'; title: string; body: string; number?: never }
+  | { operation: 'edit'; number: number; title: string; body: string }
+  | { operation: 'comment'; number: number; body: string }
+  | { operation: 'close' | 'reopen'; number: number }
+);
+
+function isIssueNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= MAX_GRAPHQL_INT;
+}
+
+function isWriteBody(body: unknown): body is string {
+  return typeof body === 'string' && Buffer.byteLength(body, 'utf8') <= DETAIL_BODY_LIMIT &&
+    !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(body);
+}
+
+function hasOnlyKeys(value: object, keys: string[]): boolean {
+  return Object.keys(value).every(key => keys.includes(key));
+}
+
+function parseIssueWrite(value: unknown): IssueWrite {
+  const invalid = new Error('Invalid GitHub issue write request');
+  if (!isRecord(value) || !boundedText(value.projectId, 256)) throw invalid;
+  const { projectId, operation, number, title, body } = value;
+  const baseKeys = ['projectId', 'operation'];
+  if (operation === 'create') {
+    if (!hasOnlyKeys(value, [...baseKeys, 'title', 'body']) || !boundedText(title, 256) || !isWriteBody(body)) throw invalid;
+    return { projectId, operation, title, body };
+  }
+  if (!isIssueNumber(number)) throw invalid;
+  const issueKeys = [...baseKeys, 'number'];
+  if (operation === 'edit' && hasOnlyKeys(value, [...issueKeys, 'title', 'body']) && boundedText(title, 256) && isWriteBody(body)) {
+    return { projectId, operation, number, title, body };
+  }
+  if (operation === 'comment' && hasOnlyKeys(value, [...issueKeys, 'body']) && isWriteBody(body) && body.trim()) {
+    return { projectId, operation, number, body };
+  }
+  if ((operation === 'close' || operation === 'reopen') && hasOnlyKeys(value, issueKeys)) {
+    return { projectId, operation, number };
+  }
+  throw invalid;
+}
+
+function requireIssueWriteSession(isLive?: () => boolean) {
+  if (!isLive?.()) throw new GithubIssueWriteSessionError();
+}
+
+function parseWriteIssue(issue: unknown, nameWithOwner: string, expectedNumber?: number) {
+  if (!isRecord(issue) || !boundedText(issue.id, 1024) || !isIssueNumber(issue.number) ||
+      (expectedNumber !== undefined && issue.number !== expectedNumber) ||
+      issue.url !== `https://github.com/${nameWithOwner}/issues/${issue.number}` ||
+      (issue.state !== 'OPEN' && issue.state !== 'CLOSED')) throw new Error(WRITE_TARGET_ERROR);
+  return { id: issue.id, number: issue.number, url: issue.url, state: issue.state };
+}
+
+async function getIssueWriteTarget(projectId: string, number?: number) {
+  const { owner, repo } = await getOrigin(projectId, WRITE_TARGET_ERROR).catch(() => { throw new Error(WRITE_TARGET_ERROR); });
+  const token = await getGithubCliToken(true).catch(() => {
+    throw new Error('Sign in with gh auth login --hostname github.com to write GitHub issues');
+  });
+  const target = await requestGithubIssues(token, number === undefined ? REPO_WRITE_QUERY : ISSUE_WRITE_QUERY,
+    { owner, name: repo, ...(number === undefined ? {} : { number }) }, WRITE_TARGET_ERROR, response => {
+      if (!isRecord(response) || response.errors || !isRecord(response.data) || !isRecord(response.data.repository)) {
+        throw new Error(WRITE_TARGET_ERROR);
+      }
+      const { id, nameWithOwner, isArchived, hasIssuesEnabled, issue } = response.data.repository;
+      if (!boundedText(id, 1024) || typeof nameWithOwner !== 'string' ||
+          nameWithOwner.toLowerCase() !== `${owner}/${repo}`.toLowerCase() ||
+          typeof isArchived !== 'boolean' || typeof hasIssuesEnabled !== 'boolean') throw new Error(WRITE_TARGET_ERROR);
+      const selected = number === undefined ? undefined : parseWriteIssue(issue, nameWithOwner, number);
+      const active = !isArchived && hasIssuesEnabled;
+      const enabled = active && selected !== undefined && isRecord(issue) ? issue : null;
+      const capabilities = {
+        canCreate: active,
+        canComment: enabled?.locked === false,
+        canEdit: enabled?.viewerCanUpdate === true,
+        canClose: selected?.state === 'OPEN' && enabled?.viewerCanClose === true,
+        canReopen: selected?.state === 'CLOSED' && enabled?.viewerCanReopen === true,
+      };
+      return { repositoryId: id, nameWithOwner, selected, capabilities };
+    });
+  return { token, ...target };
+}
+
+export async function getProjectGithubIssueWriteCapabilities(payload: unknown, isLive?: () => boolean) {
+  requireIssueWriteSession(isLive);
+  if (!isRecord(payload) || !hasOnlyKeys(payload, ['projectId', 'number']) ||
+      !boundedText(payload.projectId, 256) || (payload.number !== undefined && !isIssueNumber(payload.number))) {
+    throw new Error('Invalid GitHub issue write request');
+  }
+  const target = await getIssueWriteTarget(payload.projectId, payload.number);
+  requireIssueWriteSession(isLive);
+  return target.capabilities;
+}
+
+const ISSUE_WRITE_PERMISSION = {
+  create: 'canCreate', comment: 'canComment', edit: 'canEdit', close: 'canClose', reopen: 'canReopen',
+} as const;
+
+function buildIssueMutation(write: IssueWrite, repositoryId: string, issueId?: string) {
+  if (write.operation === 'create') {
+    return { field: 'createIssue', query: CREATE_ISSUE, input: { repositoryId, title: write.title, body: write.body } };
+  }
+  if (issueId === undefined) throw new Error(WRITE_TARGET_ERROR);
+  switch (write.operation) {
+    case 'comment': return { field: 'addComment', query: ADD_COMMENT, input: { subjectId: issueId, body: write.body } };
+    case 'edit': return { field: 'updateIssue', query: UPDATE_ISSUE, input: { id: issueId, title: write.title, body: write.body } };
+    case 'close': return { field: 'closeIssue', query: CLOSE_ISSUE, input: { issueId } };
+    case 'reopen': return { field: 'reopenIssue', query: REOPEN_ISSUE, input: { issueId } };
+  }
+}
+
+export async function mutateProjectGithubIssue(payload: unknown, isLive?: () => boolean) {
+  requireIssueWriteSession(isLive);
+  const write = parseIssueWrite(payload);
+  const { token, repositoryId, nameWithOwner, selected, capabilities } = await getIssueWriteTarget(write.projectId, write.number);
+  if (!capabilities[ISSUE_WRITE_PERMISSION[write.operation]]) throw new Error(WRITE_DENIED);
+  const { field, query, input } = buildIssueMutation(write, repositoryId, selected?.id);
+  // No async gap between checking the original Viewer cookie and starting fetch.
+  requireIssueWriteSession(isLive);
+  return requestGithubIssues(token, query, { input }, WRITE_DENIED, response => {
+    if (!isRecord(response) || response.errors || !isRecord(response.data)) throw new Error(WRITE_DENIED);
+    const result = response.data[field];
+    if (!isRecord(result)) throw new Error(WRITE_DENIED);
+    const returned = field === 'addComment' ? result.subject : result.issue;
+    if (!isRecord(returned) || !isRecord(returned.repository) || returned.repository.nameWithOwner !== nameWithOwner) {
+      throw new Error(WRITE_DENIED);
+    }
+    const issue = parseWriteIssue(returned, nameWithOwner, write.number);
+    if ((selected && issue.id !== selected.id) || (write.operation === 'close' && issue.state !== 'CLOSED') ||
+        (write.operation === 'reopen' && issue.state !== 'OPEN')) throw new Error(WRITE_DENIED);
+    // GitHub's comment edge is nullable. The Issue subject is required to verify the target either way.
+    if (field === 'addComment' && result.commentEdge != null) {
+      const edge = result.commentEdge;
+      if (!isRecord(edge) || !isRecord(edge.node) || !isRecord(edge.node.issue) || edge.node.issue.id !== issue.id) {
+        throw new Error(WRITE_DENIED);
+      }
+    }
+    return { operation: write.operation, number: issue.number, url: issue.url };
+  });
+}
+
 async function requestGithubIssues<T>(
   token: string, query: string, variables: object, requestError: string, parse: (data: unknown) => T,
 ): Promise<T> {

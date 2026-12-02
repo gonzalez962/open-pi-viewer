@@ -2,7 +2,10 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { EventEmitter } from 'node:events';
 import { handleIpcCommand, addSseClient, removeSseClient } from './web-ipc-bridge';
 import { createOAuthAccess } from './bridge/oauth-access';
-import { DETAIL_ERROR, PRIVATE_ISSUE_DETAIL } from './bridge/github-issues';
+import {
+  DETAIL_ERROR, GITHUB_ISSUE_WRITE_SESSION_ERROR, GithubIssueWriteSessionError, isGithubIssueWriteCommand, PRIVATE_ISSUE_DETAIL,
+} from './bridge/github-issues';
+import { TLSSocket } from 'node:tls';
 import { oauthManager } from './bridge/oauth';
 import { createWebAuth, validateSameOrigin, type WebAuthConfig } from './bridge/web-auth';
 import { openDownloadWorkspaceFile } from './bridge/paths';
@@ -18,8 +21,17 @@ export interface MiddlewareApp {
   use(route: string, handler: Middleware): void;
 }
 
+function hasGithubIssueWriteOrigin(req: IncomingMessage, secureCookie: boolean): boolean {
+  const source = req.headers.origin || req.headers.referer;
+  if (!source || !validateSameOrigin(req)) return false;
+  // Use the actual socket or the explicit HTTPS reverse proxy setting, not forwarded headers.
+  const protocol = req.socket instanceof TLSSocket || secureCookie ? 'https:' : 'http:';
+  return new URL(source).protocol === protocol;
+}
+
 export function installWebApi(app: MiddlewareApp, server: EventEmitter | null, authConfig: WebAuthConfig, pushConfig: WebPushConfig = resolveWebPushConfig(), options: { dockerRunner?: DockerRunner } = {}) {
   const webAuth = createWebAuth(authConfig);
+  const secureCookie = authConfig.secureCookie ?? (process.env.PI_VIEWER_AUTH_SECURE_COOKIE === 'true');
   const oauthAccess = createOAuthAccess();
   const activeWebAuthSseClients = new Map<string, Set<ServerResponse>>();
 
@@ -316,10 +328,29 @@ export function installWebApi(app: MiddlewareApp, server: EventEmitter | null, a
     });
 
     req.on("end", async () => {
+      let githubIssueWrite = false;
       try {
         const { cmd, args } = JSON.parse(body || "{}");
         if (cmd === "get_project_github_issue_detail") {
           res.setHeader("Cache-Control", "no-store");
+        }
+        githubIssueWrite = isGithubIssueWriteCommand(cmd);
+        if (githubIssueWrite) {
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('Content-Type', 'application/json');
+          const reject = (status: number, error: string) => {
+            res.statusCode = status;
+            res.end(JSON.stringify({ error }));
+          };
+          if (!webAuth.isEnabled()) {
+            return reject(403, 'Viewer authentication is required for GitHub issue writes');
+          }
+          if (!hasGithubIssueWriteOrigin(req, secureCookie)) {
+            return reject(403, 'Origin validation failed: access denied');
+          }
+          if (!hasLivePrivateIssueSession?.()) {
+            return reject(401, GITHUB_ISSUE_WRITE_SESSION_ERROR);
+          }
         }
         if (isTerminalCommand(cmd)) {
           const terminalAccess = validateTerminalAccess(req, webAuth);
@@ -368,7 +399,11 @@ export function installWebApi(app: MiddlewareApp, server: EventEmitter | null, a
           res.end(JSON.stringify({ error: access.error }));
           return;
         }
-        const result = await handleIpcCommand(cmd, args, { oauthOwner: access.owner, hasLivePrivateIssueSession });
+        const result = await handleIpcCommand(cmd, args, {
+          oauthOwner: access.owner,
+          hasLivePrivateIssueSession,
+          hasLiveGithubIssueWriteSession: githubIssueWrite ? hasLivePrivateIssueSession : undefined,
+        });
         if (cmd === "get_project_github_issue_detail" && result && typeof result === "object" &&
             PRIVATE_ISSUE_DETAIL in result && !hasLivePrivateIssueSession?.()) {
           throw new Error(DETAIL_ERROR);
@@ -378,7 +413,7 @@ export function installWebApi(app: MiddlewareApp, server: EventEmitter | null, a
         res.end(JSON.stringify({ result }));
       } catch (err: any) {
         res.setHeader("Content-Type", "application/json");
-        res.statusCode = 200;
+        res.statusCode = githubIssueWrite && err instanceof GithubIssueWriteSessionError ? 401 : 200;
         res.end(JSON.stringify({ error: err?.message || String(err) }));
       }
     });
