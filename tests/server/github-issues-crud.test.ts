@@ -31,13 +31,14 @@ type IpcResponse = {
 
 type FixtureOptions = {
   authEnabled?: boolean;
+  secureCookie?: boolean;
   savedPat?: boolean;
   storedGh?: boolean;
   ambientTokens?: boolean;
 };
 
 async function fixture(t: TestContext, options: FixtureOptions = {}) {
-  const { authEnabled = true, savedPat = true, storedGh = false, ambientTokens = false } = options;
+  const { authEnabled = true, secureCookie = false, savedPat = true, storedGh = false, ambientTokens = false } = options;
   // Keep the default-access check independent of the parent environment.
   const env = [[legacyPrivateFlag, undefined], ...githubTokenOverrides.map(key =>
     [key, ambientTokens ? `synthetic-ambient-${key}` : undefined] as const)] as const;
@@ -141,7 +142,7 @@ async function fixture(t: TestContext, options: FixtureOptions = {}) {
 
   installWebApi({ use(route: string | Middleware, handler?: Middleware) {
     layers.push(typeof route === 'string' ? { route, handler: handler! } : { handler: route });
-  } }, server, { enabled: authEnabled, key: loginKey }, { available: false });
+  } }, server, { enabled: authEnabled, key: loginKey, secureCookie }, { available: false });
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', resolve);
@@ -149,7 +150,9 @@ async function fixture(t: TestContext, options: FixtureOptions = {}) {
   const address = server.address();
   assert.ok(address && typeof address === 'object');
   const base = `http://127.0.0.1:${address.port}`;
-  const post = (route: string, input: unknown, cookie?: string, origin: string | null = base) => new Promise<IpcResponse>((resolve, reject) => {
+  // A TLS-terminating proxy still connects to the fixture over HTTP.
+  const ingressOrigin = secureCookie ? base.replace('http:', 'https:') : base;
+  const post = (route: string, input: unknown, cookie?: string, origin: string | null = ingressOrigin) => new Promise<IpcResponse>((resolve, reject) => {
     const req = http.request(base + route, {
       method: 'POST', headers: { ...(origin === null ? {} : { origin }), 'content-type': 'application/json', ...(cookie ? { cookie } : {}) },
     }, res => {
@@ -189,7 +192,7 @@ async function fixture(t: TestContext, options: FixtureOptions = {}) {
   }
 
   return {
-    ipc, calls, responses, ghCalls, authorizations,
+    ipc, calls, responses, ghCalls, authorizations, base,
     logout: () => post('/api/auth/logout', {}, cookie),
     upstreamCount: () => upstream.mock.callCount(),
     spawnCount: () => spawn.mock.callCount(),
@@ -202,7 +205,6 @@ const close = { ...payload, operation: 'close' };
 const errors = {
   session: 'Unauthorized: Web login session required',
   origin: 'Origin validation failed: access denied',
-  disabled: 'Viewer authentication is required for GitHub issue writes',
   invalid: 'Invalid GitHub issue write request',
   login: 'Sign in with gh auth login --hostname github.com to write GitHub issues',
   denied: 'GitHub denied this issue operation',
@@ -231,14 +233,63 @@ function assertNoMutation(f: Fixture) {
   assert.ok(f.calls.every(({ query }) => !/\bmutation\b/.test(query)), 'must not dispatch any GraphQL mutation');
 }
 
-test('S1.1a denies a write when Viewer auth is disabled', async t => {
-  const f = await fixture(t, { authEnabled: false, storedGh: true });
+test('External perimeter S1.2 looks up same-origin capabilities via stored gh without a Viewer login', async t => {
+  const f = await fixture(t, { authEnabled: false, storedGh: true, ambientTokens: true });
   const before = await f.ipc('get_viewer_storage');
+  f.responses.push(target());
+  const response = await f.ipc(capabilities, payload);
+  assertResult(response, allowed);
+  assert.equal(response.cacheControl, 'no-store');
+  assert.equal(f.upstreamCount(), 1);
+  assert.deepEqual(f.ghCalls, [storedAuth]);
+  assert.deepEqual(f.authorizations, [`Bearer ${cliToken}`]);
+  assertTargetQuery(f.calls[0]!);
+  assertNoMutation(f);
+  assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
+});
+
+test('External perimeter S1.2 closes a same-origin issue via stored gh behind an HTTPS proxy', async t => {
+  const f = await fixture(t, { authEnabled: false, secureCookie: true, storedGh: true, ambientTokens: true });
+  const before = await f.ipc('get_viewer_storage');
+  f.responses.push(target(), { data: { closeIssue: { issue: { ...issue, state: 'CLOSED' } } } });
   const response = await f.ipc(mutate, close);
+  assertResult(response, { operation: 'close', ...issueResult });
+  assert.equal(response.cacheControl, 'no-store');
+  assert.equal(f.upstreamCount(), 2);
+  assert.deepEqual(f.ghCalls, [storedAuth]);
+  assert.deepEqual(f.authorizations, Array(2).fill(`Bearer ${cliToken}`));
+  assertTargetQuery(f.calls[0]!);
+  assertMutation(f.calls[1]!, 'closeIssue', { issueId });
+  assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
+});
+
+test('External perimeter S1.2 denies missing, foreign or wrong-scheme origin before write dispatch', async t => {
+  const f = await fixture(t, { authEnabled: false, secureCookie: true, storedGh: true });
+  const before = await f.ipc('get_viewer_storage');
+  const replies = [];
+  for (const origin of [null, 'https://cross-origin.invalid', f.base]) {
+    replies.push(await f.ipc(capabilities, payload, false, origin), await f.ipc(mutate, close, false, origin));
+  }
   assert.equal(f.upstreamCount(), 0);
   assert.equal(f.spawnCount(), 0);
   assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
-  assertError(response, 403, errors.disabled);
+  for (const reply of replies) {
+    assertError(reply, 403, errors.origin);
+    assert.equal(reply.cacheControl, 'no-store');
+  }
+});
+
+test('External perimeter S1.2 refuses capabilities and writes without a stored gh identity', async t => {
+  const f = await fixture(t, { authEnabled: false, ambientTokens: true });
+  const before = await f.ipc('get_viewer_storage');
+  const replies = [await f.ipc(capabilities, payload), await f.ipc(mutate, close)];
+  assert.equal(f.upstreamCount(), 0);
+  assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
+  for (const reply of replies) {
+    assertError(reply, 200, errors.login);
+    assert.equal(reply.cacheControl, 'no-store');
+  }
+  assert.deepEqual(f.ghCalls, [storedAuth, storedAuth]);
 });
 
 test('S1.1b denies a missing session and an absent or foreign origin before dispatch', async t => {
