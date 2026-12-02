@@ -74,6 +74,23 @@
   gap: 8px 16px;
 }
 .github-issues-detail-header h3 { margin: 0; }
+.github-issues-editor { display: grid; gap: 8px; margin-block: 12px; }
+.github-issues-editor label { display: grid; gap: 4px; min-width: 0; }
+.github-issues-editor :is(input, textarea) {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid var(--border-color, #454545);
+  border-radius: 6px;
+  background: var(--bg-secondary, #242833);
+  color: inherit;
+  font: inherit;
+}
+.github-issues-editor textarea { resize: vertical; }
+.github-issues-write-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.github-issues-detail-header ~ .github-issues-write-actions:not(:empty) { margin-block: 12px; }
+.github-issues-write-feedback { margin: 0 0 12px; }
 .github-issue-markdown {
   min-width: 0;
   width: 100%;

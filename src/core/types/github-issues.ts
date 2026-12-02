@@ -24,6 +24,31 @@ export interface GitHubIssueDetail {
   body: string;
 }
 
+export type GetProjectGitHubIssueWriteCapabilitiesPayload = { projectId: string; number?: number };
+
+export interface GitHubIssueWriteCapabilities {
+  canCreate: boolean;
+  canComment: boolean;
+  canEdit: boolean;
+  canClose: boolean;
+  canReopen: boolean;
+}
+
+export type MutateProjectGitHubIssuePayload = { projectId: string } & (
+  | { operation: 'create'; title: string; body: string; number?: never }
+  | { operation: 'comment'; number: number; body: string }
+  | { operation: 'edit'; number: number; title: string; body: string }
+  | { operation: 'close' | 'reopen'; number: number }
+);
+
+export type GitHubIssueWriteOperation = MutateProjectGitHubIssuePayload['operation'];
+
+export interface GitHubIssueWriteResult {
+  operation: GitHubIssueWriteOperation;
+  number: number;
+  url: string;
+}
+
 export interface GitHubIssuesPage {
   repo: string;
   issues: Array<{ number: number; title: string; state: GitHubIssueState; labels: string[]; url: string; author: string | null }>;

@@ -97,7 +97,7 @@ async function expectRequest(page: Page, cmd: Command, index: number, payload: o
     const { calls } = (window as unknown as { fixtureIpc: MockIpc }).fixtureIpc;
     return calls.filter(call => call.cmd === name)[index]?.args;
   }, { name: cmds[cmd], index }).catch(error => {
-    throw new Error(`Expected browser IPC ${cmds[cmd]} #${index + 1} with ${JSON.stringify(payload)}`, { cause: error });
+    throw new Error(`Expected browser IPC ${cmds[cmd]} #${index + 1} with ${JSON.stringify(payload)}: ${String(error)}`);
   });
   assert.deepEqual(await args.jsonValue(), { payload });
 }
@@ -257,7 +257,9 @@ for (const operation of operations) {
       if (await back(page).isVisible()) await back(page).click();
       await showList(page, listIndex + 1, listPayload, operation === 'create' ? [changed, selected, neighbor] : [changed, neighbor]);
       await button(page, changed.title).waitFor();
-      const row = dialog(page).getByRole('listitem').filter({ has: button(page, changed.title) });
+      const row = dialog(page).getByRole('listitem').filter({
+        has: page.getByRole('button', { name: changed.title, exact: true }),
+      });
       await row.getByText(new RegExp(`^${changed.state}$`, 'i')).waitFor();
       assert.equal(await stateFilter(page).inputValue(), listPayload.state);
     }
