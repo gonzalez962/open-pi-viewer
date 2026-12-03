@@ -13,6 +13,10 @@ const detailCommand = 'get_project_github_issue_detail';
 const listCommand = 'list_project_github_issues';
 const pat = 'synthetic-issue-detail-pat';
 const loginKey = 'synthetic-issue-detail-viewer-key';
+const cliToken = 'synthetic-issue-detail-stored-gh-token';
+const legacyPrivateFlag = 'PI_VIEWER_GITHUB_PRIVATE_ISSUES_ENABLED';
+const githubTokenOverrides = ['GH_TOKEN', 'github_token', 'GH_ENTERPRISE_TOKEN', 'GitHub_Enterprise_Token'];
+const hiddenIssue = { errors: [{ message: 'Synthetic repository permission denied' }] };
 const repo = 'fixture-owner/origin-repo';
 const number = 1;
 const payload = { projectId: 'project', number };
@@ -25,7 +29,28 @@ type IpcResponse = {
   body: unknown;
 };
 
-async function fixture(t: TestContext) {
+type FixtureOptions = {
+  authEnabled?: boolean;
+  secureCookie?: boolean;
+  savedPat?: boolean;
+  storedGh?: boolean;
+  ambientTokens?: boolean;
+};
+
+async function fixture(t: TestContext, options: FixtureOptions = {}) {
+  const { authEnabled = true, secureCookie = false, savedPat = true, storedGh = false, ambientTokens = false } = options;
+  // Keep the default-access check independent of the parent environment.
+  const env = [[legacyPrivateFlag, undefined], ...githubTokenOverrides.map(key =>
+    [key, ambientTokens ? `synthetic-ambient-${key}` : undefined] as const)] as const;
+  for (const [key, value] of env) {
+    const previous = process.env[key];
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-github-issue-detail-'));
   const layers: { route?: string; handler: Middleware }[] = [];
   const server = http.createServer((req, res) => {
@@ -60,46 +85,64 @@ async function fixture(t: TestContext) {
     origins.set(cwd, origin);
     return { id, path: cwd, createdAt: '2026-01-01T00:00:00Z', lastOpenedAt: '2026-01-01T00:00:00Z' };
   });
-  // The origin resolver sees local Git results, but nothing can launch git or gh.
+  // No real subprocesses or requests leave this fixture.
+  const ghCalls: { args: string[]; overrides: string[] }[] = [];
   const spawn = t.mock.method(childProcess, 'spawn', (file: string, args: string[], options: childProcess.SpawnOptions) => {
-    assert.equal(file, 'git', 'no credential lookup subprocess or other executable');
-    assert.ok(typeof options.cwd === 'string' && origins.has(options.cwd));
     let stdout = '';
+    let stderr = '';
     let exitCode = 0;
-    if (args[0] === 'rev-parse') {
-      assert.deepEqual(args, ['rev-parse', '--show-prefix']);
-      stdout = '\n';
+    if (file === 'gh') {
+      ghCalls.push({ args, overrides: githubTokenOverrides.filter(key =>
+        !options.env || Object.keys(options.env).some(name => name.toUpperCase() === key.toUpperCase())) });
+      assert.deepEqual(args, ['auth', 'token', '--hostname', 'github.com']);
+      if (storedGh) stdout = `${cliToken}\n`;
+      else {
+        exitCode = 1;
+        stderr = 'Synthetic stored gh login unavailable';
+      }
     } else {
-      assert.deepEqual(args, ['config', '--local', '--null', '--get-all', 'remote.origin.url']);
-      const origin = origins.get(options.cwd);
-      if (origin === undefined) exitCode = 1;
-      else stdout = `${origin}\0`;
+      assert.equal(file, 'git', 'no other executable may run');
+      assert.ok(typeof options.cwd === 'string' && origins.has(options.cwd));
+      if (args[0] === 'rev-parse') {
+        assert.deepEqual(args, ['rev-parse', '--show-prefix']);
+        stdout = '\n';
+      } else {
+        assert.deepEqual(args, ['config', '--local', '--null', '--get-all', 'remote.origin.url']);
+        const origin = origins.get(options.cwd);
+        if (origin === undefined) exitCode = 1;
+        else stdout = `${origin}\0`;
+      }
     }
     const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() });
     queueMicrotask(() => {
       child.stdout.emit('data', Buffer.from(stdout));
+      child.stderr.emit('data', Buffer.from(stderr));
       child.emit('close', exitCode, null);
     });
     return child;
   });
 
   const calls: GraphqlCall[] = [];
-  const responses: object[] = [];
+  const authorizations: (string | null)[] = [];
+  const responses: (object | (() => Promise<Response>))[] = [];
   const upstream = t.mock.method(globalThis, 'fetch', async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
     const request = new Request(input, init);
     assert.equal(request.url, 'https://api.github.com/graphql');
     assert.equal(request.method, 'POST');
-    assert.equal(request.headers.get('authorization'), `Bearer ${pat}`);
+    const authorization = request.headers.get('authorization');
+    authorizations.push(authorization);
+    assert.ok(authorization === `Bearer ${pat}` || (storedGh && authorization === `Bearer ${cliToken}`));
     assert.equal(request.redirect, 'error');
     calls.push(await request.json() as GraphqlCall);
     const response = responses.shift();
     assert.ok(response, 'unexpected GitHub request');
-    return Response.json(response);
+    if (typeof response === 'function') return response();
+    return response instanceof Response ? response : Response.json(response);
   });
 
   installWebApi({ use(route: string | Middleware, handler?: Middleware) {
     layers.push(typeof route === 'string' ? { route, handler: handler! } : { handler: route });
-  } }, server, { enabled: true, key: loginKey }, { available: false });
+  } }, server, { enabled: authEnabled, key: loginKey, secureCookie }, { available: false });
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', resolve);
@@ -107,9 +150,11 @@ async function fixture(t: TestContext) {
   const address = server.address();
   assert.ok(address && typeof address === 'object');
   const base = `http://127.0.0.1:${address.port}`;
-  const post = (route: string, input: unknown, cookie?: string) => new Promise<IpcResponse>((resolve, reject) => {
+  // A TLS-terminating proxy still connects to the fixture over HTTP.
+  const ingressOrigin = secureCookie ? base.replace('http:', 'https:') : base;
+  const post = (route: string, input: unknown, cookie?: string, origin: string | null = ingressOrigin) => new Promise<IpcResponse>((resolve, reject) => {
     const req = http.request(base + route, {
-      method: 'POST', headers: { origin: base, 'content-type': 'application/json', ...(cookie ? { cookie } : {}) },
+      method: 'POST', headers: { ...(origin === null ? {} : { origin }), 'content-type': 'application/json', ...(cookie ? { cookie } : {}) },
     }, res => {
       let raw = '';
       res.setEncoding('utf8');
@@ -126,21 +171,29 @@ async function fixture(t: TestContext) {
     req.on('error', reject);
     req.end(JSON.stringify(input));
   });
-  const login = await post('/api/auth/login', { key: loginKey });
-  assert.equal(login.status, 200);
-  assert.deepEqual(login.body, { ok: true });
-  assert.ok(login.cookie);
-  const ipc = (cmd: string, input?: unknown) => post('/api/ipc', { cmd, args: { payload: input } }, login.cookie);
+  let cookie: string | undefined;
+  if (authEnabled) {
+    const login = await post('/api/auth/login', { key: loginKey });
+    assert.equal(login.status, 200);
+    assert.deepEqual(login.body, { ok: true });
+    assert.ok(login.cookie);
+    cookie = login.cookie;
+  }
+  const ipc = (cmd: string, input?: unknown, useSession = true, origin?: string | null) =>
+    post('/api/ipc', { cmd, args: { payload: input } }, useSession ? cookie : undefined, origin);
   const registry = { activeProjectId: payload.projectId, projects };
   const saved = await ipc('update_viewer_storage_key', { key: 'projects', value: registry });
   assert.equal(saved.status, 200);
   assert.deepEqual((saved.body as { result?: { projects?: unknown } }).result?.projects, registry);
-  const credential = await ipc('save_github_credential', { token: pat });
-  assert.equal(credential.status, 200);
-  assert.deepEqual(credential.body, { result: { configured: true } });
+  if (savedPat) {
+    const credential = await ipc('save_github_credential', { token: pat });
+    assert.equal(credential.status, 200);
+    assert.deepEqual(credential.body, { result: { configured: true } });
+  }
 
   return {
-    ipc, calls, responses,
+    ipc, calls, responses, ghCalls, authorizations, base,
+    logout: () => post('/api/auth/logout', {}, cookie),
     upstreamCount: () => upstream.mock.callCount(),
     spawnCount: () => spawn.mock.callCount(),
   };
@@ -178,7 +231,9 @@ function redactedError(response: IpcResponse, ...redact: string[]): string {
   const error = (response.body as { error?: unknown })?.error;
   assert.ok(typeof error === 'string' && error.trim());
   assert.deepEqual(response.body, { error });
-  for (const value of [pat, loginKey, ...redact]) assert.ok(!error.includes(value), 'IPC error must be redacted');
+  for (const value of [pat, loginKey, cliToken, ...githubTokenOverrides.map(key => `synthetic-ambient-${key}`), ...redact]) {
+    assert.ok(!error.includes(value), 'IPC error must be redacted');
+  }
   return error;
 }
 
@@ -286,4 +341,177 @@ test('S2.1 listing neither requests nor returns issue bodies', async t => {
   assert.equal(f.upstreamCount(), 1);
   assert.match(f.calls[0].query, /\bissues\s*\(/);
   assert.doesNotMatch(f.calls[0].query, /\b(?:body|bodyText|bodyHTML)\b/);
+});
+
+function assertStoredGhLookups(ghCalls: { args: string[]; overrides: string[] }[], count: number) {
+  assert.deepEqual(ghCalls, Array.from({ length: count }, () => ({
+    args: ['auth', 'token', '--hostname', 'github.com'], overrides: [],
+  })));
+}
+
+function assertSessionRequired(response: IpcResponse) {
+  assert.equal(response.status, 401);
+  assertNoStore(response);
+  assert.deepEqual(response.body, { error: 'Unauthorized: Web login session required' });
+}
+
+test('S1.1 keeps the public PAT fast path when stored gh is available', async t => {
+  const f = await fixture(t, { storedGh: true });
+  f.responses.push(githubDetail('PUBLIC', number, markdown));
+  const response = await f.ipc(detailCommand, payload);
+  assert.equal(response.status, 200);
+  assertNoStore(response);
+  assert.deepEqual(response.body, { result: { number, body: markdown } });
+  assert.deepEqual(f.authorizations, [`Bearer ${pat}`]);
+  assertStoredGhLookups(f.ghCalls, 0);
+  assertDetailQuery(f.calls[0]);
+});
+
+test('S1.1 falls back from PAT private or hidden detail to the stored gh login without a feature flag', async t => {
+  const f = await fixture(t, { storedGh: true, ambientTokens: true });
+  const before = await f.ipc('get_viewer_storage');
+  for (const [index, patResult] of [githubDetail('PRIVATE', number, 'Synthetic PAT body'), hiddenIssue].entries()) {
+    f.responses.push(patResult, githubDetail('PRIVATE', number, markdown));
+    const response = await f.ipc(detailCommand, payload);
+    assert.equal(response.status, 200);
+    assertNoStore(response);
+    assert.deepEqual(response.body, { result: { number, body: markdown } });
+    assertStoredGhLookups(f.ghCalls, index + 1);
+  }
+  assert.deepEqual(f.authorizations, [`Bearer ${pat}`, `Bearer ${cliToken}`, `Bearer ${pat}`, `Bearer ${cliToken}`]);
+  f.calls.forEach(assertDetailQuery);
+  assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
+});
+
+test('S1.2 no Viewer session is denied before any origin or credential lookup', async t => {
+  const f = await fixture(t, { storedGh: true });
+  const before = await f.ipc('get_viewer_storage');
+  assertSessionRequired(await f.ipc(detailCommand, payload, false));
+  assert.equal(f.spawnCount(), 0);
+  assert.equal(f.upstreamCount(), 0);
+  assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
+});
+
+for (const [ingress, secureCookie] of [['HTTP', false], ['HTTPS proxy', true]] as const) {
+  test(`External perimeter S1.1 reads same-origin private detail with stored gh over ${ingress}`, async t => {
+    const f = await fixture(t, { authEnabled: false, secureCookie, storedGh: true, ambientTokens: true });
+    const before = await f.ipc('get_viewer_storage');
+    f.responses.push(githubDetail('PRIVATE', number, 'Synthetic PAT body'), githubDetail('PRIVATE', number, markdown));
+    const response = await f.ipc(detailCommand, payload);
+    assert.equal(response.status, 200);
+    assertNoStore(response);
+    assert.deepEqual(response.body, { result: { number, body: markdown } });
+    assert.deepEqual(f.authorizations, [`Bearer ${pat}`, `Bearer ${cliToken}`]);
+    assertStoredGhLookups(f.ghCalls, 1);
+    f.calls.forEach(assertDetailQuery);
+    assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
+  });
+}
+
+test('External perimeter S1.1 denies PAT and ambient private detail without stored gh', async t => {
+  const f = await fixture(t, { authEnabled: false, ambientTokens: true });
+  const before = await f.ipc('get_viewer_storage');
+  f.responses.push(githubDetail('PRIVATE', number, markdown));
+  redactedError(await f.ipc(detailCommand, payload), markdown, 'Synthetic stored gh login unavailable');
+  assert.deepEqual(f.authorizations, [`Bearer ${pat}`]);
+  assertStoredGhLookups(f.ghCalls, 1);
+  assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
+});
+
+test('External perimeter S1.2 preserves public detail but denies private detail for missing, foreign or wrong-scheme origin', async t => {
+  const f = await fixture(t, { authEnabled: false, secureCookie: true, storedGh: true });
+  const before = await f.ipc('get_viewer_storage');
+  for (const origin of [null, 'https://cross-origin.invalid', f.base]) {
+    f.responses.push(githubDetail('PRIVATE', number, markdown));
+    assert.equal(redactedError(await f.ipc(detailCommand, payload, false, origin), markdown),
+      'Could not read this GitHub issue');
+    f.responses.push(githubDetail('PUBLIC', number, markdown));
+    const response = await f.ipc(detailCommand, payload, false, origin);
+    assert.equal(response.status, 200);
+    assertNoStore(response);
+    assert.deepEqual(response.body, { result: { number, body: markdown } });
+    assertStoredGhLookups(f.ghCalls, 0);
+  }
+  assert.deepEqual(f.authorizations, Array(6).fill(`Bearer ${pat}`));
+  f.calls.forEach(assertDetailQuery);
+  assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
+});
+
+test('S1.2 without a stored gh login neither the PAT nor ambient tokens grant private access', async t => {
+  const f = await fixture(t, { ambientTokens: true });
+  const before = await f.ipc('get_viewer_storage');
+  f.responses.push(githubDetail('PRIVATE', number, markdown));
+  redactedError(await f.ipc(detailCommand, payload), markdown, 'Synthetic stored gh login unavailable');
+  assert.deepEqual(f.authorizations, [`Bearer ${pat}`]);
+  assertStoredGhLookups(f.ghCalls, 1);
+  assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
+});
+
+test('S1.2 detail rejects unexpected client fields', async t => {
+  const f = await fixture(t, { storedGh: true });
+  const before = await f.ipc('get_viewer_storage');
+  for (const extra of [{ privateIssuesEnabled: true }, { token: 'synthetic-client-token' }, { path: 'another-project' }]) {
+    redactedError(await f.ipc(detailCommand, { ...payload, ...extra }), 'synthetic-client-token', 'another-project');
+    assert.equal(f.spawnCount(), 0);
+    assert.equal(f.upstreamCount(), 0);
+  }
+  assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
+});
+
+test('S1.2 logout before the deferred upstream reply prevents private detail release', async t => {
+  const f = await fixture(t, { savedPat: false, storedGh: true });
+  let markStarted!: () => void;
+  const started = new Promise<void>(resolve => { markStarted = resolve; });
+  let releaseReply!: () => void;
+  const release = new Promise<void>(resolve => { releaseReply = resolve; });
+  f.responses.push(async () => {
+    markStarted();
+    await release;
+    return Response.json(githubDetail('PRIVATE', number, markdown));
+  });
+  const pending = f.ipc(detailCommand, payload);
+  try {
+    await Promise.race([started, pending.then(() => { throw new Error('Detail ended before the upstream lookup'); })]);
+    const logout = await f.logout();
+    assert.equal(logout.status, 200);
+    assert.deepEqual(logout.body, { ok: true });
+  } finally {
+    releaseReply();
+  }
+  const response = await pending;
+  if (response.status === 401) assertSessionRequired(response);
+  else redactedError(response, markdown);
+  assertSessionRequired(await f.ipc(detailCommand, payload));
+  assert.deepEqual(f.authorizations, [`Bearer ${cliToken}`]);
+  assertStoredGhLookups(f.ghCalls, 1);
+  assertDetailQuery(f.calls[0]);
+});
+
+test('S1.3 rejects gh permission failures, malformed or mismatched responses, and oversized private detail', async t => {
+  const f = await fixture(t, { savedPat: false, storedGh: true });
+  const before = await f.ipc('get_viewer_storage');
+  const boundary = 'é'.repeat(128 * 1024);
+  f.responses.push(githubDetail('PRIVATE', number, boundary));
+  const accepted = await f.ipc(detailCommand, payload);
+  assert.equal(accepted.status, 200);
+  assertNoStore(accepted);
+  assert.deepEqual(accepted.body, { result: { number, body: boundary } });
+
+  const denied = [
+    new Response(markdown, { status: 403 }), hiddenIssue, new Response(markdown),
+    githubDetail('PRIVATE', number, markdown, 'other-owner/other-repo'),
+    githubDetail('PRIVATE', number + 1, markdown),
+    ...['INTERNAL', 'UNKNOWN', null, undefined].map(visibility => githubDetail(visibility, number, markdown)),
+    githubDetail('PRIVATE', number, `${boundary}${markdown}`),
+    { ...githubDetail('PRIVATE', number, markdown), extra: 'x'.repeat(2 * 1024 * 1024) },
+  ];
+  for (const [index, upstream] of denied.entries()) {
+    f.responses.push(upstream);
+    redactedError(await f.ipc(detailCommand, payload), markdown, boundary, 'other-owner/other-repo', 'Synthetic repository permission denied');
+    assert.equal(f.upstreamCount(), index + 2);
+  }
+  assert.deepEqual(f.authorizations, Array(denied.length + 1).fill(`Bearer ${cliToken}`));
+  assertStoredGhLookups(f.ghCalls, denied.length + 1);
+  f.calls.forEach(assertDetailQuery);
+  assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
 });
