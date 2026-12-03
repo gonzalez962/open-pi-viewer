@@ -26,7 +26,7 @@ const QUERY = `query ProjectGitHubIssues(
     nameWithOwner
     issues(first: $first, after: $after, last: $last, before: $before, filterBy: $filter, orderBy: $order) {
       pageInfo { hasNextPage hasPreviousPage startCursor endCursor }
-      nodes { number title state url author { login } labels(first: 100) { nodes { name } } }
+      nodes { number title state url author { login } comments { totalCount } labels(first: 100) { nodes { name } } }
     }
   }
 }`;
@@ -146,7 +146,8 @@ function parseResponse(data: unknown) {
   }
   const issues = connection.nodes.map((node: unknown) => {
     if (!isRecord(node)) throw new Error(REQUEST_ERROR);
-    const { number, title, state, url, labels, author } = node;
+    const { number, title, state, url, labels, author, comments } = node;
+    const count = isRecord(comments) ? comments.totalCount : undefined;
     const labelNodes = labels === null ? [] : isRecord(labels) ? labels.nodes : undefined;
     if (typeof number !== 'number' || !Number.isSafeInteger(number) || number < 1 || typeof title !== 'string' ||
         (state !== 'OPEN' && state !== 'CLOSED') || url !== `https://github.com/${repo}/issues/${number}` ||
@@ -154,6 +155,7 @@ function parseResponse(data: unknown) {
     return {
       number, title, state: state === 'OPEN' ? 'open' as const : 'closed' as const, url,
       author: isRecord(author) && typeof author.login === 'string' ? author.login : null,
+      ...(typeof count === 'number' && Number.isSafeInteger(count) && count >= 0 ? { commentCount: count } : {}),
       labels: labelNodes.map((label: unknown) => {
         if (!isRecord(label) || typeof label.name !== 'string') throw new Error(REQUEST_ERROR);
         return label.name;
