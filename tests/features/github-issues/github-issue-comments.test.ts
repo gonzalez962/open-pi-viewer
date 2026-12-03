@@ -233,23 +233,46 @@ test('S2.2 refreshes the latest comments only after a confirmed post without lea
     canCreate: false, canComment: true, canEdit: false, canClose: false, canReopen: false,
   } });
   const posted = comment('posted', 'New fixture comment', 15);
-  await dialog(page).getByRole('textbox', { name: 'Comment', exact: true }).fill(posted.body);
-  await button(page, 'Post comment').click();
+  const editor = dialog(page).getByRole('textbox', { name: 'Comment', exact: true });
+  const post = button(page, 'Post comment');
+  const status = dialog(page).getByRole('status').filter({ hasText: /^Posting comment\u2026$/ });
+  const renderedPost = dialog(page).getByRole('article').getByText(posted.body, { exact: true });
+  await editor.fill(posted.body);
+  await post.click();
   const mutation = { ...target, operation: 'comment', body: posted.body };
   await expectRequest(page, 'mutate', 0, mutation);
+  await status.waitFor();
+  assert.equal(await editor.isVisible(), true, 'keep the draft visible while posting');
+  assert.equal(await post.isVisible(), true);
+  assert.equal(await editor.isDisabled(), true);
+  assert.equal(await post.isDisabled(), true);
+  assert.equal(await editor.inputValue(), posted.body);
   assert.deepEqual(await requests(page, 'comments'), [{ payload: target }]);
-  assert.equal(await text(page, posted.body).count(), 0);
-  await deliver(page, 'mutate', 0, { result: { operation: 'comment', number: selected.number, url: selected.url } });
+  assert.equal(await renderedPost.count(), 0);
+
+  await deliver(page, 'mutate', 0, { error: 'GitHub denied this issue operation' });
+  await dialog(page).getByRole('alert').waitFor();
+  assert.equal(await status.isVisible(), false);
+  assert.equal(await editor.isEnabled(), true);
+  assert.equal(await post.isEnabled(), true);
+  assert.equal(await editor.inputValue(), posted.body);
+  assert.equal(await renderedPost.count(), 0);
+  assert.deepEqual(await requests(page, 'comments'), [{ payload: target }]);
+  assert.deepEqual(await requests(page, 'mutate'), [{ payload: mutation }]);
+
+  await post.click();
+  await expectRequest(page, 'mutate', 1, mutation);
+  await deliver(page, 'mutate', 1, { result: { operation: 'comment', number: selected.number, url: selected.url } });
   await expectRequest(page, 'comments', 1, target);
   await expectRequest(page, 'detail', 1, target); // Preserve the existing CRUD detail reload.
   await deliver(page, 'detail', 1, { result: { number: selected.number, body: description } });
   await showComments(page, 1, selected.number, [existing, posted], olderCursor);
-  await text(page, posted.body).waitFor();
+  await renderedPost.waitFor();
   assert.equal(await text(page, existing.body).isVisible(), true);
   assert.equal(await text(page, description).isVisible(), true);
   assert.equal(await button(page, 'Back to issues').isVisible(), true);
   assert.equal(page.url(), `${origin}/`);
-  assert.deepEqual(await requests(page, 'mutate'), [{ payload: mutation }]);
+  assert.deepEqual(await requests(page, 'mutate'), [{ payload: mutation }, { payload: mutation }]);
   assert.deepEqual(await requests(page, 'comments'), [{ payload: target }, { payload: target }]);
   assert.equal((await requests(page, 'list')).length, 1);
 }));

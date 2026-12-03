@@ -20,7 +20,8 @@ const repo = 'fixture-owner/origin-repo';
 const number = 1;
 const payload = { projectId: 'project', number };
 const pageSize = 10;
-const bodyLimit = 32 * 1024;
+const bodyLimit = 256 * 1024;
+const commentsResponseLimit = 16 * 1024 * 1024;
 const cursorLimit = 4096;
 const invalidRequest = 'Invalid GitHub issue comments request';
 const readError = 'Could not read this GitHub issue';
@@ -305,22 +306,41 @@ test('S1.1 C03: invalid requests and unresolved project targets leave storage un
   assert.deepEqual(await f.ipc('get_viewer_storage'), before);
 });
 
-test('S1.1 C04: count, body bytes and transport limits reject oversized pages without disclosure', async t => {
-  const f = await fixture(t, { authEnabled: false });
+test('S1.1 C04: ten write-sized bodies fit even with six-byte JSON escapes; larger pages are rejected', async t => {
+  const f = await fixture(t, { storedGh: true });
   const before = await f.ipc('get_viewer_storage');
   const boundary = 'é'.repeat(bodyLimit / 2);
   const accepted = [comment(1, boundary)];
   f.responses.push(githubPage(accepted, lastPage));
-  assertResponse(await f.ipc(commentsCommand, payload), { result: { number, comments: accepted, pageInfo: lastPage } });
-  const oversizedTransport = JSON.stringify(githubPage(accepted, lastPage)).padEnd(2 * 1024 * 1024 + 1);
+  const utf8Page = await f.ipc(commentsCommand, payload);
+  assert.equal((utf8Page.body as { error?: string }).error, undefined, 'accept the 256 KiB UTF-8 body');
+  assertResponse(utf8Page, { result: { number, comments: accepted, pageInfo: lastPage } });
+
+  const fullPage = Array.from({ length: pageSize }, (_, index) => comment(index + 1, 'x' + '\t'.repeat(bodyLimit - 1)));
+  const escapedPage = JSON.stringify(githubPage(fullPage, lastPage)).replace(/\\t/g, '\\u0009');
+  assert.ok(Buffer.byteLength(escapedPage) > 15 * 1024 * 1024, 'exercise six-byte JSON escapes for valid input');
+  const atCap = escapedPage.padEnd(commentsResponseLimit);
+  f.responses.push(async () => new Response(atCap));
+  const escapedResult = await f.ipc(commentsCommand, payload);
+  assert.equal((escapedResult.body as { error?: string }).error, undefined, 'accept the full escaped page at the transport cap');
+  assertResponse(escapedResult, { result: { number, comments: fullPage, pageInfo: lastPage } });
+
   const invalid = [githubPage(Array.from({ length: pageSize + 1 }, (_, index) => comment(index + 1)), lastPage),
-    githubPage([comment(1, boundary + '!')], lastPage), () => Promise.resolve(new Response(oversizedTransport))];
+    githubPage([comment(1, boundary + '!')], lastPage), async () => new Response(atCap + ' ')];
   for (const response of invalid) {
     f.responses.push(response);
     assertResponse(await f.ipc(commentsCommand, payload), { error: readError });
   }
-  assert.equal(f.upstreamCount(), 4);
-  assert.deepEqual(f.ghCalls, []);
+  const oversizedDetail = JSON.stringify({ data: { repository: { nameWithOwner: repo, visibility: 'PUBLIC',
+    issue: { number, body: markdown },
+  } } }).padEnd(2 * 1024 * 1024 + 1);
+  assert.equal(f.upstreamCount(), 5);
+  assert.deepEqual(f.ghCalls, [], 'oversized comment pages do not trigger a credential fallback');
+  // Detail still retries with stored gh, but neither attempt may exceed its 2 MiB default.
+  f.responses.push(async () => new Response(oversizedDetail), async () => new Response(oversizedDetail));
+  assertResponse(await f.ipc(detailCommand, payload), { error: readError });
+  assert.equal(f.upstreamCount(), 7);
+  assert.deepEqual(f.ghCalls, [storedGhLookup]);
   assert.deepEqual(await f.ipc('get_viewer_storage'), before);
 });
 

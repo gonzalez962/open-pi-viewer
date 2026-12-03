@@ -390,18 +390,15 @@ function ProjectIssues({ projectId, locale, onClose }: Props) {
           </button>)}
         </div>
         {canWrite('comment') && <div className="github-issues-editor">
-          {writing && pendingWrite.current?.operation === 'comment'
-            ? <p role="status">{t('github_issues.comments_posting')}</p>
-            : <>
-              <label>{t('github_issues.write_comment')}
-                <textarea rows={3} disabled={writing} value={comment} onChange={event => setComment(event.currentTarget.value)} />
-              </label>
-              <div className="github-issues-write-actions">
-                <button type="button" className="btn btn-primary" disabled={writing || !comment.trim()} onClick={() => { void writeIssue('comment'); }}>
-                  {t('github_issues.write_post_comment')}
-                </button>
-              </div>
-            </>}
+          {writing && pendingWrite.current?.operation === 'comment' && <p role="status">{t('github_issues.comments_posting')}</p>}
+          <label>{t('github_issues.write_comment')}
+            <textarea rows={3} disabled={writing} value={comment} onChange={event => setComment(event.currentTarget.value)} />
+          </label>
+          <div className="github-issues-write-actions">
+            <button type="button" className="btn btn-primary" disabled={writing || !comment.trim()} onClick={() => { void writeIssue('comment'); }}>
+              {t('github_issues.write_post_comment')}
+            </button>
+          </div>
         </div>}
       </>}
     </>}
