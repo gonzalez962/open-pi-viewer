@@ -178,9 +178,10 @@ test('S4.2/S4.3 shows the author and a dedicated GitHub link in a centered dialo
   await openIssues(page);
   await issueRequest(page, 0);
   const result = issuePage('example/project-a', 42, 'A focused issue', 'open');
-  await deliver(page, 0, { ...result, issues: result.issues.map(issue => ({ ...issue, author: 'fixture-creator' })) });
+  await deliver(page, 0, { ...result, issues: result.issues.map(issue => ({ ...issue, author: 'fixture-creator', commentCount: 3 })) });
   const dialog = issuesDialog(page);
   await dialog.getByText('@fixture-creator', { exact: true }).waitFor();
+  assert.equal(await dialog.getByRole('listitem').getByText('3 comments', { exact: true }).isVisible(), true);
   const link = dialog.getByRole('link', { name: 'Open on GitHub #42', exact: true });
   assert.equal(await link.getAttribute('href'), result.issues[0].url);
   for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 720 }]) {

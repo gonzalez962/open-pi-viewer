@@ -175,6 +175,7 @@ function issue(number: number, state: 'open' | 'closed' = 'open', labels = ['bug
 function githubPage(issues: ReturnType<typeof issue>[], pageInfo: PageInfo) {
   return { data: { repository: { nameWithOwner: repo, issues: { pageInfo, nodes: issues.map(item => ({
     ...item, author: item.author ? { login: item.author } : null,
+    ...('commentCount' in item ? { comments: { totalCount: item.commentCount } } : {}),
     state: item.state.toUpperCase(), labels: { nodes: item.labels.map(name => ({ name })) },
   })) } } } };
 }
@@ -216,7 +217,7 @@ test('S4.1 orders issues upstream by creation date, newest first by default and 
 
 test('S4.2 returns the creator login and keeps issues whose author is unavailable', async t => {
   const f = await fixture(t);
-  const issues = [{ ...issue(42), author: 'fixture-creator' }, issue(43)];
+  const issues = [{ ...issue(42), author: 'fixture-creator', commentCount: 3 }, { ...issue(43), commentCount: 0 }];
   f.responses.push(githubPage(issues, singlePage));
   const response = await f.issues();
   assert.equal(response.status, 200);
@@ -224,6 +225,7 @@ test('S4.2 returns the creator login and keeps issues whose author is unavailabl
     repo, issues, pageInfo: singlePage,
   } });
   assert.match(f.calls[0].query, /\bauthor\s*\{\s*login\s*\}/);
+  assert.match(f.calls[0].query, /\bcomments\s*\{\s*totalCount\s*\}/);
 });
 
 test('S1.1 returns issue fields from the registered project origin only', async t => {
