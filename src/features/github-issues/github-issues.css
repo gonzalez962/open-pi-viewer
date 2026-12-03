@@ -1,26 +1,23 @@
-.github-issues-dialog {
-  box-sizing: border-box;
-  width: min(760px, calc(100vw - 32px));
-  max-height: calc(100dvh - 32px);
-  overflow: auto;
-  padding: 20px;
-  border: 1px solid var(--border-color, #454545);
-  border-radius: 12px;
-  background: var(--bg-primary, #171a21);
-  color: var(--text-primary, #eee);
+.modal-container.ext-modal.github-issues-dialog {
+  max-width: 820px;
+  max-height: 88dvh;
   overflow-wrap: anywhere;
 }
-.github-issues-dialog::backdrop { background: rgb(0 0 0 / 65%); }
-.github-issues-dialog header,
-.github-issues-dialog form,
-.github-issues-dialog footer,
-.github-issues-meta { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; }
-.github-issues-dialog header { align-items: center; justify-content: space-between; margin-bottom: 16px; }
-.github-issues-dialog h2 { margin: 0; }
-.github-issues-dialog form label { display: grid; gap: 4px; max-width: 100%; }
-.github-issues-dialog input,
-.github-issues-dialog select {
+.github-issues-list-view:not([hidden]) { display: flex; flex-direction: column; gap: 16px; }
+.github-issues-filters {
+  --github-issues-control-height: 36px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 12px;
+}
+.github-issues-filters label { display: grid; gap: 4px; min-width: 0; max-width: 100%; }
+.github-issues-filters :is(input, select, button[type='submit']) {
   box-sizing: border-box;
+  height: var(--github-issues-control-height);
+  min-height: var(--github-issues-control-height);
+}
+.github-issues-filters :is(input, select) {
   width: 100%;
   min-width: 0;
   padding: 6px;
@@ -30,9 +27,187 @@
   color: inherit;
   font: inherit;
 }
-.github-issues-dialog footer { justify-content: flex-end; margin-top: 16px; }
-.github-issues-list { list-style: none; margin: 0; padding: 0; }
-.github-issues-list li { border-top: 1px solid var(--border-color, #454545); padding: 10px 0; }
-.github-issues-list a { color: var(--accent-primary, #58a6ff); }
-.github-issues-meta { gap: 6px; margin-top: 4px; }
+.github-issues-list { display: grid; gap: 8px; list-style: none; margin: 0; padding: 0; }
+.github-issues-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  padding: 12px;
+  border: 1px solid var(--border-color, #454545);
+  border-radius: 8px;
+}
+.github-issues-summary { flex: 1 1 17rem; min-width: 0; }
+.github-issues-summary h4 { margin: 0; line-height: 1.4; }
+.github-issues-number { color: var(--text-secondary, #aaa); }
+.github-issues-meta { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .github-issues-meta span { background: var(--bg-secondary, #242833); border-radius: 6px; padding: 2px 6px; }
+.github-issues-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--border-color, #454545);
+  border-radius: 6px;
+  color: var(--accent-primary, #58a6ff);
+  text-decoration: none;
+}
+.github-issues-link:hover { background: var(--bg-secondary, #242833); text-decoration: underline; }
+.github-issues-link:focus-visible,
+.github-issues-title:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.github-issues-title {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent-primary, #58a6ff);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.github-issues-title:hover { text-decoration: underline; }
+.github-issues-detail-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+.github-issues-detail-header h3,
+.github-issues-repo-header h3 { margin: 0; }
+.github-issues-repo-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+.github-issues-repo-header h3 { min-width: 0; }
+.github-issues-dialog .github-issues-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  line-height: 1;
+}
+.github-issues-action > svg { flex: none; }
+.github-issues-action--close { --issue-action-color: var(--fg-danger, #dc2626); }
+.github-issues-action--reopen { --issue-action-color: var(--fg-success, #198754); }
+.github-issues-dialog .github-issues-action:is(.github-issues-action--close, .github-issues-action--reopen):not(:disabled) {
+  color: color-mix(in srgb, var(--issue-action-color) 65%, var(--fg-default, currentColor));
+  border-color: color-mix(in srgb, var(--issue-action-color) 42%, var(--border-color, transparent));
+  background: color-mix(in srgb, var(--issue-action-color) 10%, transparent);
+}
+.github-issues-dialog .github-issues-action:is(.github-issues-action--close, .github-issues-action--reopen):hover:not(:disabled) {
+  background: color-mix(in srgb, var(--issue-action-color) 18%, transparent);
+}
+.github-issues-dialog .github-issues-action:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.github-issues-editor { display: grid; gap: 8px; margin-block: 12px; }
+.github-issues-editor label { display: grid; gap: 4px; min-width: 0; }
+.github-issues-editor :is(input, textarea) {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid var(--border-color, #454545);
+  border-radius: 6px;
+  background: var(--bg-secondary, #242833);
+  color: inherit;
+  font: inherit;
+}
+.github-issues-editor textarea { resize: vertical; }
+.github-issues-composer { gap: 14px; margin-block: 0; }
+.github-issues-composer h3,
+.github-issues-composer header p { margin: 0; }
+.github-issues-composer header p { margin-top: 4px; color: var(--text-secondary, inherit); }
+.github-issues-composer textarea {
+  min-height: clamp(13rem, 42dvh, 28rem);
+  font-family: var(--font-mono, monospace);
+  line-height: 1.5;
+}
+.github-issues-write-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.github-issues-detail-actions:not(:empty) { margin-top: 10px; }
+.github-issues-write-feedback { margin: 0 0 12px; }
+.github-issues-conversation {
+  display: grid;
+  gap: 12px;
+  margin-block: 20px;
+  min-width: 0;
+}
+.github-issues-conversation h4 { margin: 0; }
+.github-issues-comment {
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-md);
+}
+.github-issues-comment > header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-bottom: 8px;
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+}
+.github-issues-comment time { color: var(--text-secondary, inherit); }
+.github-issue-markdown {
+  min-width: 0;
+  width: 100%;
+  color: var(--fg-default);
+  font-size: 0.9375rem;
+  line-height: 1.65;
+}
+.github-issue-markdown > * { margin: 0 0 1em; }
+.github-issue-markdown > :last-child { margin-bottom: 0; }
+.github-issue-markdown :is(h1, h2, h3, h4, h5, h6) {
+  margin: 1.55em 0 0.5em;
+  font-weight: 650;
+  line-height: 1.3;
+}
+.github-issue-markdown > :first-child { margin-top: 0; }
+.github-issue-markdown h1 { font-size: 1.5em; }
+.github-issue-markdown h2 { font-size: 1.25em; }
+.github-issue-markdown :is(h1, h2) {
+  padding-bottom: 0.3em;
+  border-bottom: 1px solid var(--border-muted);
+}
+.github-issue-markdown h3 { font-size: 1.125em; }
+.github-issue-markdown :is(h4, h5, h6) { font-size: 1em; }
+.github-issue-markdown :is(ul, ol) { padding-inline-start: 1.5em; }
+.github-issue-markdown li + li { margin-top: 0.3em; }
+.github-issue-markdown li > :is(ul, ol, p) { margin-block: 0.35em 0; }
+.github-issue-markdown code {
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+}
+.github-issue-markdown :not(pre) > code {
+  padding: 0.13em 0.32em;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+}
+.github-issue-markdown pre {
+  max-width: 100%;
+  overflow-x: auto;
+  padding: 0.8em 1em;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  line-height: 1.5;
+  white-space: pre;
+  overflow-wrap: normal;
+}
+.github-issue-markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9375em;
+}
+.github-issue-markdown :is(th, td) {
+  padding: 0.4em 0.65em;
+  border: 1px solid var(--border-muted);
+  text-align: start;
+  vertical-align: top;
+}
+.github-issue-markdown th { background: var(--bg-subtle); }
+.github-issue-markdown tbody tr:nth-child(even) { background: var(--bg-subtle); }
+.github-issue-markdown a { color: var(--fg-link, var(--accent-primary)); text-underline-offset: 0.18em; }
+.github-issue-markdown a:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
