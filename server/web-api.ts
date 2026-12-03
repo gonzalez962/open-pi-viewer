@@ -332,15 +332,15 @@ export function installWebApi(app: MiddlewareApp, server: EventEmitter | null, a
       let githubIssueWrite = false;
       try {
         const { cmd, args } = JSON.parse(body || "{}");
-        const githubIssueDetail = cmd === "get_project_github_issue_detail";
-        if (githubIssueDetail) {
+        const githubIssueRead = cmd === "get_project_github_issue_detail" || cmd === "list_project_github_issue_comments";
+        if (githubIssueRead) {
           res.setHeader("Cache-Control", "no-store");
         }
         githubIssueWrite = isGithubIssueWriteCommand(cmd);
-        const hasIssueOrigin = (githubIssueWrite || (githubIssueDetail && !authEnabled)) &&
+        const hasIssueOrigin = (githubIssueWrite || (githubIssueRead && !authEnabled)) &&
           hasGithubIssueOrigin(req, secureCookie);
         // Without Viewer auth, only these Issues commands may rely on the operator's perimeter.
-        const canAccessProtectedIssue = githubIssueDetail || githubIssueWrite
+        const canAccessProtectedIssue = githubIssueRead || githubIssueWrite
           ? (authEnabled ? hasLiveViewerSession : hasIssueOrigin ? () => true : undefined)
           : undefined;
         if (githubIssueWrite) {
@@ -406,10 +406,10 @@ export function installWebApi(app: MiddlewareApp, server: EventEmitter | null, a
         }
         const result = await handleIpcCommand(cmd, args, {
           oauthOwner: access.owner,
-          hasLivePrivateIssueSession: githubIssueDetail ? canAccessProtectedIssue : undefined,
+          hasLivePrivateIssueSession: githubIssueRead ? canAccessProtectedIssue : undefined,
           hasLiveGithubIssueWriteSession: githubIssueWrite ? canAccessProtectedIssue : undefined,
         });
-        if (githubIssueDetail && result && typeof result === "object" &&
+        if (githubIssueRead && result && typeof result === "object" &&
             PRIVATE_ISSUE_DETAIL in result && !canAccessProtectedIssue?.()) {
           throw new Error(DETAIL_ERROR);
         }
