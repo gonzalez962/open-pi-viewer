@@ -17,12 +17,13 @@ interface ToolsMenuProps {
   dockerActive?: boolean;
   onToggleZen: () => void;
   onSelectDocker: () => void;
+  onSelectGitHubIssues?: () => void;
   buttonRef?: React.RefObject<HTMLButtonElement | null>;
   isOpen?: boolean;
   onOpenChange?: (open: boolean) => void;
 }
 
-export function ToolsMenu({ web, locale, isZenMode, dockerActive = false, onToggleZen, onSelectDocker, buttonRef, isOpen, onOpenChange }: ToolsMenuProps) {
+export function ToolsMenu({ web, locale, isZenMode, dockerActive = false, onToggleZen, onSelectDocker, onSelectGitHubIssues, buttonRef, isOpen, onOpenChange }: ToolsMenuProps) {
   const [internalOpen, setInternalOpen] = useState(false);
   const open = isOpen ?? internalOpen;
   const wrapperRef = useRef<HTMLDivElement>(null);
@@ -101,6 +102,13 @@ export function ToolsMenu({ web, locale, isZenMode, dockerActive = false, onTogg
         <div ref={menuRef} className="tools-menu-popover" role="menu" aria-label={label} onKeyDown={handleMenuKeyDown}>
           <button type="button" role="menuitem" tabIndex={-1} title={translate(locale, isZenMode ? 'zen.exit_title' : 'zen.enter_title')} onClick={() => { setOpen(false); onToggleZen(); }}>Zen</button>
           {web && <button type="button" role="menuitem" tabIndex={-1} onClick={() => { setOpen(false); onSelectDocker(); }}>{translate(locale, 'docker.title')}</button>}
+          {web && onSelectGitHubIssues && (
+            <button type="button" role="menuitem" tabIndex={-1} onClick={() => {
+              setOpen(false);
+              triggerRef.current?.focus();
+              onSelectGitHubIssues();
+            }}>{translate(locale, 'github_issues.title')}</button>
+          )}
         </div>
       )}
     </div>

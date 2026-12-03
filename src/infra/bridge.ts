@@ -64,6 +64,11 @@ export function saveProjectKanbanPi(workingDirectory: string, board: KanbanBoard
 }
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { isWebShim } from './web-oauth-access';
+import type {
+  GetProjectGitHubIssueDetailPayload, GetProjectGitHubIssueWriteCapabilitiesPayload, GitHubIssueDetail,
+  GitHubIssueCommentsPage, GitHubIssuesPage, GitHubIssueWriteCapabilities, GitHubIssueWriteResult,
+  ListProjectGitHubIssueCommentsPayload, ListProjectGitHubIssuesPayload, MutateProjectGitHubIssuePayload,
+} from '@core/types/github-issues';
 import type { SpeechPreferences } from '@core/types/speech';
 import type { ConnectConfig, ConnectResult, ConnectSessionOptions } from '@core/types/connection';
 import type { ModelInfo, ModelThinkingLevelsMap, SessionStats, ThinkingLevel } from '@core/types/models';
@@ -159,6 +164,31 @@ import type {
   LogoutOAuthProviderResult,
   OAuthEventEnvelope,
 } from '@core/types/oauth';
+
+export async function listProjectGitHubIssuesPi(payload: ListProjectGitHubIssuesPayload): Promise<GitHubIssuesPage> {
+  if (!isWebShim()) throw new Error('GitHub Issues requires the web viewer');
+  return invoke<GitHubIssuesPage>('list_project_github_issues', { payload });
+}
+
+export async function getProjectGitHubIssueDetailPi(payload: GetProjectGitHubIssueDetailPayload): Promise<GitHubIssueDetail> {
+  if (!isWebShim()) throw new Error('GitHub Issues requires the web viewer');
+  return invoke<GitHubIssueDetail>('get_project_github_issue_detail', { payload });
+}
+
+export async function listProjectGitHubIssueCommentsPi(payload: ListProjectGitHubIssueCommentsPayload): Promise<GitHubIssueCommentsPage> {
+  if (!isWebShim()) throw new Error('GitHub Issues requires the web viewer');
+  return invoke<GitHubIssueCommentsPage>('list_project_github_issue_comments', { payload });
+}
+
+export async function getProjectGitHubIssueWriteCapabilitiesPi(payload: GetProjectGitHubIssueWriteCapabilitiesPayload): Promise<GitHubIssueWriteCapabilities> {
+  if (!isWebShim()) throw new Error('GitHub Issues requires the web viewer');
+  return invoke<GitHubIssueWriteCapabilities>('get_project_github_issue_write_capabilities', { payload });
+}
+
+export async function mutateProjectGitHubIssuePi(payload: MutateProjectGitHubIssuePayload): Promise<GitHubIssueWriteResult> {
+  if (!isWebShim()) throw new Error('GitHub Issues requires the web viewer');
+  return invoke<GitHubIssueWriteResult>('mutate_project_github_issue', { payload });
+}
 
 export interface BridgeStatusPayload {
   state: 'disconnected' | 'connecting' | 'connected' | 'error';
