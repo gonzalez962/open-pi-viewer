@@ -169,12 +169,14 @@ function spawnGit(cwd: string, args: string[]) {
 }
 
 function issue(number: number, state: 'open' | 'closed' = 'open', labels = ['bug']) {
-  return { number, title: `Fixture issue ${number}`, state, labels, url: `https://github.com/${repo}/issues/${number}` };
+  return { number, title: `Fixture issue ${number}`, state, labels, url: `https://github.com/${repo}/issues/${number}`, author: null as string | null };
 }
 
 function githubPage(issues: ReturnType<typeof issue>[], pageInfo: PageInfo) {
   return { data: { repository: { nameWithOwner: repo, issues: { pageInfo, nodes: issues.map(item => ({
-    ...item, state: item.state.toUpperCase(), labels: { nodes: item.labels.map(name => ({ name })) },
+    ...item, author: item.author ? { login: item.author } : null,
+    ...('commentCount' in item ? { comments: { totalCount: item.commentCount } } : {}),
+    state: item.state.toUpperCase(), labels: { nodes: item.labels.map(name => ({ name })) },
   })) } } } };
 }
 
@@ -194,6 +196,37 @@ function assertIssueQuery({ query, variables }: GraphqlCall) {
 }
 
 const singlePage = { hasNextPage: false, hasPreviousPage: false, startCursor: 'first', endCursor: 'last' };
+
+test('S4.1 orders issues upstream by creation date, newest first by default and oldest first on request', async t => {
+  const f = await fixture(t);
+  for (const [index, sort] of [undefined, 'asc', 'desc'].entries()) {
+    f.responses.push(githubPage([], singlePage));
+    const response = await f.ipc(command, { ...defaultPayload, ...(sort ? { sort } : {}) });
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.body, { result: { repo, issues: [], pageInfo: singlePage } });
+    const { query, variables } = f.calls[index];
+    const order = query.match(/\borderBy\s*:\s*\$(\w+)/)?.[1];
+    assert.ok(order, 'send the ordering as a GitHub connection variable');
+    assert.deepEqual(variables[order], { field: 'CREATED_AT', direction: sort === 'asc' ? 'ASC' : 'DESC' });
+  }
+  const invalid = await f.ipc(command, { ...defaultPayload, sort: 'recently-updated' });
+  assert.equal(invalid.status, 200);
+  assert.deepEqual(invalid.body, { error: 'Invalid GitHub issues request' });
+  assert.equal(f.upstreamCount(), 3);
+});
+
+test('S4.2 returns the creator login and keeps issues whose author is unavailable', async t => {
+  const f = await fixture(t);
+  const issues = [{ ...issue(42), author: 'fixture-creator', commentCount: 3 }, { ...issue(43), commentCount: 0 }];
+  f.responses.push(githubPage(issues, singlePage));
+  const response = await f.issues();
+  assert.equal(response.status, 200);
+  assert.deepEqual(response.body, { result: {
+    repo, issues, pageInfo: singlePage,
+  } });
+  assert.match(f.calls[0].query, /\bauthor\s*\{\s*login\s*\}/);
+  assert.match(f.calls[0].query, /\bcomments\s*\{\s*totalCount\s*\}/);
+});
 
 test('S1.1 returns issue fields from the registered project origin only', async t => {
   const f = await fixture(t);

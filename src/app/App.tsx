@@ -83,6 +83,9 @@ import {
 const KanbanModal = React.lazy(() =>
   import('@features/kanban/KanbanModal').then((m) => ({ default: m.KanbanModal }))
 );
+const GitHubIssuesModal = React.lazy(() =>
+  import('@features/github-issues/GitHubIssuesModal').then((m) => ({ default: m.GitHubIssuesModal }))
+);
 const SettingsView = React.lazy(() =>
   import('@features/settings/SettingsView').then((m) => ({ default: m.SettingsView }))
 );
@@ -236,6 +239,7 @@ export const App: React.FC = () => {
   const [showSettings, setShowSettings] = useState(false);
   const [showDocker, setShowDocker] = useState(false);
   const [showKanban, setShowKanban] = useState(false);
+  const [showGitHubIssues, setShowGitHubIssues] = useState(false);
   const [isZenMode, setIsZenMode] = useState(false);
   const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
   const mobileMenuToggleRef = useRef<HTMLButtonElement>(null);
@@ -1332,7 +1336,7 @@ export const App: React.FC = () => {
 
   subagentContext.current = {
     tasks: subagentDetails,
-    otherDialog: Boolean(activeDialog || showSettings || showKanban || viewingFile || profilesHook.isModalOpen || isFolderPickerOpen || isGitHubCloneOpen || isGitHubCreateOpen || isDefaultDirSetupOpen || commandPalette.isOpen || isMobileNavOpen),
+    otherDialog: Boolean(activeDialog || showSettings || showKanban || showGitHubIssues || viewingFile || profilesHook.isModalOpen || isFolderPickerOpen || isGitHubCloneOpen || isGitHubCreateOpen || isDefaultDirSetupOpen || commandPalette.isOpen || isMobileNavOpen),
   };
 
   const handleToggleZenMode = useCallback(() => {
@@ -1495,6 +1499,9 @@ export const App: React.FC = () => {
   const activeProject = projectsRegistry.projects.find(
     (p) => p.id === projectsRegistry.activeProjectId
   );
+  useEffect(() => {
+    if (!activeProject) setShowGitHubIssues(false);
+  }, [activeProject]);
   const [worktreesOpen, setWorktreesOpen] = useState(false);
   const { isSecondary, classify, getPrimaryPath } = useProjectWorktrees(projectsRegistry.projects, isWebShim(), 0);
   const activeClassification = activeProject ? classify(activeProject.path) : { kind: 'unknown' as const };
@@ -1695,6 +1702,7 @@ export const App: React.FC = () => {
             dockerActive={showDocker}
             onToggleZen={handleToggleZenMode}
             onSelectDocker={() => { setShowDocker(true); setShowSettings(false); setIsMobileNavOpen(false); }}
+            onSelectGitHubIssues={activeProject ? () => { setIsMobileNavOpen(false); setShowGitHubIssues(true); } : undefined}
           />
         </div>
       </header>
@@ -2504,6 +2512,13 @@ export const App: React.FC = () => {
 
       {subagentOpen && subagentDetails.length > 0 && !subagentContext.current.otherDialog && (
         <SubagentActivityModal tasks={subagentDetails} selectedId={selectedSubagent} onSelect={setSelectedSubagent} onClose={() => subagentController.current?.close()} t={t} />
+      )}
+
+      {showGitHubIssues && isWebShim() && activeProject && (
+        <React.Suspense fallback={null}>
+          <GitHubIssuesModal projectId={activeProject.id} locale={preferences.language}
+            onClose={() => setShowGitHubIssues(false)} />
+        </React.Suspense>
       )}
 
       {showKanban && kanbanCwd && (
