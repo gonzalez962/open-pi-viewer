@@ -91,6 +91,28 @@
 .github-issues-write-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .github-issues-detail-header ~ .github-issues-write-actions:not(:empty) { margin-block: 12px; }
 .github-issues-write-feedback { margin: 0 0 12px; }
+.github-issues-conversation {
+  display: grid;
+  gap: 12px;
+  margin-block: 20px;
+  min-width: 0;
+}
+.github-issues-conversation h4 { margin: 0; }
+.github-issues-comment {
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-md);
+}
+.github-issues-comment > header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-bottom: 8px;
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+}
+.github-issues-comment time { color: var(--text-secondary, inherit); }
 .github-issue-markdown {
   min-width: 0;
   width: 100%;

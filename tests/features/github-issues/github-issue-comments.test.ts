@@ -81,6 +81,7 @@ async function withViewer(run: (page: Page, blockedRequests: string[]) => Promis
         }
       };
     }, { projects, commands });
+    assert.ok(outputFiles, 'browser fixture bundle must be emitted in memory');
     await page.addStyleTag({ content: outputFiles.find(file => file.path.endsWith('.css'))!.text });
     await page.addScriptTag({ content: outputFiles.find(file => file.path.endsWith('.js'))!.text });
     await run(page, blockedRequests);

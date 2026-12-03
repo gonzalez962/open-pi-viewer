@@ -2,11 +2,11 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type {
   GitHubIssuesPage, GitHubIssueStateFilter, GitHubIssueSort, ListProjectGitHubIssuesPayload,
-  GitHubIssueWriteCapabilities, GitHubIssueWriteOperation, MutateProjectGitHubIssuePayload,
+  GitHubIssueCommentsPage, GitHubIssueWriteCapabilities, GitHubIssueWriteOperation, MutateProjectGitHubIssuePayload,
 } from '@core/types/github-issues';
 import {
   getProjectGitHubIssueDetailPi, getProjectGitHubIssueWriteCapabilitiesPi,
-  listProjectGitHubIssuesPi, mutateProjectGitHubIssuePi,
+  listProjectGitHubIssueCommentsPi, listProjectGitHubIssuesPi, mutateProjectGitHubIssuePi,
 } from '@infra/bridge';
 import { translate, type SupportedLocale, type TranslationKey } from '@shared/i18n';
 import { ResourceModalLayout } from '@shared/components/ResourceModalLayout';
@@ -32,6 +32,12 @@ type Selection = { number: number };
 type Detail = { issue: Issue; selection: Selection } & (
   { status: 'loading' } | { status: 'ready'; body: string } | { status: 'error'; error: TranslationKey }
 );
+type Conversation = {
+  selection: Selection;
+  page: GitHubIssueCommentsPage | null;
+  before?: string;
+  status: 'loading' | 'ready' | 'error';
+};
 type Draft = { title: string; body: string };
 type WriteFeedback = { kind: 'error' | 'success'; message: TranslationKey };
 
@@ -82,6 +88,7 @@ function ProjectIssues({ projectId, locale, onClose }: Props) {
   const [labelsInput, setLabelsInput] = useState('');
   const [assigneeInput, setAssigneeInput] = useState('');
   const [detail, setDetail] = useState<Detail | null>(null);
+  const [conversation, setConversation] = useState<Conversation | null>(null);
   const [listRevision, setListRevision] = useState(0);
   const [detailRevision, setDetailRevision] = useState(0);
   const [repoCaps, setRepoCaps] = useState<GitHubIssueWriteCapabilities | null>(null);
@@ -91,11 +98,12 @@ function ProjectIssues({ projectId, locale, onClose }: Props) {
   const [feedback, setFeedback] = useState<WriteFeedback | null>(null);
   const [writing, setWriting] = useState(false);
   // Replaced on navigation or unmount before a pending write can settle into another view.
-  const pendingWrite = useRef<object | null>(null);
+  const pendingWrite = useRef<{ operation: GitHubIssueWriteOperation } | null>(null);
   const backRef = useRef<HTMLButtonElement>(null);
   const listPosition = useRef<{ trigger: HTMLButtonElement; scroll: HTMLElement; top: number } | null>(null);
   const viewingDetail = detail !== null;
   const selection = detail?.selection;
+  const visibleConversation = conversation?.selection === selection ? conversation : null;
   const t = (key: TranslationKey) => translate(locale, key);
 
   useLayoutEffect(() => () => { pendingWrite.current = null; }, []);
@@ -177,6 +185,7 @@ function ProjectIssues({ projectId, locale, onClose }: Props) {
   function backToList() {
     clearWriteView();
     setDetail(null);
+    setConversation(null);
   }
 
   function loadDetail(issue: Issue, selection: Selection) {
@@ -196,7 +205,29 @@ function ProjectIssues({ projectId, locale, onClose }: Props) {
     const scroll = trigger.closest<HTMLElement>('.modal-scrollable-body');
     if (scroll) listPosition.current = { trigger, scroll, top: scroll.scrollTop };
     clearWriteView();
-    loadDetail(issue, { number: issue.number });
+    const selection = { number: issue.number };
+    loadDetail(issue, selection);
+    loadComments(selection);
+  }
+
+  function loadComments(selection: Selection, older?: { page: GitHubIssueCommentsPage; before: string }) {
+    // Retain the current page only when prepending. Replacing the pending request also
+    // prevents a late older page from settling after a refresh or a new selection.
+    const pending: Conversation = { selection, page: older?.page ?? null, before: older?.before, status: 'loading' };
+    setConversation(pending);
+    const settle = (result: Conversation) => setConversation(current => current === pending ? result : current);
+    const fail = () => settle({ ...pending, status: 'error' });
+    listProjectGitHubIssueCommentsPi({ projectId, number: selection.number, ...(older && { before: older.before }) }).then(
+      response => {
+        if (response?.number !== selection.number || !Array.isArray(response.comments) || !response.pageInfo) {
+          fail();
+          return;
+        }
+        const page = older ? { ...response, comments: [...response.comments, ...older.page.comments] } : response;
+        settle({ selection, page, status: 'ready' });
+      },
+      fail,
+    );
   }
 
   function canWrite(operation: GitHubIssueWriteOperation) {
@@ -225,7 +256,7 @@ function ProjectIssues({ projectId, locale, onClose }: Props) {
       }
     }
 
-    const ticket = {};
+    const ticket = { operation };
     pendingWrite.current = ticket;
     setWriting(true);
     setFeedback(null);
@@ -240,6 +271,7 @@ function ProjectIssues({ projectId, locale, onClose }: Props) {
       if (payload.operation === 'comment') setComment('');
       if (payload.operation !== 'comment') setListRevision(current => current + 1);
       if (detail && detailIssue) {
+        if (payload.operation === 'comment') loadComments(detail.selection);
         // Detail reads return only the body; the refreshed list may no longer contain this issue.
         const issue = { ...detailIssue };
         if (payload.operation === 'edit') issue.title = payload.title;
@@ -319,6 +351,33 @@ function ProjectIssues({ projectId, locale, onClose }: Props) {
       {detail.status === 'ready' && (detail.body.trim()
         ? <GitHubIssueMarkdown body={detail.body} />
         : <p>{t('github_issues.detail_empty')}</p>)}
+      {visibleConversation && (() => {
+        const { selection, page, before, status } = visibleConversation;
+        const olderCursor = page?.pageInfo.hasPreviousPage ? page.pageInfo.startCursor : null;
+        return <section className="github-issues-conversation" aria-labelledby={`${headingId}-comments`}>
+          <h4 id={`${headingId}-comments`}>{t('github_issues.comments_title')}</h4>
+          {status === 'loading' && <p role="status">{t('github_issues.comments_loading')}</p>}
+          {status === 'error' && <div>
+            <p role="status">{t('github_issues.comments_error')}</p>
+            <button type="button" className="btn" onClick={() => loadComments(selection, page && before ? { page, before } : undefined)}>
+              {t('github_issues.comments_retry')}
+            </button>
+          </div>}
+          {status === 'ready' && page?.comments.length === 0 && <p>{t('github_issues.comments_empty')}</p>}
+          {status !== 'error' && page && olderCursor && <div>
+            <button type="button" className="btn" disabled={status === 'loading'} onClick={() => loadComments(selection, { page, before: olderCursor })}>
+              {t('github_issues.comments_older')}
+            </button>
+          </div>}
+          {page?.comments.map(comment => <article className="github-issues-comment" key={comment.id}>
+            <header>
+              <strong>{comment.author ?? t('github_issues.unknown_author')}</strong>
+              <time dateTime={comment.createdAt}>{new Date(comment.createdAt).toLocaleDateString(locale, { dateStyle: 'medium', timeZone: 'UTC' })}</time>
+            </header>
+            <GitHubIssueMarkdown body={comment.body} />
+          </article>)}
+        </section>;
+      })()}
       {draft ? renderDraft('edit', draft) : <>
         <div className="github-issues-write-actions">
           {canWrite('edit') && detail.status === 'ready' && <button type="button" className="btn" disabled={writing}
@@ -331,14 +390,18 @@ function ProjectIssues({ projectId, locale, onClose }: Props) {
           </button>)}
         </div>
         {canWrite('comment') && <div className="github-issues-editor">
-          <label>{t('github_issues.write_comment')}
-            <textarea rows={3} disabled={writing} value={comment} onChange={event => setComment(event.currentTarget.value)} />
-          </label>
-          <div className="github-issues-write-actions">
-            <button type="button" className="btn btn-primary" disabled={writing || !comment.trim()} onClick={() => { void writeIssue('comment'); }}>
-              {t('github_issues.write_post_comment')}
-            </button>
-          </div>
+          {writing && pendingWrite.current?.operation === 'comment'
+            ? <p role="status">{t('github_issues.comments_posting')}</p>
+            : <>
+              <label>{t('github_issues.write_comment')}
+                <textarea rows={3} disabled={writing} value={comment} onChange={event => setComment(event.currentTarget.value)} />
+              </label>
+              <div className="github-issues-write-actions">
+                <button type="button" className="btn btn-primary" disabled={writing || !comment.trim()} onClick={() => { void writeIssue('comment'); }}>
+                  {t('github_issues.write_post_comment')}
+                </button>
+              </div>
+            </>}
         </div>}
       </>}
     </>}
