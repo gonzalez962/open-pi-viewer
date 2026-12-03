@@ -24,6 +24,16 @@ export interface GitHubIssueDetail {
   body: string;
 }
 
+export interface ListProjectGitHubIssueCommentsPayload extends GetProjectGitHubIssueDetailPayload {
+  before?: string;
+}
+
+export interface GitHubIssueCommentsPage {
+  number: number;
+  comments: Array<{ id: string; author: string | null; body: string; createdAt: string }>;
+  pageInfo: { hasPreviousPage: boolean; startCursor: string | null };
+}
+
 export type GetProjectGitHubIssueWriteCapabilitiesPayload = { projectId: string; number?: number };
 
 export interface GitHubIssueWriteCapabilities {
@@ -51,7 +61,7 @@ export interface GitHubIssueWriteResult {
 
 export interface GitHubIssuesPage {
   repo: string;
-  issues: Array<{ number: number; title: string; state: GitHubIssueState; labels: string[]; url: string; author: string | null }>;
+  issues: Array<{ number: number; title: string; state: GitHubIssueState; labels: string[]; url: string; author: string | null; commentCount?: number }>;
   pageInfo: {
     hasNextPage: boolean;
     hasPreviousPage: boolean;

@@ -8,6 +8,10 @@ const GITHUB_ENDPOINT = 'https://api.github.com/graphql';
 const GITHUB_TIMEOUT_MS = 15_000;
 const RESPONSE_LIMIT = 2 * 1024 * 1024;
 const DETAIL_BODY_LIMIT = 256 * 1024;
+const COMMENT_PAGE_SIZE = 10;
+// Six JSON bytes per body byte can use 15 MiB for ten write-sized bodies; leave room for metadata.
+const COMMENTS_RESPONSE_LIMIT = 16 * 1024 * 1024;
+const COMMENT_CURSOR_LIMIT = 4096;
 const MAX_GRAPHQL_INT = 2 ** 31 - 1;
 const ORIGIN_ERROR = 'Set origin to a github.com repository in the project Git configuration';
 const AUTH_ERROR = 'Save a GitHub token or sign in with gh auth login --hostname github.com';
@@ -17,6 +21,7 @@ export const PRIVATE_ISSUE_DETAIL = Symbol('private GitHub issue detail');
 const GITHUB_TOKEN_OVERRIDES = new Set(['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN']);
 const PAYLOAD_KEYS = new Set(['projectId', 'state', 'labels', 'assignee', 'sort', 'direction', 'cursor']);
 const DETAIL_PAYLOAD_KEYS = new Set(['projectId', 'number']);
+const COMMENT_PAYLOAD_KEYS = new Set([...DETAIL_PAYLOAD_KEYS, 'before']);
 
 const QUERY = `query ProjectGitHubIssues(
   $owner: String!, $name: String!, $first: Int, $after: String, $last: Int, $before: String,
@@ -26,7 +31,7 @@ const QUERY = `query ProjectGitHubIssues(
     nameWithOwner
     issues(first: $first, after: $after, last: $last, before: $before, filterBy: $filter, orderBy: $order) {
       pageInfo { hasNextPage hasPreviousPage startCursor endCursor }
-      nodes { number title state url author { login } labels(first: 100) { nodes { name } } }
+      nodes { number title state url author { login } comments { totalCount } labels(first: 100) { nodes { name } } }
     }
   }
 }`;
@@ -36,6 +41,22 @@ const DETAIL_QUERY = `query ProjectGitHubIssueDetail($owner: String!, $name: Str
     nameWithOwner
     visibility
     issue(number: $number) { number body }
+  }
+}`;
+
+const COMMENTS_QUERY = `query ProjectGitHubIssueComments(
+  $owner: String!, $name: String!, $number: Int!, $last: Int!, $before: String
+) {
+  repository(owner: $owner, name: $name) {
+    nameWithOwner
+    visibility
+    issue(number: $number) {
+      number
+      comments(last: $last, before: $before) {
+        nodes { id author { login } body createdAt }
+        pageInfo { hasPreviousPage startCursor }
+      }
+    }
   }
 }`;
 
@@ -62,13 +83,12 @@ function parsePayload(value: unknown) {
   return { projectId, state, labels, assignee, sort, direction, cursor };
 }
 
-function parseDetailPayload(value: unknown) {
-  const invalid = new Error('Invalid GitHub issue detail request');
-  if (!isRecord(value) || Object.keys(value).some(key => !DETAIL_PAYLOAD_KEYS.has(key))) throw invalid;
+function parseIssueReadPayload(value: unknown, keys: Set<string>, invalid: Error) {
+  if (!isRecord(value) || Object.keys(value).some(key => !keys.has(key))) throw invalid;
   const { projectId, number } = value;
   if (!boundedText(projectId, 256) || typeof number !== 'number' || !Number.isInteger(number) ||
       number < 1 || number > MAX_GRAPHQL_INT) throw invalid;
-  return { projectId, number };
+  return { projectId, number, before: value.before };
 }
 
 async function getOrigin(projectId: string, projectError = 'Select a registered Git project before listing GitHub issues') {
@@ -118,7 +138,10 @@ async function getGithubCliToken(storedOnly = false) {
   throw new Error(AUTH_ERROR);
 }
 
-async function readResponse(response: Response): Promise<unknown> {
+class GithubResponseLimitError extends Error {}
+class InvalidCommentPageError extends Error {}
+
+async function readResponse(response: Response, requestError: string, limit: number): Promise<unknown> {
   const reader = response.body?.getReader();
   if (!reader) throw new Error(REQUEST_ERROR);
   const chunks: Uint8Array[] = [];
@@ -127,7 +150,7 @@ async function readResponse(response: Response): Promise<unknown> {
     const { value, done } = await reader.read();
     if (done) return JSON.parse(Buffer.concat(chunks, size).toString('utf8'));
     size += value.byteLength;
-    if (size > RESPONSE_LIMIT) throw new Error(REQUEST_ERROR);
+    if (size > limit) throw new GithubResponseLimitError(requestError);
     chunks.push(value);
   }
 }
@@ -146,7 +169,8 @@ function parseResponse(data: unknown) {
   }
   const issues = connection.nodes.map((node: unknown) => {
     if (!isRecord(node)) throw new Error(REQUEST_ERROR);
-    const { number, title, state, url, labels, author } = node;
+    const { number, title, state, url, labels, author, comments } = node;
+    const count = isRecord(comments) ? comments.totalCount : undefined;
     const labelNodes = labels === null ? [] : isRecord(labels) ? labels.nodes : undefined;
     if (typeof number !== 'number' || !Number.isSafeInteger(number) || number < 1 || typeof title !== 'string' ||
         (state !== 'OPEN' && state !== 'CLOSED') || url !== `https://github.com/${repo}/issues/${number}` ||
@@ -154,6 +178,7 @@ function parseResponse(data: unknown) {
     return {
       number, title, state: state === 'OPEN' ? 'open' as const : 'closed' as const, url,
       author: isRecord(author) && typeof author.login === 'string' ? author.login : null,
+      ...(typeof count === 'number' && Number.isSafeInteger(count) && count >= 0 ? { commentCount: count } : {}),
       labels: labelNodes.map((label: unknown) => {
         if (!isRecord(label) || typeof label.name !== 'string') throw new Error(REQUEST_ERROR);
         return label.name;
@@ -182,12 +207,14 @@ export async function listProjectGithubIssues(payload: unknown) {
   return requestGithubIssues(token, QUERY, variables, REQUEST_ERROR, parseResponse);
 }
 
-export async function getProjectGithubIssueDetail(payload: unknown, hasLivePrivateIssueSession?: () => boolean) {
-  const { projectId, number } = parseDetailPayload(payload);
+async function readProjectGithubIssue<T extends object>(
+  projectId: string, number: number, query: string, paging: object, parseIssue: (issue: Record<string, unknown>) => T,
+  hasLivePrivateIssueSession?: () => boolean,
+) {
   const { owner, repo } = await getOrigin(projectId, 'Select a registered Git project before reading GitHub issues');
-  const variables = { owner, name: repo, number };
-  const readDetail = (token: string, allowPrivate = false) =>
-    requestGithubIssues(token, DETAIL_QUERY, variables, DETAIL_ERROR, data => {
+  const variables = { ...paging, owner, name: repo, number };
+  const read = (token: string, allowPrivate = false) =>
+    requestGithubIssues(token, query, variables, DETAIL_ERROR, data => {
       if (!isRecord(data) || data.errors || !isRecord(data.data) || !isRecord(data.data.repository)) {
         throw new Error(DETAIL_ERROR);
       }
@@ -195,26 +222,67 @@ export async function getProjectGithubIssueDetail(payload: unknown, hasLivePriva
       if ((visibility !== 'PUBLIC' && !(allowPrivate && visibility === 'PRIVATE')) ||
           typeof nameWithOwner !== 'string' || !/^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(nameWithOwner) ||
           nameWithOwner.toLowerCase() !== `${owner}/${repo}`.toLowerCase() ||
-          !isRecord(issue) || issue.number !== number || typeof issue.body !== 'string' ||
-          Buffer.byteLength(issue.body, 'utf8') > DETAIL_BODY_LIMIT) throw new Error(DETAIL_ERROR);
-      // The HTTP bridge checks this server-only marker before releasing the body.
-      return visibility === 'PRIVATE' ? { number, body: issue.body, [PRIVATE_ISSUE_DETAIL]: true } : { number, body: issue.body };
+          !isRecord(issue) || issue.number !== number) throw new Error(DETAIL_ERROR);
+      const result = { number, ...parseIssue(issue) };
+      // The HTTP bridge checks this server-only marker before releasing issue content.
+      return visibility === 'PRIVATE' ? { ...result, [PRIVATE_ISSUE_DETAIL]: true } : result;
     });
 
-  if (!hasLivePrivateIssueSession?.()) return readDetail(await getGithubIssuesToken());
+  if (!hasLivePrivateIssueSession?.()) return read(await getGithubIssuesToken());
 
   const saved = getSavedGithubPat();
   const hasAmbientOverride = Object.keys(process.env).some(key => GITHUB_TOKEN_OVERRIDES.has(key.toUpperCase()));
   if (saved || hasAmbientOverride) {
     try {
-      return await readDetail(saved || await getGithubCliToken());
-    } catch {
-      // A PAT or ambient credential may serve public detail, never private detail.
+      return await read(saved || await getGithubCliToken());
+    } catch (error) {
+      // Retrying an oversized payload or an invalid matched comment page cannot grant access.
+      if (query === COMMENTS_QUERY && (error instanceof InvalidCommentPageError || error instanceof GithubResponseLimitError)) {
+        throw error;
+      }
+      // A PAT or ambient credential may serve public issue content, never private content.
     }
   }
 
   if (!hasLivePrivateIssueSession()) throw new Error(DETAIL_ERROR);
-  return readDetail(await getGithubCliToken(true), true);
+  return read(await getGithubCliToken(true), true);
+}
+
+export async function getProjectGithubIssueDetail(payload: unknown, hasLivePrivateIssueSession?: () => boolean) {
+  const { projectId, number } = parseIssueReadPayload(payload, DETAIL_PAYLOAD_KEYS,
+    new Error('Invalid GitHub issue detail request'));
+  return readProjectGithubIssue(projectId, number, DETAIL_QUERY, {}, ({ body }) => {
+    if (typeof body !== 'string' || Buffer.byteLength(body, 'utf8') > DETAIL_BODY_LIMIT) throw new Error(DETAIL_ERROR);
+    return { body };
+  }, hasLivePrivateIssueSession);
+}
+
+export async function listProjectGithubIssueComments(payload: unknown, hasLivePrivateIssueSession?: () => boolean) {
+  const invalid = new Error('Invalid GitHub issue comments request');
+  const { projectId, number, before } = parseIssueReadPayload(payload, COMMENT_PAYLOAD_KEYS, invalid);
+  if (before !== undefined && !boundedText(before, COMMENT_CURSOR_LIMIT)) throw invalid;
+  return readProjectGithubIssue(projectId, number, COMMENTS_QUERY, { last: COMMENT_PAGE_SIZE, before: before ?? null },
+    parseIssueComments, hasLivePrivateIssueSession);
+}
+
+function parseIssueComments({ comments: connection }: Record<string, unknown>) {
+  const invalid = new InvalidCommentPageError(DETAIL_ERROR);
+  if (!isRecord(connection) || !Array.isArray(connection.nodes) || connection.nodes.length > COMMENT_PAGE_SIZE ||
+      !isRecord(connection.pageInfo)) throw invalid;
+  const { hasPreviousPage, startCursor } = connection.pageInfo;
+  if (typeof hasPreviousPage !== 'boolean' || (startCursor === null ? hasPreviousPage : !boundedText(startCursor, COMMENT_CURSOR_LIMIT))) {
+    throw invalid;
+  }
+  const comments = connection.nodes.map((node: unknown) => {
+    if (!isRecord(node)) throw invalid;
+    const { id, author, body, createdAt } = node;
+    if (!boundedText(id, 256) || typeof body !== 'string' || Buffer.byteLength(body, 'utf8') > DETAIL_BODY_LIMIT ||
+        typeof createdAt !== 'string' || !Number.isFinite(Date.parse(createdAt))) throw invalid;
+    if (author !== null && (!isRecord(author) || typeof author.login !== 'string')) throw invalid;
+    return { id, author: author === null ? null : author.login, body, createdAt };
+  });
+  comments.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+  return { comments, pageInfo: { hasPreviousPage, startCursor } };
 }
 
 const WRITE_TARGET_ERROR = 'Could not verify the GitHub issue target';
@@ -412,8 +480,12 @@ async function requestGithubIssues<T>(
       body: JSON.stringify({ query, variables }),
     });
     if (!response.ok) throw new Error(requestError);
-    return parse(await readResponse(response));
-  } catch {
+    const limit = query === COMMENTS_QUERY ? COMMENTS_RESPONSE_LIMIT : RESPONSE_LIMIT;
+    return parse(await readResponse(response, requestError, limit));
+  } catch (error) {
+    if (query === COMMENTS_QUERY && (error instanceof InvalidCommentPageError || error instanceof GithubResponseLimitError)) {
+      throw error;
+    }
     throw new Error(requestError);
   } finally {
     clearTimeout(timer);
