@@ -364,6 +364,8 @@ When exposing the web viewer to the internet, you can optionally configure Cloud
 
 ### Security Architecture & Limitations
 
+- **Authentication Disabled Warning**: The web viewer shows a non-blocking warning when web authentication is disabled. Selecting **I understand** remembers the acknowledgement in this browser for this origin when local storage is available. Dismissing the warning does not enable authentication.
+
 - **Fail-Closed Startup**: If `PI_VIEWER_AUTH_ENABLED=true` is set without a non-blank `PI_VIEWER_AUTH_KEY`, or with an invalid value (anything other than strictly `"true"` or `"false"`), server startup fails immediately with an actionable error.
 - **Strict Perimeter Defense**: All privileged `/api` endpoints (`/api/ipc`, `/api/events`, `/api/oauth/authorize`, `/api/engram-daemon`) require an active session when auth is enabled. Unauthenticated calls return `401 Unauthorized`.
 - **Strict Bootstrap Routes**: Bootstrap endpoints (`GET /api/auth/status`, `POST /api/auth/login`, `POST /api/auth/logout`) use exact path matching on normalized pathnames. Prefix variations such as `/api/auth/login/evil` never bypass authentication and fail closed with 401.
