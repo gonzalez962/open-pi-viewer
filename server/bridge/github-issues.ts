@@ -9,7 +9,8 @@ const GITHUB_TIMEOUT_MS = 15_000;
 const RESPONSE_LIMIT = 2 * 1024 * 1024;
 const DETAIL_BODY_LIMIT = 256 * 1024;
 const COMMENT_PAGE_SIZE = 10;
-const COMMENT_BODY_LIMIT = 32 * 1024;
+// Six JSON bytes per body byte can use 15 MiB for ten write-sized bodies; leave room for metadata.
+const COMMENTS_RESPONSE_LIMIT = 16 * 1024 * 1024;
 const COMMENT_CURSOR_LIMIT = 4096;
 const MAX_GRAPHQL_INT = 2 ** 31 - 1;
 const ORIGIN_ERROR = 'Set origin to a github.com repository in the project Git configuration';
@@ -140,7 +141,7 @@ async function getGithubCliToken(storedOnly = false) {
 class GithubResponseLimitError extends Error {}
 class InvalidCommentPageError extends Error {}
 
-async function readResponse(response: Response, requestError: string): Promise<unknown> {
+async function readResponse(response: Response, requestError: string, limit: number): Promise<unknown> {
   const reader = response.body?.getReader();
   if (!reader) throw new Error(REQUEST_ERROR);
   const chunks: Uint8Array[] = [];
@@ -149,7 +150,7 @@ async function readResponse(response: Response, requestError: string): Promise<u
     const { value, done } = await reader.read();
     if (done) return JSON.parse(Buffer.concat(chunks, size).toString('utf8'));
     size += value.byteLength;
-    if (size > RESPONSE_LIMIT) throw new GithubResponseLimitError(requestError);
+    if (size > limit) throw new GithubResponseLimitError(requestError);
     chunks.push(value);
   }
 }
@@ -275,7 +276,7 @@ function parseIssueComments({ comments: connection }: Record<string, unknown>) {
   const comments = connection.nodes.map((node: unknown) => {
     if (!isRecord(node)) throw invalid;
     const { id, author, body, createdAt } = node;
-    if (!boundedText(id, 256) || typeof body !== 'string' || Buffer.byteLength(body, 'utf8') > COMMENT_BODY_LIMIT ||
+    if (!boundedText(id, 256) || typeof body !== 'string' || Buffer.byteLength(body, 'utf8') > DETAIL_BODY_LIMIT ||
         typeof createdAt !== 'string' || !Number.isFinite(Date.parse(createdAt))) throw invalid;
     if (author !== null && (!isRecord(author) || typeof author.login !== 'string')) throw invalid;
     return { id, author: author === null ? null : author.login, body, createdAt };
@@ -479,7 +480,8 @@ async function requestGithubIssues<T>(
       body: JSON.stringify({ query, variables }),
     });
     if (!response.ok) throw new Error(requestError);
-    return parse(await readResponse(response, requestError));
+    const limit = query === COMMENTS_QUERY ? COMMENTS_RESPONSE_LIMIT : RESPONSE_LIMIT;
+    return parse(await readResponse(response, requestError, limit));
   } catch (error) {
     if (query === COMMENTS_QUERY && (error instanceof InvalidCommentPageError || error instanceof GithubResponseLimitError)) {
       throw error;
