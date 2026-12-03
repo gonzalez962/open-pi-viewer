@@ -176,6 +176,11 @@ async function grantOnly(page: Page, operation: Operation, index: number, projec
 async function submit(page: Page, operation: Operation, title: string, body: string) {
   if (operation === 'create' || operation === 'edit') {
     await action(page, operation).click();
+    // The composer replaces the browse/read surface without leaving the Issues dialog.
+    assert.equal(await stateFilter(page).isVisible(), false);
+    assert.equal(await dialog(page).getByRole('paragraph').filter({ hasText: 'Original fixture description' }).isVisible(), false);
+    const editor = await field(page, /^Description$/i).boundingBox();
+    assert.ok(editor && editor.height >= 200, 'the description has room for a multiline draft');
     await field(page, /^Title$/i).fill(title);
     await field(page, /^Description$/i).fill(body);
     await button(page, operation === 'create' ? /^(Create(?: issue)?|Submit)$/i : /^Save(?: changes| issue)?$/i).click();
