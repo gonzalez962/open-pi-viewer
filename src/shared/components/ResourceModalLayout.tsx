@@ -5,6 +5,7 @@ export interface ResourceModalLayoutProps {
   title: string;
   isOpen: boolean;
   onClose: () => void;
+  closeButtonOnly?: boolean;
   onSubmit: (e: React.FormEvent) => void;
   error?: string | null;
   className?: string;
@@ -17,6 +18,7 @@ export const ResourceModalLayout: React.FC<ResourceModalLayoutProps> = ({
   title,
   isOpen,
   onClose,
+  closeButtonOnly = false,
   onSubmit,
   error,
   className = '',
@@ -24,7 +26,7 @@ export const ResourceModalLayout: React.FC<ResourceModalLayoutProps> = ({
   children,
 }) => {
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen || closeButtonOnly) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         onClose();
@@ -32,7 +34,7 @@ export const ResourceModalLayout: React.FC<ResourceModalLayoutProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose]);
+  }, [isOpen, onClose, closeButtonOnly]);
 
   if (!isOpen) return null;
 
@@ -43,7 +45,7 @@ export const ResourceModalLayout: React.FC<ResourceModalLayoutProps> = ({
       aria-modal="true"
       aria-labelledby={titleId}
       onClick={(e) => {
-        if (e.target === e.currentTarget) {
+        if (!closeButtonOnly && e.target === e.currentTarget) {
           onClose();
         }
       }}

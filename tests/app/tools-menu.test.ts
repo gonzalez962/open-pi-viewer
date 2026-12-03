@@ -30,3 +30,13 @@ for (const web of [false, true]) {
     assert.equal(/role="menuitem"[^>]*>[^<]*Docker/i.test(html), web);
   });
 }
+
+test('S3.1 desktop Tools does not expose an Issues launcher', async () => {
+  const { ToolsMenu } = await import('@app/components/ToolsMenu');
+  const html = renderToStaticMarkup(React.createElement(ToolsMenu, {
+    web: false, locale: 'en', isOpen: true, isZenMode: false,
+    onToggleZen: () => {}, onSelectDocker: () => {},
+  }));
+  assert.match(html, /role="menuitem"[^>]*>[^<]*Zen/i, 'the desktop menu is open');
+  assert.doesNotMatch(html, /issues/i);
+});

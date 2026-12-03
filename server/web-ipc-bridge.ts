@@ -87,6 +87,10 @@ export {
 
 import { handleDeleteMcpServer, handleDeletePiResource } from './bridge/resource-deletion';
 import { listProjectWorktrees, createProjectWorktree } from './bridge/worktrees';
+import {
+  getProjectGithubIssueDetail, getProjectGithubIssueWriteCapabilities, listProjectGithubIssueComments,
+  listProjectGithubIssues, mutateProjectGithubIssue,
+} from './bridge/github-issues';
 
 import {
   handlePickDirectory,
@@ -219,6 +223,8 @@ import { oauthManager } from './bridge/oauth';
 
 export interface WebIpcContext {
   oauthOwner?: string;
+  hasLivePrivateIssueSession?: () => boolean;
+  hasLiveGithubIssueWriteSession?: () => boolean;
 }
 
 export async function handleIpcCommand(cmd: string, args: any = {}, context: WebIpcContext = {}) {
@@ -388,6 +394,16 @@ export async function handleIpcCommand(cmd: string, args: any = {}, context: Web
       return await getGithubAuthStatus();
     case 'list_github_repositories':
       return await listGithubRepositories(args.payload || args);
+    case 'list_project_github_issues':
+      return await listProjectGithubIssues(args?.payload);
+    case 'get_project_github_issue_detail':
+      return await getProjectGithubIssueDetail(args?.payload, context.hasLivePrivateIssueSession);
+    case 'list_project_github_issue_comments':
+      return await listProjectGithubIssueComments(args?.payload, context.hasLivePrivateIssueSession);
+    case 'get_project_github_issue_write_capabilities':
+      return await getProjectGithubIssueWriteCapabilities(args?.payload, context.hasLiveGithubIssueWriteSession);
+    case 'mutate_project_github_issue':
+      return await mutateProjectGithubIssue(args?.payload, context.hasLiveGithubIssueWriteSession);
     case 'clone_github_repository':
       return await cloneGithubRepository(args.payload || args);
     case 'create_github_repository':

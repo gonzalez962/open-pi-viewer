@@ -93,6 +93,22 @@ In Settings, save or explicitly replace or clear a GitHub personal access token.
 
 A legacy browser copy is imported only when the backend has no token; an existing backend token wins. The browser copy is removed only after backend acknowledgement, and remains for retry on failure. This behavior applies to webserver mode; native Tauri credential handling is unchanged and has not been hardened by this change.
 
+### Browse a project's GitHub issues
+
+In the web viewer, select a registered project and choose **Tools → GitHub Issues**. The dialog shows issues (not pull requests) from the project's `github.com` `origin`, independent of Kanban. Select **Open** (the default), **Closed**, or **All**. Enter comma-separated label names or a GitHub assignee login and choose **Apply filters**. Filters are combined. Issues are sorted by creation date, newest first by default; use **Sort by** to show the oldest first. Applying filters or changing the order starts at the first page. Use **Previous** and **Next** to browse up to 25 issues per page. Each row shows the author when available and includes an **Open on GitHub** link.
+
+Select an issue title to read its description and latest comments inside the dialog. Comments appear below the description, oldest to newest within the loaded conversation, with the author (when available) and date. Choose **Load older comments** to expand the conversation or **Retry comments** if it could not load; neither action reloads the description. A confirmed post refreshes the latest comment page in place. **Back to issues** returns to the same page with the same filters and sort order. **Open on GitHub** remains available separately. Descriptions and comments render basic Markdown without loading images or embeds, and links open only for absolute HTTPS destinations.
+
+Private issue descriptions, private issue comments, and issue writes use the server account's stored GitHub CLI identity. Run `gh auth login --hostname github.com` as the account running the Viewer, and give that identity access to the project's repository and the operations you need. A saved PAT or a GitHub token environment override cannot authorize private descriptions, private comments, or writes. Private descriptions and comments are served with `Cache-Control: no-store`.
+
+There is no separate Issues switch. When built-in Viewer authentication is enabled (`PI_VIEWER_AUTH_ENABLED=true`), private descriptions, private comments, and writes require a live Viewer session. When it is disabled, same-origin requests can use these features without a Viewer login. **Same-origin checks protect browsers; they do not authenticate users.** In this mode, restrict access with an authenticated reverse proxy or a restricted network such as Tailscale, and block direct access to the backend that bypasses that perimeter. Everyone who can reach the Viewer can act with the same server CLI identity for these features. Only grant access to users you trust with that identity's repository permissions.
+
+For private descriptions and comments in external-perimeter mode and for writes in either mode, the request's Origin (or Referer if Origin is absent) must match the Viewer host and scheme. If an HTTPS proxy terminates TLS and connects to the Viewer over HTTP, preserve the public Host and set `PI_VIEWER_AUTH_SECURE_COOKIE=true` so the origin check expects HTTPS. Forwarded headers are not used to establish the scheme.
+
+The dialog shows the actions available to the server's stored GitHub CLI identity: **New issue** in the list, and **Post comment**, **Edit issue**, **Close issue**, or **Reopen** in issue detail. The actions apply only to the selected project's GitHub repository. GitHub can still reject an action even if its control is available. Descriptions and comments support multiline Markdown; clear the description in the edit form to remove it. A failed submission leaves your draft in the form. If the Viewer cannot confirm a write, check GitHub before retrying.
+
+For listing, the server uses the saved GitHub token or its GitHub CLI authentication. If the list cannot load, check the project's `origin`, that Issues is enabled, and that the server credential can read the repository. The Issues tool is not available in the desktop client.
+
 ### MCP arguments in web mode
 
 MCP arguments are visible to web clients and editable in the viewer. Use environment variables for secrets where the MCP server supports them; environment values, header values, and URLs remain redacted from inventory responses.
