@@ -61,7 +61,7 @@ function bundleViewer() {
   }));
 }
 
-async function withViewer(run: (page: Page, blockedRequests: string[]) => Promise<void>) {
+async function withViewer(run: (page: Page, blockedRequests: string[]) => Promise<void>, language: 'en' | 'es' = 'en') {
   const bundle = await bundleViewer();
   const browser = await chromium.launch({ headless: true });
   try {
@@ -80,13 +80,13 @@ async function withViewer(run: (page: Page, blockedRequests: string[]) => Promis
     });
     await page.context().routeWebSocket('**/*', socket => socket.close());
     await page.goto(origin);
-    await page.evaluate(({ projects, listCommand, detailCommand }) => {
+    await page.evaluate(({ projects, listCommand, detailCommand, language }) => {
       const [active] = projects;
       localStorage.setItem('pi_viewer_projects', JSON.stringify({ projects, activeProjectId: active.id }));
       localStorage.setItem('pi_viewer_connect_config', JSON.stringify({
         nodePath: '/node', piEntrypoint: '/pi.js', workingDirectory: active.path,
       }));
-      localStorage.setItem('pi_viewer_ui_preferences', JSON.stringify({ language: 'en' }));
+      localStorage.setItem('pi_viewer_ui_preferences', JSON.stringify({ language }));
       const calls: Call[] = [];
       const pending: Record<IssueCommand, Array<(value: Response) => void>> = { [listCommand]: [], [detailCommand]: [] };
       const ipc: MockIpc = {
@@ -112,7 +112,7 @@ async function withViewer(run: (page: Page, blockedRequests: string[]) => Promis
           default: return Response.json({ result: [] });
         }
       };
-    }, { projects, listCommand, detailCommand } as const);
+    }, { projects, listCommand, detailCommand, language } as const);
     await page.addStyleTag({ content: bundle.styles });
     await page.addScriptTag({ content: bundle.script });
     await page.locator('.project-tile[aria-current="true"][aria-label="Project A"]').waitFor();
@@ -124,12 +124,13 @@ async function withViewer(run: (page: Page, blockedRequests: string[]) => Promis
 }
 
 const issuesDialog = (page: Page) => page.getByRole('dialog', { name: /issues/i });
-const backToList = (page: Page) => issuesDialog(page).getByRole('button', { name: /\bback\b/i });
+const backToList = (page: Page) => issuesDialog(page).getByRole('button', { name: /^(Back to issues|Volver a los issues)$/ });
 const issueTitle = (page: Page, name: string) => issuesDialog(page).getByRole('button', { name });
 
 async function openIssues(page: Page) {
-  await page.getByRole('button', { name: 'Tools', exact: true }).click();
-  await page.getByRole('menu', { name: 'Tools', exact: true }).getByRole('menuitem', { name: /issues/i }).click();
+  const tools = /^(Tools|Herramientas)$/;
+  await page.getByRole('button', { name: tools }).click();
+  await page.getByRole('menu', { name: tools }).getByRole('menuitem', { name: /issues/i }).click();
   await issuesDialog(page).waitFor();
 }
 
@@ -173,7 +174,7 @@ function issuePage(issues: ReturnType<typeof issue>[], opts: { repo?: string; ne
 }
 
 async function assertGitHubLink(page: Page, item: ReturnType<typeof issue>) {
-  const link = issuesDialog(page).getByRole('link', { name: `Open on GitHub #${item.number}`, exact: true });
+  const link = issuesDialog(page).getByRole('link', { name: new RegExp(`^(Open on GitHub|Abrir en GitHub) #${item.number}$`) });
   await link.waitFor();
   assert.equal(await link.getAttribute('href'), item.url);
   assert.equal(await link.getAttribute('target'), '_blank');
@@ -207,7 +208,7 @@ test('S1.1/S3.1 opens Markdown inline on demand and returns to the same filtered
   await next.click();
   const nextPage = { ...sorted, direction: 'next', cursor: first.pageInfo.endCursor };
   assert.deepEqual(await request(page, listCommand, 3), { payload: nextPage });
-  const selected = issue(17, 'Selected fixture issue');
+  const selected = { ...issue(17, 'Selected fixture issue'), labels: ['bug', 'help wanted'] };
   const neighbor = issue(25, 'Neighbor fixture issue');
   const second = issuePage([selected, neighbor], { previous: true });
   await deliver(page, listCommand, 3, second);
@@ -222,9 +223,31 @@ test('S1.1/S3.1 opens Markdown inline on demand and returns to the same filtered
   const detail = { payload: { projectId: initial.projectId, number: selected.number } };
   assert.deepEqual(await request(page, detailCommand, 0), detail);
   assert.equal(await dialog.getByRole('heading', { name: 'Fixture description', exact: true }).count(), 0);
+  // Authorized private detail has the same IPC shape as public detail.
   await deliver(page, detailCommand, 0, { number: selected.number, body: markdown });
   await dialog.getByRole('heading', { name: 'Fixture description', exact: true }).waitFor();
   await assertGitHubLink(page, selected);
+  for (const label of selected.labels) {
+    assert.equal(await dialog.locator('.github-issues-detail-header').getByText(label, { exact: true }).isVisible(), true);
+  }
+  const description = dialog.locator('.github-issue-markdown');
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    const alignment = await description.evaluate(element => {
+      const body = element.closest('.modal-scrollable-body')!;
+      const style = getComputedStyle(body);
+      const bounds = body.getBoundingClientRect();
+      const content = element.getBoundingClientRect();
+      const leftPadding = parseFloat(style.paddingLeft);
+      const rightPadding = parseFloat(style.paddingRight);
+      return { leftPadding, rightPadding, leftGap: content.left - bounds.left - body.clientLeft,
+        rightGap: bounds.left + body.clientLeft + body.clientWidth - content.right };
+    });
+    assert.ok(alignment.leftPadding > 0 && alignment.rightPadding > 0);
+    assert.ok(Math.abs(alignment.leftGap - alignment.leftPadding) < 1);
+    assert.ok(Math.abs(alignment.rightGap - alignment.rightPadding) < 1);
+  }
+  await page.setViewportSize({ width: 1280, height: 900 });
   await dialog.getByRole('listitem').getByText('First fixture item', { exact: true }).waitFor();
   await dialog.locator('strong').filter({ hasText: /^bold$/ }).waitFor();
   await dialog.locator('em').filter({ hasText: /^emphasis$/ }).waitFor();
@@ -237,8 +260,10 @@ test('S1.1/S3.1 opens Markdown inline on demand and returns to the same filtered
   assert.equal(page.url(), `${origin}/`, 'detail is inline, not a navigation');
   assert.equal(page.context().pages().length, 1, 'selection does not open GitHub');
 
-  await backToList(page).click();
-  await issueTitle(page, selected.title).waitFor();
+  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+  const restoredTitle = issueTitle(page, selected.title);
+  assert.equal(await restoredTitle.isVisible(), true, 'closing detail with × returns to the list');
+  assert.equal(await restoredTitle.evaluate(button => button === document.activeElement), true);
   await assertGitHubLink(page, selected);
   assert.deepEqual(await shownUrls(), expectedOrder);
   assert.equal(await dialog.getByRole('heading', { name: 'Fixture description', exact: true }).count(), 0);
@@ -274,7 +299,11 @@ test('S1.1 ignores a stale selection response after Back and a stale detail resp
   assert.equal(await page.getByText(oldSelection, { exact: true }).count(), 0);
   assert.equal(await backToList(page).isVisible(), true, 'the current detail view remains active');
 
-  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+  const close = dialog.getByRole('button', { name: 'Close', exact: true });
+  await close.click();
+  assert.equal(await issueTitle(page, second.title).isVisible(), true, '× closes only the pending detail');
+  assert.equal((await requests(page, listCommand)).length, 1, 'closing detail does not refetch the list');
+  await close.click();
   await dialog.waitFor({ state: 'hidden' });
   await openIssues(page);
   await request(page, listCommand, 1);
@@ -322,27 +351,38 @@ test('S1.1 ignores a stale detail response from another project even for the sam
   assert.equal(await dialog.getByText(current, { exact: true }).isVisible(), true);
 }));
 
-test('S1.1 explains unavailable public detail without echoing transport errors', async () => withViewer(async page => {
-  const selected = issue(11, 'Unavailable fixture issue');
-  await openIssues(page);
-  await request(page, listCommand, 0);
-  await deliver(page, listCommand, 0, issuePage([selected]));
-  const dialog = issuesDialog(page);
-  const details = [
-    { error: 'Could not read this public GitHub issue', message: 'Could not read this issue. Only public GitHub issue descriptions can be opened here.' },
-    { error: 'Fixture transport diagnostic', message: 'Could not load the issue description.' },
-  ];
-  for (const [index, { error, message }] of details.entries()) {
-    await issueTitle(page, selected.title).click();
-    assert.deepEqual(await request(page, detailCommand, index), { payload: { projectId: projects[0].id, number: selected.number } });
-    await deliverResponse(page, detailCommand, index, { error });
-    await dialog.getByRole('alert').getByText(message, { exact: true }).waitFor();
-    assert.equal(await dialog.getByText(error, { exact: true }).count(), 0);
-    await assertGitHubLink(page, selected);
-    await backToList(page).click();
-  }
-  assert.equal((await requests(page, listCommand)).length, 1);
-}));
+const deniedDetailMessages = {
+  en: 'Could not read this issue. Check GitHub access permissions.',
+  es: 'No se pudo leer este issue. Revisa los permisos de acceso en GitHub.',
+} as const;
+
+for (const language of ['en', 'es'] as const) {
+  test(`S2.1 explains denied detail in ${language} without echoing transport errors`, async () => withViewer(async page => {
+    const selected = issue(11, 'Unavailable fixture issue');
+    await openIssues(page);
+    await request(page, listCommand, 0);
+    await deliver(page, listCommand, 0, issuePage([selected]));
+    const dialog = issuesDialog(page);
+    const details: { error: string; message: string }[] = [
+      { error: 'Could not read this GitHub issue', message: deniedDetailMessages[language] },
+    ];
+    if (language === 'en') {
+      details.push({ error: 'Fixture transport diagnostic', message: 'Could not load the issue description.' });
+    }
+    for (const [index, { error, message }] of details.entries()) {
+      await issueTitle(page, selected.title).click();
+      assert.deepEqual(await request(page, detailCommand, index), { payload: { projectId: projects[0].id, number: selected.number } });
+      await deliverResponse(page, detailCommand, index, { error });
+      const alert = dialog.getByRole('alert');
+      await alert.waitFor();
+      assert.equal(await alert.innerText(), message);
+      assert.equal(await dialog.getByText(error).count(), 0);
+      await assertGitHubLink(page, selected);
+      await backToList(page).click();
+    }
+    assert.equal((await requests(page, listCommand)).length, 1);
+  }, language));
+}
 
 test('S3.1 SSR renders permitted issue Markdown without active HTML, unsafe links, media, or actions', async () => {
   // Load inside this case so the missing renderer is attributed to SSR at the tests-only checkpoint.
