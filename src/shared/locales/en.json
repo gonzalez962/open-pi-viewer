@@ -17,6 +17,8 @@
   "github_issues.oldest": "Oldest first",
   "github_issues.author": "Author",
   "github_issues.unknown_author": "Unknown author",
+  "github_issues.comment_count_one": "comment",
+  "github_issues.comment_count_other": "comments",
   "github_issues.open_on_github": "Open on GitHub",
   "github_issues.previous": "Previous",
   "github_issues.next": "Next",

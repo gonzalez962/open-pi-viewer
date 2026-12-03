@@ -61,7 +61,7 @@ export interface GitHubIssueWriteResult {
 
 export interface GitHubIssuesPage {
   repo: string;
-  issues: Array<{ number: number; title: string; state: GitHubIssueState; labels: string[]; url: string; author: string | null }>;
+  issues: Array<{ number: number; title: string; state: GitHubIssueState; labels: string[]; url: string; author: string | null; commentCount?: number }>;
   pageInfo: {
     hasNextPage: boolean;
     hasPreviousPage: boolean;

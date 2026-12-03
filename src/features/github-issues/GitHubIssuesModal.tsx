@@ -45,6 +45,23 @@ const capabilityFor = {
   create: 'canCreate', comment: 'canComment', edit: 'canEdit', close: 'canClose', reopen: 'canReopen',
 } as const;
 
+const issueActionPaths = {
+  add: 'M12 5v14M5 12h14',
+  edit: 'm14 6 4 4M4 20l4-.8L20 7l-4-4L4.8 15z',
+  close: 'M9 12l2 2 4-4M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z',
+  reopen: 'M3 11a9 9 0 1 1 2 7M3 5v6h6',
+  comment: 'M20 15a2 2 0 0 1-2 2H9l-5 4V5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2zM8 8h8m-8 4h5',
+  save: 'm5 12 4 4L19 6',
+  cancel: 'm6 6 12 12M18 6 6 18',
+} as const;
+
+function IssueActionIcon({ name }: { name: keyof typeof issueActionPaths }) {
+  return <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 24 24"
+    fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <path d={issueActionPaths[name]} />
+  </svg>;
+}
+
 function writeError(cause: unknown): TranslationKey {
   switch (cause instanceof Error ? cause.message : cause) {
     case 'GitHub denied this issue operation': return 'github_issues.write_denied';
@@ -102,11 +119,17 @@ function ProjectIssues({ projectId, locale, onClose }: Props) {
   const backRef = useRef<HTMLButtonElement>(null);
   const listPosition = useRef<{ trigger: HTMLButtonElement; scroll: HTMLElement; top: number } | null>(null);
   const viewingDetail = detail !== null;
+  const composing = draft !== null;
+  const draftTitleRef = useRef<HTMLInputElement>(null);
   const selection = detail?.selection;
   const visibleConversation = conversation?.selection === selection ? conversation : null;
   const t = (key: TranslationKey) => translate(locale, key);
 
   useLayoutEffect(() => () => { pendingWrite.current = null; }, []);
+
+  useLayoutEffect(() => {
+    if (composing) draftTitleRef.current?.focus();
+  }, [composing]);
 
   useLayoutEffect(() => {
     const position = listPosition.current;
@@ -291,10 +314,20 @@ function ProjectIssues({ projectId, locale, onClose }: Props) {
     }
   }
 
+  function cancelDraft() {
+    if (writing) return;
+    setDraft(null);
+    setFeedback(null);
+  }
+
   function renderDraft(operation: 'create' | 'edit', values: Draft) {
-    return <div className="github-issues-editor">
+    return <section className="github-issues-editor github-issues-composer">
+      <header>
+        <h3>{t(operation === 'create' ? 'github_issues.write_new' : 'github_issues.write_edit')}</h3>
+        {detailIssue ? <p>#{detailIssue.number} {detailIssue.title}</p> : page && <p>{page.repo}</p>}
+      </header>
       <label>{t('github_issues.write_title')}
-        <input type="text" maxLength={256} disabled={writing} value={values.title}
+        <input ref={draftTitleRef} type="text" maxLength={256} disabled={writing} value={values.title}
           onChange={event => setDraft({ ...values, title: event.currentTarget.value })}
           onKeyDown={event => {
             if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
@@ -304,16 +337,20 @@ function ProjectIssues({ projectId, locale, onClose }: Props) {
           }} />
       </label>
       <label>{t('github_issues.write_description')}
-        <textarea rows={4} disabled={writing} value={values.body} onChange={event => setDraft({ ...values, body: event.currentTarget.value })} />
+        <textarea rows={10} disabled={writing} value={values.body} onChange={event => setDraft({ ...values, body: event.currentTarget.value })} />
       </label>
       <div className="github-issues-write-actions">
-        <button type="button" className="btn btn-primary" disabled={writing || !canWrite(operation) || !values.title.trim()}
-          onClick={() => { void writeIssue(operation); }}>{t(operation === 'create' ? 'github_issues.write_create' : 'github_issues.write_save')}</button>
-        <button type="button" className="btn" disabled={writing} onClick={() => { setDraft(null); setFeedback(null); }}>
+        <button type="button" className="btn btn-primary github-issues-action" disabled={writing || !canWrite(operation) || !values.title.trim()}
+          onClick={() => { void writeIssue(operation); }}>
+          <IssueActionIcon name={operation === 'create' ? 'add' : 'save'} />
+          {t(operation === 'create' ? 'github_issues.write_create' : 'github_issues.write_save')}
+        </button>
+        <button type="button" className="btn github-issues-action" disabled={writing} onClick={cancelDraft}>
+          <IssueActionIcon name="cancel" />
           {t('github_issues.write_cancel')}
         </button>
       </div>
-    </div>;
+    </section>;
   }
 
   const previousCursor = page?.pageInfo.hasPreviousPage ? page.pageInfo.startCursor : null;
@@ -324,18 +361,19 @@ function ProjectIssues({ projectId, locale, onClose }: Props) {
     title={t('github_issues.title')}
     isOpen
     className="github-issues-dialog"
-    onClose={viewingDetail ? backToList : onClose}
+    onClose={composing ? cancelDraft : viewingDetail ? backToList : onClose}
     closeButtonOnly
-    onSubmit={(event) => { event.preventDefault(); if (!viewingDetail) applyFilters(request.state); }}
+    onSubmit={(event) => { event.preventDefault(); if (!viewingDetail && !composing) applyFilters(request.state); }}
     footer={detail
       ? <button type="button" className="btn" ref={backRef} onClick={backToList}>{t('github_issues.back')}</button>
-      : <>
+      : composing ? null : <>
         <button type="button" className="btn" disabled={!previousCursor} onClick={() => changePage('previous')}>{t('github_issues.previous')}</button>
         <button type="button" className="btn" disabled={!nextCursor} onClick={() => changePage('next')}>{t('github_issues.next')}</button>
       </>}
   >
     {feedback && <p className="github-issues-write-feedback" role={feedback.kind === 'error' ? 'alert' : 'status'}>{t(feedback.message)}</p>}
-    {detail && detailIssue && <>
+    {draft && renderDraft(viewingDetail ? 'edit' : 'create', draft)}
+    {!composing && detail && detailIssue && <>
       <header className="github-issues-detail-header">
         <div className="github-issues-summary">
           <h3><span className="github-issues-number">#{detailIssue.number}</span> {detailIssue.title}</h3>
@@ -343,6 +381,18 @@ function ProjectIssues({ projectId, locale, onClose }: Props) {
             <span>{t(`github_issues.${detailIssue.state}`)}</span>
             {detailIssue.labels.map(label => <span key={label}>{label}</span>)}
           </div>
+        <div className="github-issues-write-actions github-issues-detail-actions">
+          {canWrite('edit') && detail.status === 'ready' && <button type="button" className="btn github-issues-action" disabled={writing}
+            onClick={() => { setFeedback(null); setDraft({ title: detailIssue.title, body: detail.body }); }}>
+            <IssueActionIcon name="edit" />
+            {t('github_issues.write_edit')}
+          </button>}
+          {(['close', 'reopen'] as const).map(operation => canWrite(operation) && <button key={operation} type="button"
+            className={`btn github-issues-action github-issues-action--${operation}`} disabled={writing} onClick={() => { void writeIssue(operation); }}>
+            <IssueActionIcon name={operation} />
+            {t(`github_issues.write_${operation}`)}
+          </button>)}
+        </div>
         </div>
         <GitHubIssueLink issue={detailIssue} label={t('github_issues.open_on_github')} />
       </header>
@@ -378,31 +428,30 @@ function ProjectIssues({ projectId, locale, onClose }: Props) {
           </article>)}
         </section>;
       })()}
-      {draft ? renderDraft('edit', draft) : <>
-        <div className="github-issues-write-actions">
-          {canWrite('edit') && detail.status === 'ready' && <button type="button" className="btn" disabled={writing}
-            onClick={() => { setFeedback(null); setDraft({ title: detailIssue.title, body: detail.body }); }}>
-            {t('github_issues.write_edit')}
-          </button>}
-          {(['close', 'reopen'] as const).map(operation => canWrite(operation) && <button key={operation} type="button"
-            className="btn" disabled={writing} onClick={() => { void writeIssue(operation); }}>
-            {t(`github_issues.write_${operation}`)}
-          </button>)}
-        </div>
+      <>
         {canWrite('comment') && <div className="github-issues-editor">
           {writing && pendingWrite.current?.operation === 'comment' && <p role="status">{t('github_issues.comments_posting')}</p>}
           <label>{t('github_issues.write_comment')}
             <textarea rows={3} disabled={writing} value={comment} onChange={event => setComment(event.currentTarget.value)} />
           </label>
           <div className="github-issues-write-actions">
-            <button type="button" className="btn btn-primary" disabled={writing || !comment.trim()} onClick={() => { void writeIssue('comment'); }}>
+            <button type="button" className="btn btn-primary github-issues-action" disabled={writing || !comment.trim()} onClick={() => { void writeIssue('comment'); }}>
+              <IssueActionIcon name="comment" />
               {t('github_issues.write_post_comment')}
             </button>
           </div>
         </div>}
-      </>}
+      </>
     </>}
-    <div className="github-issues-list-view" hidden={viewingDetail}>
+    <div className="github-issues-list-view" hidden={viewingDetail || composing}>
+      {page && <header className="github-issues-repo-header">
+        <h3>{page.repo}</h3>
+        {!draft && canWrite('create') && <button type="button" className="btn btn-primary github-issues-action"
+          onClick={() => { setFeedback(null); setDraft({ title: '', body: '' }); }}>
+          <IssueActionIcon name="add" />
+          {t('github_issues.write_new')}
+        </button>}
+      </header>}
       <div className="github-issues-filters">
         <label>{t('github_issues.state')}
           <select ref={firstFieldRef} value={request.state} onChange={(event) => {
@@ -426,18 +475,12 @@ function ProjectIssues({ projectId, locale, onClose }: Props) {
         </label>
         <button type="submit" className="btn btn-primary">{t('github_issues.apply')}</button>
       </div>
-      {!detail && (draft ? renderDraft('create', draft) : page && canWrite('create') && <div className="github-issues-write-actions">
-        <button type="button" className="btn" onClick={() => { setFeedback(null); setDraft({ title: '', body: '' }); }}>
-          {t('github_issues.write_new')}
-        </button>
-      </div>)}
       {!result && <div role="status"><p>{t('github_issues.loading')}</p></div>}
       {result && 'error' in result && <>
         <p role="alert">{result.error || t('github_issues.load_error')}</p>
         <button type="button" className="btn" onClick={() => setRequest({ ...request })}>{t('github_issues.retry')}</button>
       </>}
       {page && <>
-        <h3>{page.repo}</h3>
         {page.issues.length ? (
           <ul className="github-issues-list" role="list">
             {page.issues.map(issue => <li key={issue.number}>
@@ -448,6 +491,10 @@ function ProjectIssues({ projectId, locale, onClose }: Props) {
                 <div className="github-issues-meta">
                   <span>{t(`github_issues.${issue.state}`)}</span>
                   <span title={t('github_issues.author')}>{issue.author ? `@${issue.author}` : t('github_issues.unknown_author')}</span>
+                  {issue.commentCount !== undefined && <span>
+                    {new Intl.NumberFormat(locale).format(issue.commentCount)}{' '}
+                    {t(issue.commentCount === 1 ? 'github_issues.comment_count_one' : 'github_issues.comment_count_other')}
+                  </span>}
                   {issue.labels.map(label => <span key={label}>{label}</span>)}
                 </div>
               </div>
