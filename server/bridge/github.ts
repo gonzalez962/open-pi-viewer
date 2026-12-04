@@ -810,10 +810,7 @@ export async function listGithubRepositories(
 // ---------------------------------------------------------------------------
 
 export async function getGithubAuthStatus(): Promise<GithubAuthStatus> {
-  return probeGithubAuthStatus(getRunner());
-}
-
-async function probeGithubAuthStatus(runner: ProcessRunner): Promise<GithubAuthStatus> {
+  const runner = getRunner();
   const env = getAgnosticExecEnv();
 
   // 1. Probe gh binary existence
@@ -852,7 +849,20 @@ async function probeGithubAuthStatus(runner: ProcessRunner): Promise<GithubAuthS
 // Clone Operation
 // ---------------------------------------------------------------------------
 
-function resolveCloneParent(parentPath: string): string {
+export async function cloneGithubRepository(
+  args: CloneGithubRepositoryArgs
+): Promise<CloneGithubRepositoryResult> {
+  if (!args || typeof args !== 'object') {
+    throw new Error('Arguments must be an object with repository and parentPath');
+  }
+
+  const { repository, parentPath } = args;
+  const token = (typeof args.token === 'string' ? args.token.trim() : '') || getSavedGithubPat();
+
+  // 1. Validate repository input
+  const { repo, canonicalHttpsUrl } = parseGithubRepository(repository);
+
+  // 2. Validate parent directory
   if (!parentPath || typeof parentPath !== 'string' || !parentPath.trim()) {
     throw new Error('Parent directory path is required');
   }
@@ -878,10 +888,15 @@ function resolveCloneParent(parentPath: string): string {
     }
     throw err;
   }
-  return resolvedParent;
-}
 
-function reserveCloneDestination(targetDir: string): void {
+  // 3. Determine destination directory and atomically reserve it
+  const targetDir = path.join(resolvedParent, repo);
+
+  // Reject path escaping outside parent
+  if (path.dirname(targetDir) !== resolvedParent) {
+    throw new Error('Destination path traversal detected');
+  }
+
   // Reject pre-existing target (including broken symlinks or existing files)
   try {
     const lstat = fs.lstatSync(targetDir);
@@ -906,73 +921,48 @@ function reserveCloneDestination(targetDir: string): void {
     }
     throw err;
   }
-}
-
-function gitCloneArgs(url: string, targetDir: string): string[] {
-  return ['clone', '--', url, targetDir];
-}
-
-function prepareGitClone(url: string, targetDir: string, ceilingDir: string, token?: string) {
-  return {
-    tool: 'git',
-    toolArgs: gitCloneArgs(url, targetDir),
-    childEnv: buildChildGitEnv(token, { isAnonymous: !token, isolateConfig: true, ceilingDir }),
-    hasExplicitToken: Boolean(token),
-  };
-}
-
-async function prepareCloneCommand(
-  url: string,
-  targetDir: string,
-  ceilingDir: string,
-  token: string | undefined,
-  getAuth: () => Promise<GithubAuthStatus>,
-) {
-  if (token) return prepareGitClone(url, targetDir, ceilingDir, token);
-
-  const auth = await getAuth();
-  if (!auth.installed || !auth.authenticated) return prepareGitClone(url, targetDir, ceilingDir);
-
-  return {
-    tool: 'gh',
-    toolArgs: ['repo', 'clone', url, targetDir],
-    childEnv: buildChildGitEnv(undefined, { useGhCredentialHelper: true, isolateConfig: true, ceilingDir }),
-    hasExplicitToken: false,
-  };
-}
-
-export async function cloneGithubRepository(
-  args: CloneGithubRepositoryArgs
-): Promise<CloneGithubRepositoryResult> {
-  if (!args || typeof args !== 'object') {
-    throw new Error('Arguments must be an object with repository and parentPath');
-  }
-
-  const { repository, parentPath } = args;
-  const token = (typeof args.token === 'string' ? args.token.trim() : '') || getSavedGithubPat();
-
-  // 1. Validate repository input
-  const { repo, canonicalHttpsUrl } = parseGithubRepository(repository);
-
-  const resolvedParent = resolveCloneParent(parentPath);
-
-  // 3. Determine destination directory and atomically reserve it
-  const targetDir = path.join(resolvedParent, repo);
-
-  // Reject path escaping outside parent
-  if (path.dirname(targetDir) !== resolvedParent) {
-    throw new Error('Destination path traversal detected');
-  }
-
-  reserveCloneDestination(targetDir);
 
   let reservationOwned = true;
 
   try {
     const runner = getRunner();
-    const { tool, toolArgs, childEnv, hasExplicitToken } = await prepareCloneCommand(
-      canonicalHttpsUrl, targetDir, resolvedParent, token, getGithubAuthStatus,
-    );
+    const hasExplicitToken = typeof token === 'string' && token.trim().length > 0;
+
+    let tool = 'git';
+    let toolArgs: string[] = [];
+    let childEnv: NodeJS.ProcessEnv;
+
+    const ceilingDir = resolvedParent;
+
+    if (hasExplicitToken) {
+      // Ephemeral PAT fallback: strictly uses git clone with url-scoped extraheader
+      tool = 'git';
+      toolArgs = ['clone', '--', canonicalHttpsUrl, targetDir];
+      childEnv = buildChildGitEnv(token, { isolateConfig: true, ceilingDir });
+    } else {
+      // Check whether gh is authenticated
+      const auth = await getGithubAuthStatus();
+      if (auth.installed && auth.authenticated) {
+        // gh authenticated: force canonical HTTPS URL so gh doesn't attempt SSH
+        tool = 'gh';
+        toolArgs = ['repo', 'clone', canonicalHttpsUrl, targetDir];
+        childEnv = buildChildGitEnv(undefined, {
+          isAnonymous: false,
+          useGhCredentialHelper: true,
+          isolateConfig: true,
+          ceilingDir,
+        });
+      } else {
+        // Anonymous public clone: use git clone with ambient gh tokens stripped
+        tool = 'git';
+        toolArgs = ['clone', '--', canonicalHttpsUrl, targetDir];
+        childEnv = buildChildGitEnv(undefined, {
+          isAnonymous: true,
+          isolateConfig: true,
+          ceilingDir,
+        });
+      }
+    }
 
     let runResult = await runner(tool, toolArgs, {
       cwd: targetDir,
@@ -992,9 +982,13 @@ export async function cloneGithubRepository(
         }
       } catch {}
 
-      const fallbackEnv = buildChildGitEnv(undefined, { isAnonymous: true, isolateConfig: true, ceilingDir: resolvedParent });
+      const fallbackEnv = buildChildGitEnv(undefined, {
+        isAnonymous: true,
+        isolateConfig: true,
+        ceilingDir,
+      });
 
-      const fallbackResult = await runner('git', gitCloneArgs(canonicalHttpsUrl, targetDir), {
+      const fallbackResult = await runner('git', ['clone', '--', canonicalHttpsUrl, targetDir], {
         cwd: targetDir,
         env: fallbackEnv,
         timeout: CLONE_TIMEOUT_MS,
@@ -1021,244 +1015,6 @@ export async function cloneGithubRepository(
       } catch {}
     }
     throw new Error(sanitizeErrorMessage(err.message || String(err), token));
-  }
-}
-
-export type BackgroundCloneRunner = (
-  file: string,
-  args: string[],
-  options: Parameters<ProcessRunner>[2] & { signal?: AbortSignal },
-) => Promise<ProcessRunResult & { writersStopped?: boolean }>;
-
-export interface BackgroundCloneOptions {
-  signal?: AbortSignal;
-  runner?: BackgroundCloneRunner;
-}
-
-// Wait for close, not just exit. A closed child does not establish that its
-// descendants are gone. On POSIX the detached child leads its own process
-// group; only an absent group is positive evidence. On Windows Node cannot
-// prove that the child's descendants have stopped, so leave partial output.
-const runBackgroundClone: BackgroundCloneRunner = (file, args, { cwd, env, signal }) => {
-  if (signal?.aborted) {
-    return Promise.resolve({ stdout: '', stderr: '', exitCode: 1, writersStopped: true });
-  }
-
-  return new Promise((resolve) => {
-    const canCheckProcessGroup = process.platform !== 'win32';
-    const child = childProcess.spawn(file, args, {
-      cwd, env, stdio: ['ignore', 'pipe', 'pipe'], shell: false, windowsHide: true,
-      detached: canCheckProcessGroup,
-    });
-    const pid = child.pid;
-    let stdout = '';
-    let stderr = '';
-    let forceKill: NodeJS.Timeout | undefined;
-    let groupCheck: NodeJS.Timeout | undefined;
-    let childClosed = false;
-    let cancelDeadline: NodeJS.Timeout | undefined;
-    let spawnFailed = false;
-    let settled = false;
-
-    const finish = (exitCode: number, writersStopped: boolean) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(forceKill);
-      clearTimeout(groupCheck);
-      clearTimeout(cancelDeadline);
-      signal?.removeEventListener('abort', abort);
-      resolve({ stdout, stderr, exitCode, writersStopped });
-    };
-
-    const groupHasStopped = () => {
-      if (!canCheckProcessGroup || pid === undefined) return false;
-      try {
-        process.kill(-pid, 0);
-        return false;
-      } catch (error) {
-        return (error as NodeJS.ErrnoException).code === 'ESRCH';
-      }
-    };
-
-    const signalGroup = (killSignal: NodeJS.Signals) => {
-      if (pid === undefined) return;
-      try {
-        process.kill(-pid, killSignal);
-      } catch { /* Failure to signal is not proof of shutdown. */ }
-    };
-
-    const recheckAfterEscalation = () => {
-      if (childClosed && groupHasStopped()) finish(1, true);
-      else groupCheck = setTimeout(recheckAfterEscalation, 50);
-    };
-
-    const stopDirectChild = () => {
-      if (childClosed || child.exitCode != null || child.signalCode != null) return;
-      try { child.kill('SIGKILL'); } catch { /* Best effort only. */ }
-    };
-
-    const stopWindowsTree = () => {
-      if (pid === undefined || child.exitCode != null || child.signalCode != null) return;
-      try {
-        // Keep the root alive for taskkill to find and traverse its descendants.
-        const taskkill = childProcess.spawn('taskkill', ['/pid', String(pid), '/T', '/F'], {
-          shell: false, windowsHide: true, stdio: 'ignore',
-        });
-        taskkill.once('error', stopDirectChild);
-        taskkill.once('close', (code) => { if (code !== 0) stopDirectChild(); });
-        taskkill.unref();
-      } catch { stopDirectChild(); }
-    };
-
-    const abort = () => {
-      if (canCheckProcessGroup) {
-        signalGroup('SIGTERM');
-        forceKill = setTimeout(() => {
-          signalGroup('SIGKILL');
-          recheckAfterEscalation();
-        }, 500);
-      } else {
-        stopWindowsTree();
-      }
-      cancelDeadline = setTimeout(() => {
-        if (!canCheckProcessGroup) stopDirectChild();
-        finish(1, false);
-        // Do not keep waiting indefinitely on inherited pipe handles.
-        child.stdout?.destroy();
-        child.stderr?.destroy();
-        child.unref();
-      }, 2_000);
-    };
-
-    child.stdout?.on('data', (chunk: Buffer) => {
-      if (stdout.length < DEFAULT_MAX_OUTPUT_BYTES) {
-        stdout += chunk.toString('utf8').slice(0, DEFAULT_MAX_OUTPUT_BYTES - stdout.length);
-      }
-    });
-    child.stderr?.on('data', (chunk: Buffer) => {
-      if (stderr.length < DEFAULT_MAX_OUTPUT_BYTES) {
-        stderr += chunk.toString('utf8').slice(0, DEFAULT_MAX_OUTPUT_BYTES - stderr.length);
-      }
-    });
-    child.on('error', () => { spawnFailed = true; });
-    child.once('close', (code) => {
-      childClosed = true;
-      if (settled) return;
-      if (pid === undefined) return finish(1, spawnFailed);
-      const writersStopped = groupHasStopped();
-      // Keep waiting for escalation when descendants outlive the direct child.
-      if (!writersStopped && canCheckProcessGroup && signal?.aborted) return;
-      finish(code ?? 1, writersStopped);
-    });
-    signal?.addEventListener('abort', abort, { once: true });
-  });
-};
-
-function isSameDirectory(current: fs.BigIntStats, expected: fs.BigIntStats): boolean {
-  return current.isDirectory() && expected.ino !== 0n && current.dev === expected.dev && current.ino === expected.ino;
-}
-
-function cloneCancelled(): Error {
-  return new Error('Clone cancelled');
-}
-
-export async function cloneGithubRepositoryInBackground(
-  args: CloneGithubRepositoryArgs,
-  { signal, runner }: BackgroundCloneOptions = {},
-): Promise<CloneGithubRepositoryResult> {
-  if (!args || typeof args !== 'object') {
-    throw new Error('Arguments must be an object with repository and parentPath');
-  }
-  if (signal?.aborted) throw cloneCancelled();
-
-  // Validation errors on the job path must not echo user-supplied repository text.
-  let parsed: ParsedGithubRepository;
-  try {
-    parsed = parseGithubRepository(args.repository);
-  } catch {
-    throw new Error('Invalid GitHub repository');
-  }
-  const { owner, repo, canonicalHttpsUrl } = parsed;
-  const token = (typeof args.token === 'string' ? args.token.trim() : '') || getSavedGithubPat();
-  const base = resolveCloneParent(args.parentPath);
-  const ownerDir = path.join(base, owner);
-  const targetDir = path.join(ownerDir, repo);
-  const baseIdentity = fs.statSync(base, { bigint: true });
-
-  try {
-    fs.mkdirSync(ownerDir);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-  }
-  const ownerIdentity = fs.lstatSync(ownerDir, { bigint: true });
-  if (!ownerIdentity.isDirectory() || ownerIdentity.isSymbolicLink()) {
-    throw new Error('GitHub owner path is not a directory');
-  }
-
-  // Refuse to act through a replaced ancestor, even if the leaf happens to
-  // refer to the same inode. Keep the owner directory and its siblings intact.
-  const ownsParent = () =>
-    isSameDirectory(fs.statSync(base, { bigint: true }), baseIdentity) &&
-    isSameDirectory(fs.lstatSync(ownerDir, { bigint: true }), ownerIdentity);
-  if (!ownsParent()) throw new Error('Clone destination changed');
-  reserveCloneDestination(targetDir);
-
-  let targetIdentity: fs.BigIntStats | undefined;
-  let writersStopped = true;
-  const ownsTarget = () => targetIdentity !== undefined && ownsParent() &&
-    isSameDirectory(fs.lstatSync(targetDir, { bigint: true }), targetIdentity);
-  const removeOwnedPartial = () => {
-    try {
-      if (!writersStopped || !ownsTarget()) return false;
-      fs.rmSync(targetDir, { recursive: true, force: false });
-      return true;
-    } catch {
-      return false;
-    }
-  };
-  const assertNotCancelled = () => {
-    if (signal?.aborted) throw cloneCancelled();
-  };
-  const executeClone = async (tool: string, toolArgs: string[], env: NodeJS.ProcessEnv) => {
-    assertNotCancelled();
-    if (!ownsTarget()) throw new Error('Clone destination changed');
-    writersStopped = false;
-    const result = await (runner ?? runBackgroundClone)(tool, toolArgs, { cwd: targetDir, env, signal });
-    writersStopped = result.writersStopped === true;
-    assertNotCancelled();
-    return result;
-  };
-
-  try {
-    targetIdentity = fs.lstatSync(targetDir, { bigint: true });
-    const probe = runner ?? getRunner();
-    const { tool, toolArgs, childEnv, hasExplicitToken } = await prepareCloneCommand(
-      canonicalHttpsUrl, targetDir, base, token,
-      () => probeGithubAuthStatus((file, argv, options) => {
-        assertNotCancelled();
-        return probe(file, argv, options);
-      }),
-    );
-    let result = await executeClone(tool, toolArgs, childEnv);
-    if (result.exitCode !== 0 && tool === 'gh' && !hasExplicitToken && removeOwnedPartial()) {
-      // Re-reserve before anonymous retry rather than emptying an unverified path.
-      targetIdentity = undefined;
-      if (!ownsParent()) throw new Error('Clone destination changed');
-      reserveCloneDestination(targetDir);
-      targetIdentity = fs.lstatSync(targetDir, { bigint: true });
-      const fallback = prepareGitClone(canonicalHttpsUrl, targetDir, base);
-      const retry = await executeClone(fallback.tool, fallback.toolArgs, fallback.childEnv);
-      if (retry.exitCode === 0) result = retry;
-    }
-    if (result.exitCode !== 0) throw new Error(sanitizeErrorMessage(result.stderr + '\n' + result.stdout, token));
-    if (!ownsTarget()) throw new Error('Clone destination changed');
-    return { path: targetDir };
-  } catch (error) {
-    const message = signal?.aborted
-      ? cloneCancelled().message
-      : sanitizeErrorMessage(error instanceof Error ? error.message : String(error), token);
-    if (!removeOwnedPartial()) throw new Error(message + '; cleanup incomplete');
-    throw new Error(message);
   }
 }
 
