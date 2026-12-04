@@ -248,11 +248,11 @@ test('S2.1 returns only the matching PUBLIC issue body and marks detail no-store
   assertDetailQuery(f.calls[0]);
 });
 
-test('S2.1 denies PRIVATE, INTERNAL, unknown, null and absent visibility with one fixed redacted error', async t => {
+test('S2.1 denies INTERNAL, unknown, null and absent visibility with one fixed redacted error', async t => {
   const f = await fixture(t);
   const before = await f.ipc('get_viewer_storage');
   const errors: string[] = [];
-  for (const visibility of ['PRIVATE', 'INTERNAL', 'UNKNOWN', null, undefined]) {
+  for (const visibility of ['INTERNAL', 'UNKNOWN', null, undefined]) {
     const withheld = `Synthetic withheld description (${String(visibility)}).`;
     f.responses.push(githubDetail(visibility, number, withheld));
     errors.push(redactedError(await f.ipc(detailCommand, payload), withheld));
@@ -383,6 +383,17 @@ test('S1.1 falls back from PAT private or hidden detail to the stored gh login w
   assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
 });
 
+test('S3.1 PAT-D03: a stored gh denial never retries private detail with the saved PAT', async t => {
+  const f = await fixture(t, { storedGh: true, ambientTokens: true });
+  const before = await f.ipc('get_viewer_storage');
+  f.responses.push(githubDetail('PRIVATE', number, markdown), new Response(markdown, { status: 403 }));
+  assert.equal(redactedError(await f.ipc(detailCommand, payload), markdown), 'Could not read this GitHub issue');
+  assert.deepEqual(f.authorizations, [`Bearer ${pat}`, `Bearer ${cliToken}`]);
+  assertStoredGhLookups(f.ghCalls, 1);
+  f.calls.forEach(assertDetailQuery);
+  assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
+});
+
 test('S1.2 no Viewer session is denied before any origin or credential lookup', async t => {
   const f = await fixture(t, { storedGh: true });
   const before = await f.ipc('get_viewer_storage');
@@ -408,13 +419,19 @@ for (const [ingress, secureCookie] of [['HTTP', false], ['HTTPS proxy', true]] a
   });
 }
 
-test('External perimeter S1.1 denies PAT and ambient private detail without stored gh', async t => {
+test('S1.1 PAT-D02: same-origin perimeter reads private detail with a saved PAT and no stored gh', async t => {
   const f = await fixture(t, { authEnabled: false, ambientTokens: true });
   const before = await f.ipc('get_viewer_storage');
-  f.responses.push(githubDetail('PRIVATE', number, markdown));
-  redactedError(await f.ipc(detailCommand, payload), markdown, 'Synthetic stored gh login unavailable');
-  assert.deepEqual(f.authorizations, [`Bearer ${pat}`]);
+  const privateDetail = githubDetail('PRIVATE', number, markdown);
+  f.responses.push(privateDetail, privateDetail);
+  const response = await f.ipc(detailCommand, payload);
+  assert.equal(response.status, 200);
+  assertNoStore(response);
+  assert.deepEqual(response.body, { result: { number, body: markdown } });
+  assert.ok(f.authorizations.length > 0);
+  assert.deepEqual(f.authorizations, Array(f.authorizations.length).fill(`Bearer ${pat}`));
   assertStoredGhLookups(f.ghCalls, 1);
+  f.calls.forEach(assertDetailQuery);
   assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
 });
 
@@ -437,13 +454,19 @@ test('External perimeter S1.2 preserves public detail but denies private detail 
   assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
 });
 
-test('S1.2 without a stored gh login neither the PAT nor ambient tokens grant private access', async t => {
+test('S1.1 PAT-D01: a Viewer session reads private detail with a saved PAT and no stored gh', async t => {
   const f = await fixture(t, { ambientTokens: true });
   const before = await f.ipc('get_viewer_storage');
-  f.responses.push(githubDetail('PRIVATE', number, markdown));
-  redactedError(await f.ipc(detailCommand, payload), markdown, 'Synthetic stored gh login unavailable');
-  assert.deepEqual(f.authorizations, [`Bearer ${pat}`]);
+  const privateDetail = githubDetail('PRIVATE', number, markdown);
+  f.responses.push(privateDetail, privateDetail);
+  const response = await f.ipc(detailCommand, payload);
+  assert.equal(response.status, 200);
+  assertNoStore(response);
+  assert.deepEqual(response.body, { result: { number, body: markdown } });
+  assert.ok(f.authorizations.length > 0);
+  assert.deepEqual(f.authorizations, Array(f.authorizations.length).fill(`Bearer ${pat}`));
   assertStoredGhLookups(f.ghCalls, 1);
+  f.calls.forEach(assertDetailQuery);
   assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
 });
 
