@@ -422,14 +422,12 @@ for (const [ingress, secureCookie] of [['HTTP', false], ['HTTPS proxy', true]] a
 test('S1.1 PAT-D02: same-origin perimeter reads private detail with a saved PAT and no stored gh', async t => {
   const f = await fixture(t, { authEnabled: false, ambientTokens: true });
   const before = await f.ipc('get_viewer_storage');
-  const privateDetail = githubDetail('PRIVATE', number, markdown);
-  f.responses.push(privateDetail, privateDetail);
+  f.responses.push(githubDetail('PRIVATE', number, markdown));
   const response = await f.ipc(detailCommand, payload);
   assert.equal(response.status, 200);
   assertNoStore(response);
   assert.deepEqual(response.body, { result: { number, body: markdown } });
-  assert.ok(f.authorizations.length > 0);
-  assert.deepEqual(f.authorizations, Array(f.authorizations.length).fill(`Bearer ${pat}`));
+  assert.deepEqual(f.authorizations, [`Bearer ${pat}`]);
   assertStoredGhLookups(f.ghCalls, 1);
   f.calls.forEach(assertDetailQuery);
   assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
@@ -457,14 +455,12 @@ test('External perimeter S1.2 preserves public detail but denies private detail 
 test('S1.1 PAT-D01: a Viewer session reads private detail with a saved PAT and no stored gh', async t => {
   const f = await fixture(t, { ambientTokens: true });
   const before = await f.ipc('get_viewer_storage');
-  const privateDetail = githubDetail('PRIVATE', number, markdown);
-  f.responses.push(privateDetail, privateDetail);
+  f.responses.push(githubDetail('PRIVATE', number, markdown));
   const response = await f.ipc(detailCommand, payload);
   assert.equal(response.status, 200);
   assertNoStore(response);
   assert.deepEqual(response.body, { result: { number, body: markdown } });
-  assert.ok(f.authorizations.length > 0);
-  assert.deepEqual(f.authorizations, Array(f.authorizations.length).fill(`Bearer ${pat}`));
+  assert.deepEqual(f.authorizations, [`Bearer ${pat}`]);
   assertStoredGhLookups(f.ghCalls, 1);
   f.calls.forEach(assertDetailQuery);
   assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);

@@ -213,39 +213,55 @@ async function readProjectGithubIssue<T extends object>(
 ) {
   const { owner, repo } = await getOrigin(projectId, 'Select a registered Git project before reading GitHub issues');
   const variables = { ...paging, owner, name: repo, number };
-  const read = (token: string, allowPrivate = false) =>
-    requestGithubIssues(token, query, variables, DETAIL_ERROR, data => {
+  type IssueResult = T & { number: number; [PRIVATE_ISSUE_DETAIL]?: true };
+  type ReadResult = { kind: 'ready'; result: IssueResult } | { kind: 'deferred'; parse: () => IssueResult };
+  const read = (token: string, privateMode: 'deny' | 'allow' | 'defer' = 'deny') =>
+    requestGithubIssues<ReadResult>(token, query, variables, DETAIL_ERROR, data => {
       if (!isRecord(data) || data.errors || !isRecord(data.data) || !isRecord(data.data.repository)) {
         throw new Error(DETAIL_ERROR);
       }
       const { nameWithOwner, visibility, issue } = data.data.repository;
-      if ((visibility !== 'PUBLIC' && !(allowPrivate && visibility === 'PRIVATE')) ||
+      if ((visibility !== 'PUBLIC' && !(privateMode !== 'deny' && visibility === 'PRIVATE')) ||
           typeof nameWithOwner !== 'string' || !/^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(nameWithOwner) ||
           nameWithOwner.toLowerCase() !== `${owner}/${repo}`.toLowerCase() ||
           !isRecord(issue) || issue.number !== number) throw new Error(DETAIL_ERROR);
-      const result = { number, ...parseIssue(issue) };
-      // The HTTP bridge checks this server-only marker before releasing issue content.
-      return visibility === 'PRIVATE' ? { ...result, [PRIVATE_ISSUE_DETAIL]: true } : result;
+      const parse = (): IssueResult => {
+        const result = { number, ...parseIssue(issue) };
+        // The HTTP bridge checks this server-only marker before releasing issue content.
+        return visibility === 'PRIVATE' ? { ...result, [PRIVATE_ISSUE_DETAIL]: true } : result;
+      };
+      // A private PAT response is only a candidate: let stored gh take precedence before parsing it.
+      return visibility === 'PRIVATE' && privateMode === 'defer'
+        ? { kind: 'deferred', parse }
+        : { kind: 'ready', result: parse() };
     });
+  const finish = (response: ReadResult): IssueResult =>
+    response.kind === 'deferred' ? response.parse() : response.result;
 
-  if (!hasLivePrivateIssueSession?.()) return read(await getGithubIssuesToken());
+  if (!hasLivePrivateIssueSession?.()) return finish(await read(await getGithubIssuesToken()));
 
   const saved = getSavedGithubPat();
   const hasAmbientOverride = Object.keys(process.env).some(key => GITHUB_TOKEN_OVERRIDES.has(key.toUpperCase()));
+  let parseSavedPrivate: (() => IssueResult) | undefined;
   if (saved || hasAmbientOverride) {
     try {
-      return await read(saved || await getGithubCliToken());
+      const response = await read(saved || await getGithubCliToken(), saved ? 'defer' : 'deny');
+      if (response.kind === 'ready') return response.result;
+      parseSavedPrivate = response.parse;
     } catch (error) {
       // Retrying an oversized payload or an invalid matched comment page cannot grant access.
       if (query === COMMENTS_QUERY && (error instanceof InvalidCommentPageError || error instanceof GithubResponseLimitError)) {
         throw error;
       }
-      // A PAT or ambient credential may serve public issue content, never private content.
     }
   }
 
   if (!hasLivePrivateIssueSession()) throw new Error(DETAIL_ERROR);
-  return read(await getGithubCliToken(true), true);
+  const stored = await getGithubCliToken(true).catch(() => undefined);
+  if (stored) return finish(await read(stored, 'allow'));
+  if (!saved) throw new Error(AUTH_ERROR);
+  if (!parseSavedPrivate || !hasLivePrivateIssueSession()) throw new Error(DETAIL_ERROR);
+  return parseSavedPrivate();
 }
 
 export async function getProjectGithubIssueDetail(payload: unknown, hasLivePrivateIssueSession?: () => boolean) {
@@ -384,6 +400,8 @@ function parseWriteIssue(issue: unknown, nameWithOwner: string, expectedNumber?:
 async function getIssueWriteTarget(projectId: string, number?: number) {
   const { owner, repo } = await getOrigin(projectId, WRITE_TARGET_ERROR).catch(() => { throw new Error(WRITE_TARGET_ERROR); });
   const token = await getGithubCliToken(true).catch(() => {
+    const saved = getSavedGithubPat();
+    if (saved) return saved;
     throw new Error('Sign in with gh auth login --hostname github.com to write GitHub issues');
   });
   const target = await requestGithubIssues(token, number === undefined ? REPO_WRITE_QUERY : ISSUE_WRITE_QUERY,

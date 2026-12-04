@@ -360,12 +360,10 @@ test('S1.2 PAT-C01 (C06a): a saved PAT can read a private page without stored gh
   const f = await fixture(t, { ambientTokens: true });
   const before = await f.ipc('get_viewer_storage');
   const cursor = 'older-page';
-  const privatePage = githubPage(privateComments, lastPage, 'PRIVATE');
-  f.responses.push(privatePage, privatePage);
+  f.responses.push(githubPage(privateComments, lastPage, 'PRIVATE'));
   assertResponse(await f.ipc(commentsCommand, { ...payload, before: cursor }),
     { result: { number, comments: privateComments, pageInfo: lastPage } });
-  assert.ok(f.authorizations.length > 0);
-  assert.deepEqual(f.authorizations, Array(f.authorizations.length).fill('Bearer ' + pat));
+  assert.deepEqual(f.authorizations, ['Bearer ' + pat]);
   assert.deepEqual(f.ghCalls, [storedGhLookup]);
   f.calls.forEach(call => assertCommentsQuery(call, cursor));
   assert.deepEqual(await f.ipc('get_viewer_storage'), before);
