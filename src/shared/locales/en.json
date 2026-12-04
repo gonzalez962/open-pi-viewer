@@ -1061,6 +1061,8 @@
   "projects.github_clone.destination_preview": "Final destination: {path}",
   "projects.github_clone.starting": "Starting clone…",
   "projects.github_clone.jobs.title": "GitHub clone activity",
+  "projects.github_clone.jobs.toast_succeeded": "Cloned {repository}.",
+  "projects.github_clone.jobs.toast_failed": "Could not clone {repository}.",
   "projects.github_clone.jobs.running": "Running",
   "projects.github_clone.jobs.succeeded": "Succeeded",
   "projects.github_clone.jobs.failed": "Failed",

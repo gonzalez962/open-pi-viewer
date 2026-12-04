@@ -1,4 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { SettingsToastContainer, SettingsToastContext, useToastManager } from '@features/settings/toast';
+import '@features/settings/toast/settings-toast.css';
 import { cancelGitHubCloneJobPi, listGitHubCloneJobsPi, type GitHubCloneJob } from '@infra/bridge';
 import { translate, type SupportedLocale } from '@shared/i18n';
 import { sanitizeCloneErrorMessage } from '../github-clone';
@@ -8,10 +11,18 @@ const POLL_INTERVAL_MS = 2_000;
 interface GitHubCloneJobsProps {
   locale: SupportedLocale;
   refreshVersion: number;
+  acceptedJobs: Set<string>;
   onSucceeded: (path: string) => void;
 }
 
-export function GitHubCloneJobs({ locale, refreshVersion, onSucceeded }: GitHubCloneJobsProps) {
+export function GitHubCloneJobs({ locale, refreshVersion, acceptedJobs, onSucceeded }: GitHubCloneJobsProps) {
+  const titleId = useId();
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [open, setOpen] = useState(false);
+  const dismissed = useRef(new Set<string>());
+  const observedRunning = useRef(new Set<string>());
+  const toast = useToastManager();
+  const { showToast } = toast;
   const [jobs, setJobs] = useState<GitHubCloneJob[]>([]);
   const [listUnavailable, setListUnavailable] = useState(false);
   const [cancelling, setCancelling] = useState<Record<string, boolean>>({});
@@ -26,16 +37,31 @@ export function GitHubCloneJobs({ locale, refreshVersion, onSucceeded }: GitHubC
       try {
         const rows = await listGitHubCloneJobsPi();
         if (disposed) return;
-        setJobs(rows);
-        setListUnavailable(false);
+        if (!Array.isArray(rows)) throw new Error('Invalid clone activity');
+        const currentIds = new Set(rows.map(job => job.id));
         const runningIds = new Set(rows.filter(job => job.status === 'running').map(job => job.id));
+        for (const id of dismissed.current) if (!currentIds.has(id)) dismissed.current.delete(id);
+        const visibleRows = rows.filter(job => !dismissed.current.has(job.id));
+        setJobs(previous => [
+          ...previous.filter(job => job.status !== 'running' && !currentIds.has(job.id)).slice(-100),
+          ...visibleRows,
+        ]);
+        setListUnavailable(false);
         setCancelling(previous => Object.fromEntries(Object.entries(previous).filter(([id]) => runningIds.has(id))));
         for (const job of rows) {
+          if (job.status === 'running') continue;
+          const accepted = acceptedJobs.delete(job.id);
+          if ((accepted || observedRunning.current.has(job.id)) && (job.status === 'succeeded' || job.status === 'failed')) {
+            showToast(job.status === 'succeeded' ? 'success' : 'error', translate(locale,
+              job.status === 'succeeded' ? 'projects.github_clone.jobs.toast_succeeded' : 'projects.github_clone.jobs.toast_failed',
+              { repository: job.repository }));
+          }
           if (job.status === 'succeeded' && !reportedSuccesses.current.has(job.id)) {
             onSucceeded(job.path);
             reportedSuccesses.current.add(job.id);
           }
         }
+        observedRunning.current = runningIds;
         for (const id of reportedSuccesses.current) {
           if (!rows.some(job => job.id === id)) reportedSuccesses.current.delete(id);
         }
@@ -51,7 +77,7 @@ export function GitHubCloneJobs({ locale, refreshVersion, onSucceeded }: GitHubC
       disposed = true;
       clearTimeout(timer);
     };
-  }, [onSucceeded, refreshVersion]);
+  }, [acceptedJobs, locale, onSucceeded, refreshVersion, showToast]);
 
   async function cancel(id: string) {
     setCancelError(undefined);
@@ -65,13 +91,37 @@ export function GitHubCloneJobs({ locale, refreshVersion, onSucceeded }: GitHubC
     setCancelling(previous => ({ ...previous, [id]: false }));
   }
 
-  if (jobs.length === 0 && !listUnavailable) return null;
+  function clearFinished() {
+    for (const job of jobs) if (job.status !== 'running') dismissed.current.add(job.id);
+    setJobs(previous => previous.filter(job => job.status === 'running'));
+    dialog.current?.close();
+  }
+
+  const title = translate(locale, 'projects.github_clone.jobs.title');
+  const activeCount = jobs.filter(job => job.status === 'running').length;
+  const notices = (
+    <SettingsToastContext.Provider value={toast}>
+      <SettingsToastContainer closeAriaLabel={translate(locale, 'command_palette.toast_close')} />
+    </SettingsToastContext.Provider>
+  );
 
   return (
-    <section className="github-clone-jobs" aria-label={translate(locale, 'projects.github_clone.jobs.title')}>
-      <h2>{translate(locale, 'projects.github_clone.jobs.title')}</h2>
-      {listUnavailable && <p role="status">{translate(locale, 'projects.github_clone.jobs.unavailable')}</p>}
-      <ul>
+    <>
+      {(jobs.length > 0 || listUnavailable || open) && (
+        <button type="button" className="btn btn-sm github-clone-indicator" aria-label={title} title={title}
+          aria-haspopup="dialog" aria-expanded={open} onClick={() => { dialog.current?.showModal(); setOpen(true); }}>
+          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+            <path d="M12 3v12m-4-4 4 4 4-4M5 16v4h14v-4" />
+          </svg>
+          <span>{activeCount}</span>
+        </button>
+      )}
+      {createPortal(<>
+        <dialog ref={dialog} aria-labelledby={titleId} className="github-clone-jobs-dialog" onClose={() => setOpen(false)}>
+          <header className="modal-header"><h2 id={titleId} className="modal-title">{title}</h2></header>
+          <div className="github-clone-jobs">
+            {listUnavailable && <p role="status">{translate(locale, 'projects.github_clone.jobs.unavailable')}</p>}
+            <ul>
         {[...jobs].reverse().map(job => (
           <li key={job.id}>
             <div className="github-clone-job-details">
@@ -99,7 +149,15 @@ export function GitHubCloneJobs({ locale, refreshVersion, onSucceeded }: GitHubC
             )}
           </li>
         ))}
-      </ul>
-    </section>
+            </ul>
+          </div>
+          <footer className="modal-footer">
+            <button type="button" className="btn btn-primary" onClick={clearFinished}>{translate(locale, 'action.close')}</button>
+          </footer>
+          {open && notices}
+        </dialog>
+        {!open && notices}
+      </>, document.body)}
+    </>
   );
 }

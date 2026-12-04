@@ -1602,19 +1602,31 @@
   overflow-wrap: anywhere;
 }
 
-.github-clone-jobs {
-  flex: 0 0 auto;
-  max-height: min(30vh, 12rem);
-  overflow: auto;
-  padding: 0.5rem 1rem;
-  background: var(--bg-subtle);
-  border-bottom: 1px solid var(--border-muted);
-  font-size: 0.875rem;
+.github-clone-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  flex-shrink: 0;
 }
 
-.github-clone-jobs h2 {
-  font-size: inherit;
-  margin: 0;
+.github-clone-jobs-dialog {
+  width: min(34rem, calc(100vw - 2rem));
+  max-width: none;
+  margin: auto;
+  padding: 0;
+  background: var(--bg-surface);
+  color: var(--fg-default);
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-md, 8px);
+}
+
+.github-clone-jobs-dialog::backdrop { background: rgb(0 0 0 / 55%); }
+
+.github-clone-jobs {
+  max-height: 55dvh;
+  overflow: auto;
+  padding: 0.5rem 1rem;
+  font-size: 0.875rem;
 }
 
 .github-clone-jobs ul {
