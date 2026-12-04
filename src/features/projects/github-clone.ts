@@ -238,7 +238,7 @@ export interface GitHubCloneControllerOptions {
   cloneRepository?: (payload: CloneGitHubRepositoryPayload) => Promise<CloneGitHubRepositoryResult>;
   listRepositories?: (payload?: { token?: string }) => Promise<ListGitHubRepositoriesResult>;
   onSuccess?: (clonedPath: string) => void;
-  onJobAccepted?: () => void;
+  onJobAccepted?: (id: string) => void;
   onStateChange?: (state: GitHubCloneState) => void;
 }
 
@@ -519,10 +519,10 @@ export function createGitHubCloneController(
 
       try {
         if (isWebShim()) {
-          await startGitHubCloneJobPi(payload);
+          const { id } = await startGitHubCloneJobPi(payload);
           if (isDisposed) return;
           updateState({ isSubmitting: false, error: null });
-          options.onJobAccepted?.();
+          options.onJobAccepted?.(id);
           return;
         }
         const res = await cloneRepo(payload);

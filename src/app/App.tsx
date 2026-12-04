@@ -568,6 +568,7 @@ export const App: React.FC = () => {
   const [isFolderPickerOpen, setIsFolderPickerOpen] = useState(false);
   const [isGitHubCloneOpen, setIsGitHubCloneOpen] = useState(false);
   const [cloneJobsRefresh, setCloneJobsRefresh] = useState(0);
+  const acceptedCloneJobs = useRef(new Set<string>());
   const [isGitHubCreateOpen, setIsGitHubCreateOpen] = useState(false);
   const [isDefaultDirSetupOpen, setIsDefaultDirSetupOpen] = useState(false);
   const [pendingActionAfterDefaultDir, setPendingActionAfterDefaultDir] = useState<'add_project' | 'github_clone' | 'github_create' | null>(null);
@@ -710,7 +711,8 @@ export const App: React.FC = () => {
     [handleCloseGitHubClone]
   );
 
-  const handleCloneJobAccepted = useCallback(() => {
+  const handleCloneJobAccepted = useCallback((id: string) => {
+    acceptedCloneJobs.current.add(id);
     setCloneJobsRefresh(version => version + 1);
     handleCloseGitHubClone();
   }, [handleCloseGitHubClone]);
@@ -1660,6 +1662,14 @@ export const App: React.FC = () => {
             </button>
           )}
 
+          {isWebShim() && (
+            <GitHubCloneJobs
+              locale={preferences.language}
+              refreshVersion={cloneJobsRefresh}
+              acceptedJobs={acceptedCloneJobs.current}
+              onSucceeded={handleCloneJobSucceeded}
+            />
+          )}
           <button
             type="button"
             className="btn-kanban-toggle kanban-toggle"
@@ -1807,13 +1817,6 @@ export const App: React.FC = () => {
         </MobileNavigation>
 
         <main className="workspace-main" role="main">
-          {isWebShim() && (
-            <GitHubCloneJobs
-              locale={preferences.language}
-              refreshVersion={cloneJobsRefresh}
-              onSucceeded={handleCloneJobSucceeded}
-            />
-          )}
           {isZenMode && (
             <button
               ref={floatingExitRef}

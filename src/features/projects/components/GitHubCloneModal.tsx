@@ -40,7 +40,7 @@ export interface GitHubCloneModalProps {
   locale: SupportedLocale;
   onClose: () => void;
   onCloneSuccess: (clonedPath: string) => void;
-  onJobAccepted?: () => void;
+  onJobAccepted?: (id: string) => void;
   onOpenLocalFolder?: () => void;
   onOpenCreateRepo?: () => void;
   getAuthStatus?: () => Promise<GitHubAuthStatus>;
@@ -140,7 +140,7 @@ export const GitHubCloneModal: React.FC<GitHubCloneModalProps> = ({
       onSuccess: (clonedPath) => {
         onCloneSuccessRef.current(clonedPath);
       },
-      onJobAccepted: () => onJobAcceptedRef.current?.(),
+      onJobAccepted: (id) => onJobAcceptedRef.current?.(id),
       onStateChange: (state: GitHubCloneState) => {
         setIsSubmitting(state.isSubmitting);
         setAuthStatus(state.authStatus);

@@ -127,7 +127,9 @@ async function submitClone(page) {
   return modal;
 }
 
-const activity = page => page.getByRole('region', { name: 'GitHub clone activity' });
+const activity = page => page.getByRole('dialog', { name: 'GitHub clone activity' });
+const indicator = page => page.getByRole('banner').getByRole('button', { name: 'GitHub clone activity' });
+const closeActivity = page => activity(page).locator('footer').getByRole('button', { name: 'Close' });
 const jobRow = (page, repository) => activity(page).getByRole('listitem').filter({ hasText: repository });
 const jobState = (page, state) => activity(page).getByText(state).first();
 
@@ -161,7 +163,13 @@ test('S3.1: acceptance lets the modal close; only completion registers one proje
   const modal = await submitClone(page);
   assert.deepEqual((await request).postDataJSON(), { cmd: start, args: { payload } }, 'web submit should use background job IPC');
   await modal.waitFor({ state: 'hidden' });
+  await indicator(page).click();
   await expectVisible(jobState(page, /^(running|cloning)(?:[.…]+)?$/i), 'accepted clone should appear as running independently of the modal');
+  const bounds = await activity(page).boundingBox();
+  const viewport = page.viewportSize();
+  assert.ok(bounds && viewport);
+  assert.ok(Math.abs(bounds.x + bounds.width / 2 - viewport.width / 2) <= 1, 'activity dialog is horizontally centered');
+  assert.ok(Math.abs(bounds.y + bounds.height / 2 - viewport.height / 2) <= 1, 'activity dialog is vertically centered');
   assert.deepEqual(calls.filter(call => call.command === start || call.command === nativeClone), [{ command: start, args: { payload } }]);
   assert.equal(jobs.length, 1);
   assert.equal(jobs[0].status, 'running');
@@ -175,13 +183,18 @@ test('S3.1: acceptance lets the modal close; only completion registers one proje
   const saved = (await projectSave).postDataJSON().args.payload.value;
   assert.equal(saved.projects.filter(project => project.path === destination).length, 1);
   await expectVisible(jobState(page, /^(succeeded|completed|success)$/i), 'activity should show completion');
+  await expectVisible(activity(page).locator('.settings-toast-success').getByText(`Cloned ${repository}.`, { exact: true }), 'completion should use the shared success toast inside the dialog');
   await project(page, 'tools').waitFor();
   assert.equal(await project(page, 'tools').count(), 1);
   const listCalls = calls.filter(call => call.command === list).length;
   const projectSaves = () => calls.filter(call => call.command === 'update_viewer_storage_key' && call.args.payload.key === 'projects').length;
   assert.equal(projectSaves(), 1);
+  await closeActivity(page).click();
+  await indicator(page).waitFor({ state: 'hidden' });
   await page.reload();
+  await indicator(page).click();
   await expectVisible(jobState(page, /^(succeeded|completed|success)$/i), 'reload should recover the completed job');
+  assert.equal(await page.getByText(`Cloned ${repository}.`, { exact: true }).count(), 0);
   assert.ok(calls.filter(call => call.command === list).length > listCalls);
   assert.ok(calls.filter(call => call.command === list).every(call => Object.keys(call.args).length === 0));
   assert.equal(await project(page, 'tools').count(), 1);
@@ -194,11 +207,15 @@ test('S3.1: the activity can cancel a running clone and failed or cancelled jobs
     { id: 'running-fixture', repository, status: 'running' },
   );
   await page.reload();
+  await indicator(page).click();
   const failed = jobRow(page, 'acme/failed-repo');
   const running = jobRow(page, repository);
   await expectVisible(failed.getByText('Failed', { exact: true }), 'activity should show the failed clone');
   await expectVisible(failed.getByText(/cleanup incomplete/i), 'failed clone should show incomplete cleanup');
   await expectVisible(running.getByText('Running', { exact: true }), 'activity should recover the running clone');
+  await closeActivity(page).click();
+  await indicator(page).click();
+  assert.equal(await failed.count(), 0, 'Close clears failed jobs but leaves running jobs');
   const cancelButton = running.getByRole('button', { name: `Cancel clone of ${repository}` });
   const response = page.waitForResponse(response => response.url() === `${origin}/api/ipc`
     && response.request().method() === 'POST' && response.request().postDataJSON().cmd === cancel);
@@ -215,5 +232,30 @@ test('S3.1: the activity can cancel a running clone and failed or cancelled jobs
   await expectVisible(running.getByText(/cleanup incomplete/i), 'cancelled clone should show incomplete cleanup');
   assert.equal(await cancelButton.count(), 0);
   assert.equal(await project(page, 'failed-repo').count(), 0);
+  assert.equal(await project(page, 'tools').count(), 0);
+}));
+
+test('a clone that fails before the first running poll toasts once with the modal closed', () => withViewer(async ({ page, jobs }) => {
+  await page.route(`${origin}/api/ipc`, async route => {
+    if (route.request().postDataJSON().cmd !== start) return route.fallback();
+    jobs.push({ id: 'fast-failure', repository, status: 'failed', error: 'Fixture clone failed' });
+    await route.fulfill({ json: { result: { id: 'fast-failure' } } });
+  });
+  const modal = await submitClone(page);
+  await modal.waitFor({ state: 'hidden' });
+  const toast = page.getByRole('alert').and(page.locator('.settings-toast-error')).filter({ hasText: `Could not clone ${repository}.` });
+  await expectVisible(toast, 'fast failures still produce a toast');
+  await toast.getByRole('button').click();
+  await page.waitForResponse(response => response.url() === `${origin}/api/ipc`
+    && response.request().method() === 'POST' && response.request().postDataJSON().cmd === list);
+  assert.equal(await toast.count(), 0);
+  await indicator(page).click();
+  await expectVisible(jobRow(page, repository).getByText('Failed', { exact: true }), 'failure remains in activity until Close');
+  await page.keyboard.press('Escape');
+  await activity(page).waitFor({ state: 'hidden' });
+  await indicator(page).click();
+  assert.equal(await jobRow(page, repository).count(), 1, 'Escape does not clear finished rows');
+  await closeActivity(page).click();
+  await indicator(page).waitFor({ state: 'hidden' });
   assert.equal(await project(page, 'tools').count(), 0);
 }));
