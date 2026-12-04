@@ -93,6 +93,12 @@ In Settings, save or explicitly replace or clear a GitHub personal access token.
 
 A legacy browser copy is imported only when the backend has no token; an existing backend token wins. The browser copy is removed only after backend acknowledgement, and remains for retry on failure. This behavior applies to webserver mode; native Tauri credential handling is unchanged and has not been hardened by this change.
 
+### Clone a GitHub repository in the background
+
+In the web viewer, select **Clone GitHub repository** in the project dock, choose a repository and a base directory, and check the preview. The clone is placed in `<base>/<GitHub owner>/<repository>` without overwriting an existing destination. The owner comes from the repository, not the GitHub account you signed in with.
+
+Once the server accepts the clone, the dialog closes. **GitHub clone activity** shows progress and lets you request cancellation; the clone stays running until the server finishes cancellation and cleanup. If cleanup cannot be completed safely, the activity warns that partial files may remain. Only successful clones are added to your projects, and reloading does not add the same destination again. Job history is available during the server's lifetime, not across server restarts. The native desktop clone flow is unchanged.
+
 ### Browse a project's GitHub issues
 
 In the web viewer, select a registered project and choose **Tools → GitHub Issues**. The dialog shows issues (not pull requests) from the project's `github.com` `origin`, independent of Kanban. Select **Open** (the default), **Closed**, or **All**. Enter comma-separated label names or a GitHub assignee login and choose **Apply filters**. Filters are combined. Issues are sorted by creation date, newest first by default; use **Sort by** to show the oldest first. Applying filters or changing the order starts at the first page. Use **Previous** and **Next** to browse up to 25 issues per page. Each row shows the author when available and includes an **Open on GitHub** link.

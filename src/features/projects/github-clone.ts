@@ -1,6 +1,7 @@
 import {
   getGitHubAuthStatusPi,
   cloneGitHubRepositoryPi,
+  startGitHubCloneJobPi,
   listGitHubRepositoriesPi,
   type GitHubAuthStatus,
   type CloneGitHubRepositoryPayload,
@@ -11,6 +12,7 @@ import {
 } from '@infra/bridge';
 
 import { isWebShim } from '@infra/web-oauth-access';
+import type { TranslationKey } from '@shared/i18n';
 import { githubCredentialPi } from '@infra/viewer-storage';
 import { clearSavedGitHubPat, getSavedGitHubPat, saveGitHubPat } from '@infra/github-credentials';
 
@@ -140,11 +142,26 @@ export function normalizeGitHubRepository(rawInput: string): GitHubRepoValidatio
   };
 }
 
+/** Preview the server-side owner/repository layout under the entered base. */
+export function previewGitHubCloneDestination(repository: string, basePath: string): string | undefined {
+  const normalized = normalizeGitHubRepository(repository).normalized;
+  const base = basePath.trim();
+  if (!normalized || !base || base.includes('\0')) return undefined;
+
+  // The server parses the normalized HTTPS identifier, including a case-insensitive .git suffix.
+  const name = new URL(normalized).pathname.slice(1).replace(/\.git$/i, '');
+  const windows = /^[a-z]:[\\/]|^\\\\/i.test(base);
+  if (windows) {
+    return `${base.replace(/\//g, '\\').replace(/\\+$/, '')}\\${name.replace('/', '\\')}`;
+  }
+  return `${base.replace(/\/+$/, '')}/${name}`;
+}
+
 /**
  * Sanitizes arbitrary backend errors into safe, fixed localized translation keys.
  * Never leaks raw server stderr, credential fragments, or paths into user-facing UI.
  */
-export function sanitizeCloneErrorMessage(err: unknown): string {
+export function sanitizeCloneErrorMessage(err: unknown): TranslationKey {
   if (err && typeof err === 'object') {
     const message = String((err as { message?: unknown }).message || '').toLowerCase();
     if (message.includes('timeout') || message.includes('timed out')) {
@@ -211,6 +228,7 @@ export interface GitHubCloneControllerOptions {
   cloneRepository?: (payload: CloneGitHubRepositoryPayload) => Promise<CloneGitHubRepositoryResult>;
   listRepositories?: (payload?: { token?: string }) => Promise<ListGitHubRepositoriesResult>;
   onSuccess?: (clonedPath: string) => void;
+  onJobAccepted?: () => void;
   onStateChange?: (state: GitHubCloneState) => void;
 }
 
@@ -490,6 +508,13 @@ export function createGitHubCloneController(
       };
 
       try {
+        if (isWebShim()) {
+          await startGitHubCloneJobPi(payload);
+          if (isDisposed) return;
+          updateState({ isSubmitting: false, error: null });
+          options.onJobAccepted?.();
+          return;
+        }
         const res = await cloneRepo(payload);
         if (isDisposed) return;
         updateState({
