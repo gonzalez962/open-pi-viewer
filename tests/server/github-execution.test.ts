@@ -1,4 +1,6 @@
 import test from 'node:test';
+import childProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -286,6 +288,82 @@ test('web clone T1 S1.2: cancel keeps the owned partial until the runner stops w
     await observed;
   }
   await assert.rejects(operation, /cancel|abort/i);
+  assert.equal(fs.existsSync(dest), false);
+  assert.equal(fs.readFileSync(sibling, 'utf8'), 'unrelated checkout');
+});
+
+function mockCloneChild(t: import('node:test').TestContext, platform: 'win32' | 'linux') {
+  const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  Object.defineProperty(process, 'platform', { ...descriptor, value: platform });
+  t.after(() => Object.defineProperty(process, 'platform', descriptor));
+  const child = Object.assign(new EventEmitter(), {
+    pid: 12345,
+    stdout: Object.assign(new EventEmitter(), { destroy() {} }),
+    stderr: Object.assign(new EventEmitter(), { destroy() {} }),
+    kill() { return true; },
+    unref() {},
+  });
+  return child;
+}
+
+test('web clone T1 S1.2: Windows cancellation requests tree termination but retains unverified output', async (t) => {
+  const clone = await getBackgroundClone();
+  const { args, dest, sibling } = webCloneFixture(t);
+  const child = mockCloneChild(t, 'win32');
+  const controller = new AbortController();
+  const taskkill = Object.assign(new EventEmitter(), { unref() {} });
+  const directKill = t.mock.method(child, 'kill');
+  const spawn = t.mock.method(childProcess, 'spawn', (file: string, _argv: string[], _options: { shell?: boolean }) => {
+    if (file === 'git') {
+      fs.writeFileSync(path.join(dest, 'partial.txt'), 'partial clone');
+      setImmediate(() => {
+        controller.abort();
+        taskkill.emit('close', 0);
+        child.emit('close', 1);
+      });
+      return child;
+    }
+    assert.equal(file, 'taskkill');
+    return taskkill;
+  });
+
+  await assert.rejects(clone(args, { signal: controller.signal }), { message: 'Clone cancelled; cleanup incomplete' });
+  assert.deepEqual(spawn.mock.calls.map(({ arguments: [file] }) => file), ['git', 'taskkill']);
+  const [, argv, options] = spawn.mock.calls[1]!.arguments;
+  assert.deepEqual(argv, ['/pid', String(child.pid), '/T', '/F']);
+  assert.equal(options.shell, false);
+  assert.equal(directKill.mock.callCount(), 0, 'do not kill the root before taskkill can traverse the tree');
+  assert.equal(fs.readFileSync(path.join(dest, 'partial.txt'), 'utf8'), 'partial clone');
+  assert.equal(fs.readFileSync(sibling, 'utf8'), 'unrelated checkout');
+});
+
+test('web clone T1 S1.2: POSIX cancellation rechecks the group after escalating past child close', async (t) => {
+  const clone = await getBackgroundClone();
+  const { args, dest, sibling } = webCloneFixture(t);
+  const child = mockCloneChild(t, 'linux');
+  const controller = new AbortController();
+  t.mock.method(childProcess, 'spawn', (file: string) => {
+    assert.equal(file, 'git');
+    fs.writeFileSync(path.join(dest, 'partial.txt'), 'partial clone');
+    setImmediate(() => {
+      controller.abort();
+      child.emit('close', 1);
+    });
+    return child;
+  });
+  let escalated = false;
+  let postKillChecks = 0;
+  const kill = t.mock.method(process, 'kill', (pid: number, signal: NodeJS.Signals | 0) => {
+    assert.equal(pid, -child.pid);
+    if (signal === 'SIGKILL') escalated = true;
+    if (signal === 0 && escalated && ++postKillChecks === 2) {
+      throw Object.assign(new Error('group gone'), { code: 'ESRCH' });
+    }
+    return true;
+  });
+
+  await assert.rejects(clone(args, { signal: controller.signal }), { message: 'Clone cancelled' });
+  assert.deepEqual(kill.mock.calls.map(({ arguments: [, signal] }) => signal), ['SIGTERM', 0, 'SIGKILL', 0, 0]);
   assert.equal(fs.existsSync(dest), false);
   assert.equal(fs.readFileSync(sibling, 'utf8'), 'unrelated checkout');
 });
