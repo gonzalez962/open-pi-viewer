@@ -324,8 +324,8 @@ test('web clone T1 S1.1: reserves separate owner paths and refuses to overwrite 
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const cloneCalls: string[] = [];
   const runner: import('@server/bridge/github').ProcessRunner = async (_file, args, options) => {
-    const remote = args.at(-2)!;
-    const dest = args.at(-1)!;
+    const remote = args[args.length - 2]!;
+    const dest = args[args.length - 1]!;
     assert.equal(options.cwd, dest);
     assert.ok(fs.statSync(dest).isDirectory(), 'production must reserve the destination before invoking Git');
     assert.deepEqual(fs.readdirSync(dest), []);
