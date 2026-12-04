@@ -1,6 +1,7 @@
 import { getProjectDisplayName, type ProjectItem } from '@features/projects/projects';
 import type { ProjectAttentionEvent } from '@features/chat/session-events';
 import { translate, type SupportedLocale } from '@shared/i18n';
+import { isAttentionEligible } from './project-attention';
 
 interface Props {
   event: ProjectAttentionEvent | null;
@@ -18,14 +19,15 @@ const tones = {
 };
 
 export function ProjectAttentionToast({ event, projects, activeProjectId, isMobile, locale, onDismiss }: Props) {
-  if (!event || !isMobile || event.projectId === activeProjectId) return null;
+  if (!event || !isAttentionEligible(event, { projects, activeProjectId, isMobile })) return null;
   const project = projects.find(item => item.id === event.projectId);
   if (!project) return null;
   const tone = tones[event.type];
   return (
     <div role="status" style={{
       position: 'fixed', top: 'calc(env(safe-area-inset-top) + 12px)',
-      left: 'max(12px, env(safe-area-inset-left))', right: 'max(12px, env(safe-area-inset-right))',
+      left: isMobile ? 'max(12px, env(safe-area-inset-left))' : undefined,
+      right: 'max(12px, env(safe-area-inset-right))', maxWidth: isMobile ? undefined : 'min(360px, calc(100vw - 24px))',
       zIndex: 1000, display: 'flex', alignItems: 'center', gap: '12px', padding: '14px',
       borderRadius: '14px', border: `1px solid ${tone.border}`, background: tone.background,
       color: tone.color, boxShadow: '0 8px 28px #0005',

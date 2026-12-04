@@ -23,13 +23,28 @@ test('S2.1 pending events are bounded, filtered, and pruned when context changes
   assert.deepEqual(queue, [event, other]);
   assert.deepEqual(enqueueAttention(queue, { ...event, projectId: 'unknown' } as any, context), queue);
   assert.deepEqual(enqueueAttention(queue, { ...event, projectId: 'active' } as any, context), queue);
-  assert.deepEqual(enqueueAttention(queue, event as any, { ...context, isMobile: false }), queue);
+  assert.deepEqual(enqueueAttention([], other, { ...context, isMobile: false }), []);
   queue = enqueueAttention(queue, event as any, context);
   queue = enqueueAttention(queue, other, context);
   assert.equal(queue.length, 3);
   assert.deepEqual(pruneAttention(queue, { ...context, activeProjectId: 'other' }), []);
   assert.deepEqual(pruneAttention(queue, { ...context, projects: [projects[0]] }), []);
-  assert.deepEqual(pruneAttention(queue, { ...context, isMobile: false }), []);
+  assert.deepEqual(pruneAttention(queue, { ...context, isMobile: false }), [event]);
+});
+
+test('completion plays one in-view chime only when visible and enabled by preferences', async () => {
+  const { deliverAttentionInView } = await import('@app/project-attention');
+  const preferences = { enabled: true, sound: true, onTaskComplete: true, onWaitingInput: true, suppressWhenFocused: true };
+  let chimes = 0;
+  const play = () => { chimes += 1; };
+  assert.equal(deliverAttentionInView(event as any, true, preferences, play), true);
+  assert.equal(chimes, 1);
+  for (const settings of [{ sound: false }, { enabled: false }, { onTaskComplete: false }]) {
+    assert.equal(deliverAttentionInView(event as any, true, { ...preferences, ...settings }, play), true);
+  }
+  assert.equal(deliverAttentionInView(event as any, false, preferences, play), false);
+  assert.equal(deliverAttentionInView({ ...event, type: 'error' }, true, preferences, play), false);
+  assert.equal(chimes, 1);
 });
 
 test('S2.1 mobile toast identifies the other project and localized completion with accessible dismiss', async () => {
@@ -75,8 +90,19 @@ test('S2.1 dismiss control removes the toast without automatic project navigatio
   assert.equal(renderToStaticMarkup(React.createElement(ProjectAttentionToast, props() as any)), '');
 });
 
-test('S2.1 desktop, active project and unknown project never render attention', async () => {
-  assert.equal(await render({ isMobile: isMobileViewport(769) }), '');
+test('desktop queues and renders completion for another known project', async () => {
+  const { enqueueAttention, isAttentionEligible } = await import('@app/project-attention');
+  const isMobile = isMobileViewport(769);
+  const context = { projects, activeProjectId: 'active', isMobile };
+  assert.equal(isAttentionEligible(event as any, context, false), false, 'hidden desktop does not queue a completion toast');
+  assert.equal(isAttentionEligible(event as any, { ...context, isMobile: true }, false), true, 'hidden mobile retains its existing toast policy');
+  assert.deepEqual(enqueueAttention([], event as any, context), [event]);
+  assert.match(await render({ isMobile }), /Other project.*complet/i);
+});
+
+test('active and unknown projects never render attention; desktop errors and questions remain hidden', async () => {
+  assert.equal(await render({ isMobile: false, event: { ...event, type: 'error' } }), '');
+  assert.equal(await render({ isMobile: false, event: { ...event, type: 'waiting_input' } }), '');
   assert.equal(await render({ activeProjectId: 'other' }), '');
   assert.equal(await render({ event: { ...event, projectId: 'unknown' } }), '');
 });
