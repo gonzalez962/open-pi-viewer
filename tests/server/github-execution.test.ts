@@ -229,7 +229,7 @@ test('web clone T1 S1.2: progress continues across the 120-second wall-clock bou
   const progressTimes = [60_000, 119_999, 120_000, 120_001];
   const recordedTimes: number[] = [];
   const runner: BackgroundRunner = async (_file, command, { cwd, timeout }) => {
-    assert.equal(command.at(-1), dest);
+    assert.equal(command[command.length - 1], dest);
     assert.equal(cwd, dest);
     assert.ok(fs.statSync(dest).isDirectory());
     for (const elapsed of progressTimes) {

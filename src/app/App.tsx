@@ -7,6 +7,7 @@ import {
   deleteMcpServerPi,
 } from '@infra/bridge';
 import { ProjectDock } from '@features/projects/ProjectDock';
+import { GitHubCloneJobs } from '@features/projects/components/GitHubCloneJobs';
 import { DockerViewAdapter } from './components/DockerViewAdapter';
 import { ToolsMenu } from './components/ToolsMenu';
 import { WorktreesModal } from '@features/projects/WorktreesModal';
@@ -566,6 +567,7 @@ export const App: React.FC = () => {
 
   const [isFolderPickerOpen, setIsFolderPickerOpen] = useState(false);
   const [isGitHubCloneOpen, setIsGitHubCloneOpen] = useState(false);
+  const [cloneJobsRefresh, setCloneJobsRefresh] = useState(0);
   const [isGitHubCreateOpen, setIsGitHubCreateOpen] = useState(false);
   const [isDefaultDirSetupOpen, setIsDefaultDirSetupOpen] = useState(false);
   const [pendingActionAfterDefaultDir, setPendingActionAfterDefaultDir] = useState<'add_project' | 'github_clone' | 'github_create' | null>(null);
@@ -707,6 +709,16 @@ export const App: React.FC = () => {
     },
     [handleCloseGitHubClone]
   );
+
+  const handleCloneJobAccepted = useCallback(() => {
+    setCloneJobsRefresh(version => version + 1);
+    handleCloseGitHubClone();
+  }, [handleCloseGitHubClone]);
+
+  const handleCloneJobSucceeded = useCallback((path: string) => {
+    if (projectsRegistryRef.current.projects.some(project => isSameProjectPath(project.path, path))) return;
+    void handleAddProjectRef.current(path);
+  }, []);
 
   const handleCreateSuccess = useCallback(
     (result: { path?: string }) => {
@@ -1791,6 +1803,13 @@ export const App: React.FC = () => {
         </MobileNavigation>
 
         <main className="workspace-main" role="main">
+          {isWebShim() && (
+            <GitHubCloneJobs
+              locale={preferences.language}
+              refreshVersion={cloneJobsRefresh}
+              onSucceeded={handleCloneJobSucceeded}
+            />
+          )}
           {isZenMode && (
             <button
               ref={floatingExitRef}
@@ -2591,6 +2610,7 @@ export const App: React.FC = () => {
             }}
             onClose={handleCloseGitHubClone}
             onCloneSuccess={handleCloneSuccess}
+            onJobAccepted={handleCloneJobAccepted}
             onOpenLocalFolder={() => {
               returnToCloneOnCancelRef.current = true;
               setIsGitHubCloneOpen(false);

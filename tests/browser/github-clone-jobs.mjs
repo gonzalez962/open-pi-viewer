@@ -25,6 +25,7 @@ before(async () => {
       contents: `
         import { createRoot } from 'react-dom/client';
         import { App } from '@app/App';
+        import '@infra/web-ipc-client';
         import '@shared/styles/base.css';
         import '@shared/styles/tokens.css';
         import '@app/app.css';
@@ -54,8 +55,32 @@ async function withViewer(run) {
     page.setDefaultTimeout(5000);
     page.on('pageerror', error => errors.push(error.message));
     await context.route('**/*', route => {
-      const { origin: requestOrigin, pathname } = new URL(route.request().url());
-      if (requestOrigin === origin && route.request().method() === 'GET') {
+      const request = route.request();
+      const { origin: requestOrigin, pathname } = new URL(request.url());
+      if (requestOrigin === origin && request.method() === 'POST' && pathname === '/api/ipc') {
+        const { cmd: command, args } = request.postDataJSON();
+        calls.push({ command, args });
+        switch (command) {
+          case 'get_github_auth_status': return route.fulfill({ json: { result: { installed: false, authenticated: false } } });
+          case 'get_github_credential_status': return route.fulfill({ json: { result: { configured: false } } });
+          case 'get_custom_providers': return route.fulfill({ json: { result: { providers: {} } } });
+          case 'list_worktrees': return route.fulfill({ json: { result: { worktrees: [] } } });
+          case start: {
+            const id = `job-${jobs.length + 1}`;
+            jobs.push({ id, repository: new URL(args.payload.repository).pathname.slice(1), status: 'running' });
+            return route.fulfill({ json: { result: { id } } });
+          }
+          case list: return route.fulfill({ json: { result: jobs } });
+          case cancel: {
+            // T2 accepts the request but leaves the job running until cleanup settles.
+            const cancelled = jobs.some(row => row.id === args.payload.id && row.status === 'running');
+            return route.fulfill({ json: { result: { cancelled } } });
+          }
+          case nativeClone: return route.fulfill({ json: { error: 'Legacy clone IPC used in web fixture' } });
+          default: return route.fulfill({ json: { result: [] } });
+        }
+      }
+      if (requestOrigin === origin && request.method() === 'GET') {
         switch (pathname) {
           case '/': return route.fulfill({ contentType: 'text/html', body: '<!doctype html><html lang="en"><meta charset="utf-8"><link rel="stylesheet" href="/fixture.css"><div id="root"></div><script defer src="/fixture.js"></script></html>' });
           case '/fixture.css': return route.fulfill({ contentType: 'text/css', body: css });
@@ -66,45 +91,7 @@ async function withViewer(run) {
       unexpected.push(route.request().url());
       return route.abort();
     });
-    await page.exposeFunction('cloneFixtureInvoke', (command, args) => {
-      if ([start, list, cancel, nativeClone].includes(command)) calls.push({ command, args });
-      switch (command) {
-        case 'get_github_auth_status': return { installed: false, authenticated: false };
-        case 'get_custom_providers': return { providers: {} };
-        case 'list_worktrees': return { worktrees: [] };
-        case start: {
-          const id = `job-${jobs.length + 1}`;
-          jobs.push({ id, repository: args.payload.repository, status: 'running' });
-          return { id };
-        }
-        case list: return jobs;
-        case cancel: {
-          const job = jobs.find(row => row.id === args.payload.id && row.status === 'running');
-          if (job) job.status = 'cancelled';
-          return { cancelled: Boolean(job) };
-        }
-        case nativeClone: throw new Error('Legacy clone IPC used in web fixture');
-        default: return [];
-      }
-    });
     await page.addInitScript(({ base }) => {
-      window.__IS_WEB_IPC__ = true;
-      window.isTauri = true;
-      window.cloneSubmission = null;
-      window.__TAURI_INTERNALS__ = {
-        __isWebIpc: true,
-        transformCallback: () => 1,
-        unregisterCallback() {},
-        invoke(command, args = {}) {
-          if (command === 'plugin:event|listen') return Promise.resolve(args.handler);
-          if (command === 'plugin:event|unlisten') return Promise.resolve(null);
-          if (command === 'start_github_clone_job' || command === 'clone_github_repository') {
-            window.cloneSubmission = { command, args };
-          }
-          return window.cloneFixtureInvoke(command, args);
-        },
-      };
-      window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
       // Keep initial project state across reloads just as the viewer would.
       if (!localStorage.getItem('pi_viewer_projects')) {
         localStorage.setItem('pi_viewer_projects', JSON.stringify({
@@ -140,7 +127,9 @@ async function submitClone(page) {
   return modal;
 }
 
-const jobState = (page, state) => page.getByText(state).first();
+const activity = page => page.getByRole('region', { name: 'GitHub clone activity' });
+const jobRow = (page, repository) => activity(page).getByRole('listitem').filter({ hasText: repository });
+const jobState = (page, state) => activity(page).getByText(state).first();
 
 async function expectVisible(locator, message) {
   assert.equal(await locator.waitFor({ state: 'visible' }).then(() => true, () => false), true, message);
@@ -148,17 +137,29 @@ async function expectVisible(locator, message) {
 
 test('S3.1: web modal previews the owner/repository path below the base', () => withViewer(async ({ page, calls }) => {
   const modal = await fillClone(page);
-  await expectVisible(modal.getByText(destination, { exact: false }), `modal should preview ${destination}`);
-  assert.deepEqual(calls.filter(call => call.command !== list), []);
+  const preview = modal.getByText(destination, { exact: false });
+  await expectVisible(preview, `modal should preview ${destination}`);
+  const input = modal.getByRole('textbox', { name: 'Repository', exact: true });
+  await input.fill('https://github.com/other/tools.git');
+  await expectVisible(modal.getByText(`${base}/other/tools`, { exact: false }), 'preview should use the entered GitHub owner and strip .git');
+  const directory = modal.getByRole('textbox', { name: 'Destination directory', exact: true });
+  await directory.fill('/workspace/public/../clones');
+  await expectVisible(modal.getByText('/workspace/clones/other/tools', { exact: false }), 'preview should resolve POSIX parent segments');
+  await directory.fill(String.raw`C:\workspace\public\..\clones`);
+  await expectVisible(modal.getByText(String.raw`C:\workspace\clones\other\tools`, { exact: false }), 'preview should resolve Windows parent segments');
+  await directory.fill('public/../clones');
+  assert.equal(await modal.getByText(/Final destination:/).count(), 0, 'relative base depends on the server working directory');
+  await directory.fill(base);
+  await input.fill('invalid');
+  assert.equal(await modal.getByText(`${base}/other/tools`, { exact: false }).count(), 0);
+  assert.deepEqual(calls.filter(call => [start, cancel, nativeClone].includes(call.command)), []);
 }));
 
 test('S3.1: acceptance lets the modal close; only completion registers one project, including after reload', () => withViewer(async ({ page, jobs, calls }) => {
+  const request = page.waitForRequest(request => request.url() === `${origin}/api/ipc`
+    && request.method() === 'POST' && [start, nativeClone].includes(request.postDataJSON().cmd));
   const modal = await submitClone(page);
-  await page.waitForFunction(() => window.cloneSubmission !== null);
-  assert.deepEqual(await page.evaluate(() => window.cloneSubmission), { command: start, args: { payload } }, 'web submit should use background job IPC');
-  if (await modal.isVisible()) {
-    await modal.getByRole('button', { name: /^(close|cancel)$/i }).last().click();
-  }
+  assert.deepEqual((await request).postDataJSON(), { cmd: start, args: { payload } }, 'web submit should use background job IPC');
   await modal.waitFor({ state: 'hidden' });
   await expectVisible(jobState(page, /^(running|cloning)(?:[.…]+)?$/i), 'accepted clone should appear as running independently of the modal');
   assert.deepEqual(calls.filter(call => call.command === start || call.command === nativeClone), [{ command: start, args: { payload } }]);
@@ -167,29 +168,52 @@ test('S3.1: acceptance lets the modal close; only completion registers one proje
   assert.deepEqual(calls.filter(call => call.command === cancel), []);
   assert.equal(await project(page, 'tools').count(), 0);
 
+  const projectSave = page.waitForRequest(request => request.url() === `${origin}/api/ipc`
+    && request.method() === 'POST' && request.postDataJSON().cmd === 'update_viewer_storage_key'
+    && request.postDataJSON().args.payload.key === 'projects');
   jobs[0] = { ...jobs[0], status: 'succeeded', path: destination };
+  const saved = (await projectSave).postDataJSON().args.payload.value;
+  assert.equal(saved.projects.filter(project => project.path === destination).length, 1);
   await expectVisible(jobState(page, /^(succeeded|completed|success)$/i), 'activity should show completion');
   await project(page, 'tools').waitFor();
   assert.equal(await project(page, 'tools').count(), 1);
   const listCalls = calls.filter(call => call.command === list).length;
+  const projectSaves = () => calls.filter(call => call.command === 'update_viewer_storage_key' && call.args.payload.key === 'projects').length;
+  assert.equal(projectSaves(), 1);
   await page.reload();
   await expectVisible(jobState(page, /^(succeeded|completed|success)$/i), 'reload should recover the completed job');
   assert.ok(calls.filter(call => call.command === list).length > listCalls);
   assert.ok(calls.filter(call => call.command === list).every(call => Object.keys(call.args).length === 0));
   assert.equal(await project(page, 'tools').count(), 1);
+  assert.equal(projectSaves(), 1, 'recovering an already registered path does not save the registry again');
 }));
 
 test('S3.1: the activity can cancel a running clone and failed or cancelled jobs do not add projects', () => withViewer(async ({ page, jobs, calls }) => {
   jobs.push(
-    { id: 'failed-fixture', repository: 'https://github.com/acme/failed-repo', status: 'failed', error: 'Fixture clone failed' },
-    { id: 'running-fixture', repository: payload.repository, status: 'running' },
+    { id: 'failed-fixture', repository: 'acme/failed-repo', status: 'failed', error: 'Fixture clone failed', cleanupIncomplete: true },
+    { id: 'running-fixture', repository, status: 'running' },
   );
   await page.reload();
-  await expectVisible(jobState(page, /^failed$/i), 'activity should show the failed clone');
-  await expectVisible(jobState(page, /^(running|cloning)(?:[.…]+)?$/i), 'activity should recover the running clone');
-  await page.getByRole('button', { name: /cancel/i }).click();
-  await expectVisible(jobState(page, /^(cancelled|canceled)$/i), 'activity should show cancellation');
+  const failed = jobRow(page, 'acme/failed-repo');
+  const running = jobRow(page, repository);
+  await expectVisible(failed.getByText('Failed', { exact: true }), 'activity should show the failed clone');
+  await expectVisible(failed.getByText(/cleanup incomplete/i), 'failed clone should show incomplete cleanup');
+  await expectVisible(running.getByText('Running', { exact: true }), 'activity should recover the running clone');
+  const cancelButton = running.getByRole('button', { name: `Cancel clone of ${repository}` });
+  const response = page.waitForResponse(response => response.url() === `${origin}/api/ipc`
+    && response.request().method() === 'POST' && response.request().postDataJSON().cmd === cancel);
+  await cancelButton.click();
+  assert.deepEqual(await (await response).json(), { result: { cancelled: true } });
+  await expectVisible(cancelButton.getByText(/cancelling/i), 'activity should show cancellation is pending');
+  assert.equal(await cancelButton.isDisabled(), true);
+  assert.equal(await running.getByText('Running', { exact: true }).isVisible(), true);
+  assert.equal(await running.getByText('Cancelled', { exact: true }).count(), 0);
   assert.deepEqual(calls.filter(call => call.command === cancel), [{ command: cancel, args: { payload: { id: 'running-fixture' } } }]);
+
+  jobs[1] = { ...jobs[1], status: 'cancelled', cleanupIncomplete: true };
+  await expectVisible(running.getByText('Cancelled', { exact: true }), 'activity should show cancellation once settled');
+  await expectVisible(running.getByText(/cleanup incomplete/i), 'cancelled clone should show incomplete cleanup');
+  assert.equal(await cancelButton.count(), 0);
   assert.equal(await project(page, 'failed-repo').count(), 0);
   assert.equal(await project(page, 'tools').count(), 0);
 }));

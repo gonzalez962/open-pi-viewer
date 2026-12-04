@@ -85,7 +85,7 @@ test('EventSource reconnect requests an identity-pinned snapshot and delivers mi
     sources[0].onopen();
     await setImmediate();
     assert.deepEqual(calls.slice(beforeRetry).map(call => call.args.payload.sessionFile), ['/work/b.jsonl']);
-    assert.equal(events.at(-1)?.sessionFile, '/work/b.jsonl');
+    assert.equal(events[events.length - 1]?.sessionFile, '/work/b.jsonl');
     assert.equal(statuses.length, 1);
   } finally { Object.assign(globalThis, originals); }
 });

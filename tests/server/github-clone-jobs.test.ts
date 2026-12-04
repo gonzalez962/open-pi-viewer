@@ -141,23 +141,77 @@ test('S2.1 admission bounds each viewer and the server without displacing or sta
   await third.start();
 });
 
-test('S2.1 bounded history evicts the oldest terminal entry, never a running job', async (t) => {
-  // Share two viewers on one registry; keep one result pending while filling history.
+test('S2.1 another viewer completing 100 clones cannot evict a recovered result', async (t) => {
   const execute = new Map<string, () => Promise<CloneGithubRepositoryResult>>();
   const jobs = createGithubCloneJobs((args) => execute.get(args.token!)!());
   const shared = { jobs, execute };
-  const active = cloneFixture('viewer-history-active', shared);
-  const history = cloneFixture('viewer-history-terminal', shared);
-  t.after(active.succeed);
-  const activeId = await active.start();
+  const alice = cloneFixture('viewer-alice', shared);
+  const bob = cloneFixture('viewer-bob', shared);
+  t.after(() => { alice.succeed(); bob.succeed(); });
+  const aliceId = await alice.start();
+  alice.succeed();
+  await nextTurn();
+  const aliceResult = { id: aliceId, repository: alice.payload.repository, status: 'succeeded', path: alice.destination };
+  assert.deepEqual(await alice.list(), [aliceResult]);
+
+  bob.succeed();
+  const bobIds: string[] = [];
+  for (let i = 0; i < 100; i++) {
+    bobIds.push(await bob.start());
+    await nextTurn();
+  }
+  assert.deepEqual(await alice.list(), [aliceResult]);
+  assert.deepEqual(await bob.list(), bobIds.slice(-50).map(id => ({
+    id, repository: bob.payload.repository, status: 'succeeded', path: bob.destination,
+  })));
+});
+
+test('S2.1 bounded history evicts the oldest terminal entry, never a running job', async (t) => {
+  const execute = new Map<string, () => Promise<CloneGithubRepositoryResult>>();
+  let finishActive!: (result: CloneGithubRepositoryResult) => void;
+  const pending = new Promise<CloneGithubRepositoryResult>(resolve => { finishActive = resolve; });
+  let calls = 0;
+  const jobs = createGithubCloneJobs((args) => calls++ === 0 ? pending : execute.get(args.token!)!());
+  const history = cloneFixture('viewer-history', { jobs, execute });
+  t.after(() => finishActive({ path: history.destination }));
+  const activeId = await history.start();
   history.succeed();
   const terminalIds: string[] = [];
-  for (let i = 0; i < 100; i++) {
+  for (let i = 0; i < 50; i++) {
     terminalIds.push(await history.start());
     await nextTurn();
   }
-  assert.deepEqual(await active.list(), [{ id: activeId, repository: active.payload.repository, status: 'running' }]);
-  assert.deepEqual(await history.list(), terminalIds.slice(1).map(id => ({
-    id, repository: history.payload.repository, status: 'succeeded', path: history.destination,
-  })));
+  assert.deepEqual(await history.list(), [
+    { id: activeId, repository: history.payload.repository, status: 'running' },
+    ...terminalIds.slice(1).map(id => ({ id, repository: history.payload.repository, status: 'succeeded', path: history.destination })),
+  ]);
+});
+
+test('S2.1 a full registry rejects admission that would displace another viewer', async () => {
+  const execute = new Map<string, () => Promise<CloneGithubRepositoryResult>>();
+  const calls: string[] = [];
+  const jobs = createGithubCloneJobs((args) => {
+    calls.push(args.token!);
+    return execute.get(args.token!)!();
+  });
+  const shared = { jobs, execute };
+  const first = cloneFixture('viewer-full-first', shared);
+  const second = cloneFixture('viewer-full-second', shared);
+  const third = cloneFixture('viewer-full-third', shared);
+  first.succeed();
+  second.succeed();
+  third.succeed();
+  for (const viewer of [first, second]) {
+    for (let i = 0; i < 50; i++) {
+      await viewer.start();
+      await nextTurn();
+    }
+  }
+  const before = [await first.list(), await second.list()];
+  assert.deepEqual(before.map(rows => rows?.length), [50, 50]);
+  await assert.rejects(third.start(), { message: 'GitHub clone job history is full' });
+  await nextTurn();
+  assert.deepEqual([await first.list(), await second.list()], before);
+  assert.deepEqual(await third.list(), []);
+  assert.equal(calls.length, 100);
 });
