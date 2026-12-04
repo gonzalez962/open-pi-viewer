@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { EventEmitter } from 'node:events';
+import { Readable } from 'node:stream';
+import { setImmediate as nextTurn } from 'node:timers/promises';
+import type { CloneGithubRepositoryArgs } from '@server/bridge/github';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -149,4 +153,102 @@ test('home download web middleware enforces auth and origin and streams large ex
     if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+// Run the real Viewer authentication and IPC middleware with in-process requests.
+function cloneJobWebApi() {
+  const key = 'fixture-viewer-key';
+  const layers: { route?: string; handler: Middleware }[] = [];
+  const app = { use(route: string | Middleware, handler?: Middleware) {
+    layers.push(typeof route === 'string' ? { route, handler: handler! } : { handler: route });
+  } };
+  const server = new EventEmitter();
+  const running = new Map<string, { signal: AbortSignal; finish: () => void }>();
+  const options = {
+    backgroundGithubClone(args: CloneGithubRepositoryArgs, { signal }: { signal: AbortSignal }) {
+      return new Promise<{ path: string }>((resolve) => {
+        running.set(args.repository, { signal, finish: () => resolve({ path: path.join(args.parentPath, args.repository) }) });
+      });
+    },
+  };
+  installWebApi(app, server, { enabled: true, key, secureCookie: false }, { available: false }, options);
+
+  function post(url: string, body: unknown, cookie?: string) {
+    const req = Object.assign(Readable.from([JSON.stringify(body)]), {
+      url, method: 'POST', socket: { remoteAddress: '127.0.0.1' },
+      headers: { host: 'viewer.test', origin: 'http://viewer.test', 'content-type': 'application/json', cookie },
+    });
+    return new Promise<{ status: number; body: any; cookie?: string }>((resolve, reject) => {
+      const headers = new Map<string, string>();
+      const res = Object.assign(new EventEmitter(), {
+        statusCode: 200,
+        writableEnded: false,
+        setHeader(name: string, value: string) { headers.set(name.toLowerCase(), value); },
+        end(data: string) {
+          res.writableEnded = true;
+          try { resolve({ status: res.statusCode, body: JSON.parse(data), cookie: headers.get('set-cookie')?.split(';')[0] }); }
+          catch (error) { reject(error); }
+        },
+      });
+      const handlers = layers.filter(layer => !layer.route || layer.route === url).map(layer => layer.handler);
+      const next = (error?: unknown) => {
+        if (error) { reject(error); return; }
+        const handler = handlers.shift();
+        if (!handler) { reject(new Error(`No handler for ${url}`)); return; }
+        Promise.resolve(handler(req as unknown as http.IncomingMessage, res as unknown as http.ServerResponse, next)).catch(reject);
+      };
+      next();
+    });
+  }
+  return {
+    running,
+    close() { for (const job of running.values()) job.finish(); server.emit('close'); },
+    async login() {
+      const response = await post('/api/auth/login', { key });
+      assert.equal(response.status, 200);
+      assert.deepEqual(response.body, { ok: true });
+      assert.ok(response.cookie);
+      return response.cookie;
+    },
+    ipc(cookie: string, cmd: string, args = {}) { return post('/api/ipc', { cmd, args }, cookie); },
+  };
+}
+
+test('S2.2 clone job lists and cancellation are scoped to each authenticated Viewer', async (t) => {
+  const api = cloneJobWebApi();
+  t.after(api.close);
+  const firstViewer = await api.login();
+  const secondViewer = await api.login();
+  const list = (viewer: string) => api.ipc(viewer, 'list_github_clone_jobs');
+  const cancel = (viewer: string, id: string) => api.ipc(viewer, 'cancel_github_clone_job', { payload: { id } });
+  const expectReply = (response: Awaited<ReturnType<typeof list>>, result: unknown) => {
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.body, { result });
+  };
+  async function start(viewer: string, repository: string) {
+    const response = await api.ipc(viewer, 'start_github_clone_job', { payload: { repository, parentPath: os.tmpdir() } });
+    const id = response.body?.result?.id;
+    assert.ok(typeof id === 'string' && id.length > 0, 'authenticated start must return a job ID');
+    expectReply(response, { id });
+    return { id, repository, status: 'running' };
+  }
+  const first = await start(firstViewer, 'alice/tools');
+  const second = await start(secondViewer, 'acme/tools');
+  assert.notEqual(first.id, second.id);
+  await nextTurn();
+  expectReply(await list(firstViewer), [first]);
+  expectReply(await list(secondViewer), [second]);
+
+  expectReply(await cancel(secondViewer, first.id), { cancelled: false });
+  assert.equal(api.running.get(first.repository)?.signal.aborted, false);
+  expectReply(await list(firstViewer), [first]);
+  expectReply(await list(secondViewer), [second]);
+
+  expectReply(await cancel(firstViewer, first.id), { cancelled: true });
+  assert.equal(api.running.get(first.repository)?.signal.aborted, true);
+  assert.equal(api.running.get(second.repository)?.signal.aborted, false);
+  api.running.get(first.repository)?.finish();
+  await nextTurn();
+  expectReply(await list(firstViewer), [{ ...first, status: 'cancelled' }]);
+  expectReply(await list(secondViewer), [second]);
 });
