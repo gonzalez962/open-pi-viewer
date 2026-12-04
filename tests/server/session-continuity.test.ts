@@ -341,7 +341,8 @@ test('web slash menu releases live and reattached composer state only on a handl
     payload: { id: 'menu-choice', sessionFile: file, cwd: f.root, value: 'Open' },
   }), { id: 'menu-choice', success: true });
   assert.equal((await f.connect(file)).activity, 'busy', 'writing the dialog answer does not finish the command');
-  assert.equal(events.filter(event => event.type === 'web_runtime_activity').at(-1)?.activity, 'busy');
+  const activityBeforeReply = events.filter(event => event.type === 'web_runtime_activity');
+  assert.equal(activityBeforeReply[activityBeforeReply.length - 1]?.activity, 'busy');
   child.event({ type: 'response', command: 'get_state', id, success: true, data: { disposition: 'handled' } });
   assert.equal((await f.connect(file)).activity, 'busy', 'an unrelated response must not acknowledge this command');
   child.event({ type: 'response', command: 'prompt', id, success: true, data: { disposition: 'handled' } });
@@ -350,8 +351,10 @@ test('web slash menu releases live and reattached composer state only on a handl
   assert.equal(snapshot.activity, 'idle');
   assert.deepEqual(snapshot.pendingExtensionPrompts, []);
   assert.deepEqual(reply, { id, handled: true });
-  assert.equal(events.filter(event => event.type === 'session_status_changed').at(-1)?.status, 'completed');
-  assert.deepEqual(events.filter(event => event.type === 'web_runtime_activity').at(-1), {
+  const statusEvents = events.filter(event => event.type === 'session_status_changed');
+  const activityEvents = events.filter(event => event.type === 'web_runtime_activity');
+  assert.equal(statusEvents[statusEvents.length - 1]?.status, 'completed');
+  assert.deepEqual(activityEvents[activityEvents.length - 1], {
     type: 'web_runtime_activity', cwd: f.root, sessionFile: file, sessionId, activity: 'idle', handledPromptId: id,
   });
   assert.equal(events.some(event => event.type === 'agent_settled'), false);
@@ -424,7 +427,7 @@ test('web prompt ACK and complete agent turn in one stdout chunk leave the proje
   ].map(frame => JSON.stringify(frame) + '\n').join(''));
   assert.deepEqual(await result, { id });
   assert.equal((await f.connect(file)).activity, 'idle');
-  assert.equal(statuses.at(-1), 'completed');
+  assert.equal(statuses[statuses.length - 1], 'completed');
 });
 
 test('web handled ACK leaves later dialog requests and real agent activity intact', async (t) => {
