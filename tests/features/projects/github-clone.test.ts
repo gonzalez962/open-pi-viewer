@@ -1,5 +1,5 @@
 import assert from 'node:assert';
-import test from 'node:test';
+import test, { before, after } from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
@@ -19,6 +19,11 @@ import {
   GITHUB_PAT_STORAGE_KEY,
 } from '@features/projects/github-clone';
 import { GitHubCloneModal } from '@features/projects/components/GitHubCloneModal';
+
+// Default PAT probes to offline; the dedicated PAT probe test supplies its own response.
+const originalFetch = globalThis.fetch;
+before(() => { globalThis.fetch = async () => new Response(null, { status: 401 }); });
+after(() => { globalThis.fetch = originalFetch; });
 
 // Helper mock storage
 function createMemoryStorage(initial: Record<string, string> = {}): Storage {
@@ -354,29 +359,34 @@ test('github-clone: normalizeGitHubRepository rejects invalid owner formats and 
 });
 
 // 3. Controller behavior tests
-test('github-clone controller: submission calls cloneRepository and registers project on success', async () => {
-  let cloneCalledWith: CloneGitHubRepositoryPayload | null = null;
-  let successPath: string | null = null;
-
+test('S3.2: desktop submission uses native clone and registers its existing destination only when it returns', async () => {
+  const calls: unknown[] = [];
+  const registered: string[] = [];
+  const path = '/home/user/workspace/react';
+  let finishClone!: (result: { path: string }) => void;
+  const nativeClone = new Promise<{ path: string }>((resolve) => { finishClone = resolve; });
+  const invokeNative = async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
+    calls.push({ command, args: JSON.parse(JSON.stringify(args)) });
+    return await nativeClone as T;
+  };
   const controller = createGitHubCloneController({
     initialDestinationPath: '/home/user/workspace',
-    cloneRepository: async (payload) => {
-      cloneCalledWith = payload;
-      return { path: '/home/user/workspace/react' };
-    },
-    onSuccess: (path) => {
-      successPath = path;
-    },
+    cloneRepository: (payload) => cloneGitHubRepositoryPi(payload, invokeNative),
+    onSuccess: (clonedPath) => { registered.push(clonedPath); },
   });
 
   controller.setRepository('facebook/react');
-  await controller.submit();
+  const submission = controller.submit();
+  assert.deepStrictEqual(calls, [{
+    command: 'clone_github_repository',
+    args: { payload: { repository: 'https://github.com/facebook/react', parentPath: '/home/user/workspace' } },
+  }]);
+  assert.strictEqual(controller.getState().isSubmitting, true);
+  assert.deepStrictEqual(registered, []);
 
-  assert.ok(cloneCalledWith !== null, 'cloneRepository should be called');
-  assert.strictEqual((cloneCalledWith as any).repository, 'https://github.com/facebook/react');
-  assert.strictEqual((cloneCalledWith as any).parentPath, '/home/user/workspace');
-  assert.strictEqual((cloneCalledWith as any).token, undefined);
-  assert.strictEqual(successPath, '/home/user/workspace/react');
+  finishClone({ path });
+  await submission;
+  assert.deepStrictEqual(registered, [path]);
   assert.strictEqual(controller.getState().error, null);
   assert.strictEqual(controller.getState().isSubmitting, false);
 });
