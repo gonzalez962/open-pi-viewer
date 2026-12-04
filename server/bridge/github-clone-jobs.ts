@@ -31,6 +31,7 @@ type Job = {
 const MAX_ACTIVE = 4;
 const MAX_ACTIVE_PER_VIEWER = 2;
 const MAX_TRACKED = 100;
+const MAX_TRACKED_PER_VIEWER = 50;
 const CLEANUP_INCOMPLETE = '; cleanup incomplete';
 
 const CLONE_JOB_COMMANDS = new Set([
@@ -92,18 +93,23 @@ export function createGithubCloneJobs(execute: BackgroundGithubClone = cloneGith
       if (disposed) throw new Error('GitHub clone jobs are unavailable');
       let active = 0;
       let viewerActive = 0;
-      let oldestTerminal: string | undefined;
+      let viewerTracked = 0;
+      let oldestViewerTerminal: string | undefined;
       for (const [id, job] of jobs) {
-        if (job.state.status === 'running') {
-          active++;
-          if (job.owner === owner) viewerActive++;
-        } else {
-          oldestTerminal ??= id;
-        }
+        const running = job.state.status === 'running';
+        if (running) active++;
+        if (job.owner !== owner) continue;
+        viewerTracked++;
+        if (running) viewerActive++;
+        else oldestViewerTerminal ??= id;
       }
       if (viewerActive >= MAX_ACTIVE_PER_VIEWER) throw new Error('Too many active GitHub clone jobs for this viewer');
       if (active >= MAX_ACTIVE) throw new Error('Too many active GitHub clone jobs');
-      if (jobs.size >= MAX_TRACKED && oldestTerminal !== undefined) jobs.delete(oldestTerminal);
+      if (viewerTracked >= MAX_TRACKED_PER_VIEWER || jobs.size >= MAX_TRACKED) {
+        // Admission may rotate this viewer's history, but cannot displace another viewer's result.
+        if (oldestViewerTerminal === undefined) throw new Error('GitHub clone job history is full');
+        jobs.delete(oldestViewerTerminal);
+      }
 
       const id = randomUUID();
       const job: Job = { owner, repository: name, state: { status: 'running' }, controller: new AbortController() };
