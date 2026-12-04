@@ -186,7 +186,8 @@ import {
 import { MobileNavigation } from './MobileNavigation';
 import { ProjectAttentionToast } from './ProjectAttentionToast';
 import { useProjectAttentionTimeout } from './useProjectAttentionTimeout';
-import { enqueueAttention, pruneAttention } from './project-attention';
+import { deliverAttentionInView, enqueueAttention, isAttentionEligible, pruneAttention } from './project-attention';
+import { playNotificationSound } from '@infra/notifications';
 import type { ProjectAttentionEvent } from '@features/chat/session-events';
 import { useWebLogoutControl } from './WebLogoutContext';
 import {
@@ -528,13 +529,12 @@ export const App: React.FC = () => {
   const mobilePromptOptionsExpanded = mobilePromptOptionsOpen || isPromptRecording;
   const secondaryPromptControlsHidden = isMobile && !mobilePromptOptionsExpanded;
   const dismissAttention = useCallback(() => setAttentionQueue(queue => queue.slice(1)), []);
-  useProjectAttentionTimeout(isMobile ? attentionQueue[0] ?? null : null, dismissAttention);
+  useProjectAttentionTimeout(attentionQueue[0] ?? null, dismissAttention);
 
   useEffect(() => {
     const onResize = () => {
       const mobile = checkIsMobileViewport();
       setIsMobile(mobile);
-      if (!mobile) setAttentionQueue([]);
     };
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
@@ -848,7 +848,11 @@ export const App: React.FC = () => {
     onAttention: event => {
       const registry = projectsRegistryRef.current;
       const context = { projects: registry.projects, activeProjectId: registry.activeProjectId, isMobile: checkIsMobileViewport() };
+      const isVisible = document.visibilityState === 'visible';
+      if (!isAttentionEligible(event, context, isVisible)) return false;
       setAttentionQueue(queue => enqueueAttention(queue, event, context));
+      return deliverAttentionInView(event, isVisible,
+        preferences.notifications ?? DEFAULT_NOTIFICATION_PREFERENCES, () => playNotificationSound('complete'));
     },
     dispatch,
     onWorkspaceChanged: requestFileTreeRefresh,

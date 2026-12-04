@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SessionEventController, type SessionEventControllerOptions } from '@features/chat/session-events';
 
-function harness() {
+function harness(handleInApp = false) {
   const attention: any[] = [];
   const actions: any[] = [];
   const notifications: any[] = [];
@@ -18,7 +18,7 @@ function harness() {
     checkPersistenceFn: async () => { throw new Error('not available'); },
     dialogAdapter: { select: async () => null, input: async () => null, confirm: async () => null },
     sendExtensionUiResponseFn: async (payload: Parameters<NonNullable<SessionEventControllerOptions['sendExtensionUiResponseFn']>>[0]) => ({ id: payload.id, success: true }),
-    onAttention: (event: any) => attention.push(event),
+    onAttention: (event: any) => { attention.push(event); return handleInApp; },
   } as any);
   return { controller, attention, actions, notifications, select: (sessionId: string) => { selected = sessionId; } };
 }
@@ -57,6 +57,14 @@ test('S1.1 in-app callback is independent of disabled OS notifications', () => {
   assert.equal(notifications[0].preferences.enabled, false);
   assert.equal(attention.length, 1);
   assert.equal(attention[0].type, 'task_complete');
+});
+
+test('a completion handled in the viewer does not also invoke system delivery', () => {
+  const { controller, attention, notifications } = harness(true);
+  controller.handleEvent({ type: 'agent_settled', cwd: '/other', sessionId: 'selected' });
+  controller.handleEvent({ type: 'agent_settled', cwd: '/other', sessionId: 'selected' });
+  assert.deepEqual(attention, [{ projectId: 'other', sessionId: 'selected', type: 'task_complete' }]);
+  assert.deepEqual(notifications, []);
 });
 
 test('S1.2 background bridge error surfaces without active conversation dispatch', () => {
