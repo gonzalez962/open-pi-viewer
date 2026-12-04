@@ -60,14 +60,15 @@ export function calculateContextMetrics(
   const modelLimit = effectiveModel?.contextWindow ?? matchedModel?.contextWindow;
   const contextWindow = modelLimit ?? sessionStats?.contextUsage?.contextWindow ?? 0;
 
-  const usagePercent =
-    !sessionStats
-      ? 0
-      : sessionStats.contextUsage?.percent != null
-        ? sessionStats.contextUsage.percent
-        : contextWindow > 0
-          ? Math.round((contextTokens / contextWindow) * 100 * 10) / 10
-          : 0;
+  const reportedUsage = sessionStats?.contextUsage;
+  // The reported percentage may have been calculated for a different window.
+  const hasDifferentWindow = reportedUsage != null && contextWindow > 0
+    && reportedUsage.contextWindow !== contextWindow;
+  const usagePercent = hasDifferentWindow
+    ? Math.round((contextTokens / contextWindow) * 10_000) / 100
+    : reportedUsage?.percent ?? (contextWindow > 0
+      ? Math.round((contextTokens / contextWindow) * 1_000) / 10
+      : 0);
 
   const isHighContext = isContextHighUsage(usagePercent);
 

@@ -7,6 +7,7 @@ import {
   deleteMcpServerPi,
 } from '@infra/bridge';
 import { ProjectDock } from '@features/projects/ProjectDock';
+import { GitHubCloneJobs } from '@features/projects/components/GitHubCloneJobs';
 import { DockerViewAdapter } from './components/DockerViewAdapter';
 import { ToolsMenu } from './components/ToolsMenu';
 import { WorktreesModal } from '@features/projects/WorktreesModal';
@@ -185,7 +186,8 @@ import {
 import { MobileNavigation } from './MobileNavigation';
 import { ProjectAttentionToast } from './ProjectAttentionToast';
 import { useProjectAttentionTimeout } from './useProjectAttentionTimeout';
-import { enqueueAttention, pruneAttention } from './project-attention';
+import { deliverAttentionInView, enqueueAttention, isAttentionEligible, pruneAttention } from './project-attention';
+import { playNotificationSound } from '@infra/notifications';
 import type { ProjectAttentionEvent } from '@features/chat/session-events';
 import { useWebLogoutControl } from './WebLogoutContext';
 import {
@@ -527,13 +529,12 @@ export const App: React.FC = () => {
   const mobilePromptOptionsExpanded = mobilePromptOptionsOpen || isPromptRecording;
   const secondaryPromptControlsHidden = isMobile && !mobilePromptOptionsExpanded;
   const dismissAttention = useCallback(() => setAttentionQueue(queue => queue.slice(1)), []);
-  useProjectAttentionTimeout(isMobile ? attentionQueue[0] ?? null : null, dismissAttention);
+  useProjectAttentionTimeout(attentionQueue[0] ?? null, dismissAttention);
 
   useEffect(() => {
     const onResize = () => {
       const mobile = checkIsMobileViewport();
       setIsMobile(mobile);
-      if (!mobile) setAttentionQueue([]);
     };
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
@@ -566,6 +567,8 @@ export const App: React.FC = () => {
 
   const [isFolderPickerOpen, setIsFolderPickerOpen] = useState(false);
   const [isGitHubCloneOpen, setIsGitHubCloneOpen] = useState(false);
+  const [cloneJobsRefresh, setCloneJobsRefresh] = useState(0);
+  const acceptedCloneJobs = useRef(new Set<string>());
   const [isGitHubCreateOpen, setIsGitHubCreateOpen] = useState(false);
   const [isDefaultDirSetupOpen, setIsDefaultDirSetupOpen] = useState(false);
   const [pendingActionAfterDefaultDir, setPendingActionAfterDefaultDir] = useState<'add_project' | 'github_clone' | 'github_create' | null>(null);
@@ -708,6 +711,17 @@ export const App: React.FC = () => {
     [handleCloseGitHubClone]
   );
 
+  const handleCloneJobAccepted = useCallback((id: string) => {
+    acceptedCloneJobs.current.add(id);
+    setCloneJobsRefresh(version => version + 1);
+    handleCloseGitHubClone();
+  }, [handleCloseGitHubClone]);
+
+  const handleCloneJobSucceeded = useCallback((path: string) => {
+    if (projectsRegistryRef.current.projects.some(project => isSameProjectPath(project.path, path))) return;
+    void handleAddProjectRef.current(path);
+  }, []);
+
   const handleCreateSuccess = useCallback(
     (result: { path?: string }) => {
       returnToCloneOnCancelRef.current = false;
@@ -836,7 +850,11 @@ export const App: React.FC = () => {
     onAttention: event => {
       const registry = projectsRegistryRef.current;
       const context = { projects: registry.projects, activeProjectId: registry.activeProjectId, isMobile: checkIsMobileViewport() };
+      const isVisible = document.visibilityState === 'visible';
+      if (!isAttentionEligible(event, context, isVisible)) return false;
       setAttentionQueue(queue => enqueueAttention(queue, event, context));
+      return deliverAttentionInView(event, isVisible,
+        preferences.notifications ?? DEFAULT_NOTIFICATION_PREFERENCES, () => playNotificationSound('complete'));
     },
     dispatch,
     onWorkspaceChanged: requestFileTreeRefresh,
@@ -1644,6 +1662,14 @@ export const App: React.FC = () => {
             </button>
           )}
 
+          {isWebShim() && (
+            <GitHubCloneJobs
+              locale={preferences.language}
+              refreshVersion={cloneJobsRefresh}
+              acceptedJobs={acceptedCloneJobs.current}
+              onSucceeded={handleCloneJobSucceeded}
+            />
+          )}
           <button
             type="button"
             className="btn-kanban-toggle kanban-toggle"
@@ -2591,6 +2617,7 @@ export const App: React.FC = () => {
             }}
             onClose={handleCloseGitHubClone}
             onCloneSuccess={handleCloneSuccess}
+            onJobAccepted={handleCloneJobAccepted}
             onOpenLocalFolder={() => {
               returnToCloneOnCancelRef.current = true;
               setIsGitHubCloneOpen(false);

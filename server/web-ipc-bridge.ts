@@ -216,6 +216,7 @@ import { getVoiceCredential, saveVoiceCredential, clearVoiceCredential, voiceCre
 import { githubCredentialStatus, saveGithubCredential, clearGithubCredential } from './github-credentials';
 import { isOAuthCommand, OAUTH_UNAUTHORIZED_MESSAGE } from './bridge/oauth-access';
 import { oauthManager } from './bridge/oauth';
+import type { GithubCloneJobOwner, GithubCloneJobs } from './bridge/github-clone-jobs';
 
 // ---------------------------------------------------------------------------
 // IPC Command Dispatcher
@@ -225,6 +226,8 @@ export interface WebIpcContext {
   oauthOwner?: string;
   hasLivePrivateIssueSession?: () => boolean;
   hasLiveGithubIssueWriteSession?: () => boolean;
+  viewerOwner?: GithubCloneJobOwner;
+  githubCloneJobs?: GithubCloneJobs;
 }
 
 export async function handleIpcCommand(cmd: string, args: any = {}, context: WebIpcContext = {}) {
@@ -404,6 +407,15 @@ export async function handleIpcCommand(cmd: string, args: any = {}, context: Web
       return await getProjectGithubIssueWriteCapabilities(args?.payload, context.hasLiveGithubIssueWriteSession);
     case 'mutate_project_github_issue':
       return await mutateProjectGithubIssue(args?.payload, context.hasLiveGithubIssueWriteSession);
+    case 'start_github_clone_job':
+    case 'list_github_clone_jobs':
+    case 'cancel_github_clone_job': {
+      const { viewerOwner, githubCloneJobs } = context;
+      if (!viewerOwner || !githubCloneJobs) throw new Error('Unauthorized: Web login session required');
+      if (cmd === 'start_github_clone_job') return githubCloneJobs.start(viewerOwner, args?.payload);
+      if (cmd === 'cancel_github_clone_job') return githubCloneJobs.cancel(viewerOwner, args?.payload?.id);
+      return githubCloneJobs.list(viewerOwner);
+    }
     case 'clone_github_repository':
       return await cloneGithubRepository(args.payload || args);
     case 'create_github_repository':

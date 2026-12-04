@@ -88,7 +88,8 @@ test('S1.1 notification text is shown only in its originating conversation', (t)
   assert.equal(originState().pendingPromptId, null);
   assert.equal(originState().agentActivity, 'idle');
   assert.deepEqual(transcript(originState()), ['/example', message]);
-  const notice = originState().messages.at(-1)!;
+  const { messages } = originState();
+  const notice = messages[messages.length - 1]!;
   assert.equal(shouldRenderAsMarkdown(notice.role), false);
   assert.equal(notice.blocks, undefined);
   controller.handleEvent(snapshot(origin));
@@ -237,6 +238,7 @@ test('S1–S2 the web viewer displays literal notices and only the active known 
           if (cmd === 'get_custom_providers') return { providers: {} };
           if (cmd === 'get_mcp_servers') return { servers: [] };
           if (cmd === 'get_sdd_profiles') return { profiles: [] };
+          if (cmd === 'list_github_clone_jobs') return [];
           return null;
         },
       };

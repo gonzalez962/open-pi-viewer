@@ -169,6 +169,51 @@
   height: 100%;
 }
 
+.web-auth-gate-wrapper.has-no-auth-warning {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  height: 100vh;
+  height: 100dvh;
+}
+
+.web-auth-gate-wrapper.has-no-auth-warning > .app-container {
+  height: 100%;
+}
+
+.web-auth-warning {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+  padding: 0.75rem 1rem;
+  background-color: var(--status-amber-bg);
+  border-bottom: 1px solid var(--status-amber-border);
+  color: var(--fg-default);
+  font-size: 0.875rem;
+  line-height: 1.4;
+}
+
+.web-auth-warning p {
+  margin: 0.25rem 0 0;
+}
+
+.web-auth-warning button {
+  padding: 0.4rem 0.75rem;
+  font: inherit;
+  color: inherit;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--status-amber-border);
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.web-auth-warning button:focus-visible {
+  outline: 2px solid var(--border-active);
+  outline-offset: 2px;
+}
+
 .web-auth-logout-control {
   width: 100%;
   padding: 4px 6px;

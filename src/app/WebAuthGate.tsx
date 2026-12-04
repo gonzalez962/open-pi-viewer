@@ -21,6 +21,8 @@ export interface WebAuthGateProps {
 
 type GateStatus = 'checking' | 'unauthenticated' | 'authenticated' | 'error';
 
+const NO_AUTH_WARNING_KEY = 'pi_viewer_no_auth_warning_acknowledged_v1';
+
 /**
  * Access gate wrapper for the web browser preview & remote VPN/Tailscale access.
  *
@@ -68,6 +70,23 @@ export function WebAuthGate({ children }: WebAuthGateProps): React.ReactElement 
       return 'en';
     }
   });
+
+  const [warningAcknowledged, setWarningAcknowledged] = useState(() => {
+    try {
+      return window.localStorage.getItem(NO_AUTH_WARNING_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  const acknowledgeWarning = () => {
+    setWarningAcknowledged(true);
+    try {
+      window.localStorage.setItem(NO_AUTH_WARNING_KEY, '1');
+    } catch {
+      // Keep the acknowledgement in memory when browser storage is unavailable.
+    }
+  };
 
   const checkStatus = useCallback(async () => {
     const seq = ++activeCheckSeq.current;
@@ -188,8 +207,20 @@ export function WebAuthGate({ children }: WebAuthGateProps): React.ReactElement 
   };
 
   if (status === 'authenticated') {
+    const showWarning = !authRequired && !warningAcknowledged;
     return (
-      <div className="web-auth-gate-wrapper">
+      <div className={showWarning ? 'web-auth-gate-wrapper has-no-auth-warning' : 'web-auth-gate-wrapper'}>
+        {showWarning && (
+          <section className="web-auth-warning" aria-labelledby="web-auth-warning-title" lang={locale}>
+            <div>
+              <strong id="web-auth-warning-title">{translate(locale, 'web_auth.no_auth_warning_title')}</strong>
+              <p>{translate(locale, 'web_auth.no_auth_warning_description')}</p>
+            </div>
+            <button type="button" onClick={acknowledgeWarning}>
+              {translate(locale, 'web_auth.no_auth_warning_acknowledge')}
+            </button>
+          </section>
+        )}
         <WebLogoutContext.Provider value={authRequired ? (
           <div className="web-auth-logout-control">
             {logoutError && (

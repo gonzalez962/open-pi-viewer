@@ -310,6 +310,46 @@ test('T2 S4: cloneGithubRepository rejects pre-existing destination and preserve
   assert.strictEqual(fs.readFileSync(path.join(targetDir, 'foreign.txt'), 'utf8'), 'precious user data');
 });
 
+test('web clone T1 S1.1: reserves separate owner paths and refuses to overwrite an exact retry', async (t) => {
+  const github = await import('@server/bridge/github');
+  const cloneInBackground = (github as typeof github & {
+    cloneGithubRepositoryInBackground?: (
+      args: Parameters<typeof cloneGithubRepository>[0],
+      options: { runner: import('@server/bridge/github').ProcessRunner },
+    ) => ReturnType<typeof cloneGithubRepository>;
+  }).cloneGithubRepositoryInBackground;
+  assert.ok(cloneInBackground, 'web clone must expose the owner-scoped entry point');
+
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'github-web-destinations-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const cloneCalls: string[] = [];
+  const runner: import('@server/bridge/github').ProcessRunner = async (_file, args, options) => {
+    const remote = args[args.length - 2]!;
+    const dest = args[args.length - 1]!;
+    assert.equal(options.cwd, dest);
+    assert.ok(fs.statSync(dest).isDirectory(), 'production must reserve the destination before invoking Git');
+    assert.deepEqual(fs.readdirSync(dest), []);
+    cloneCalls.push(remote);
+    fs.writeFileSync(path.join(dest, 'checkout.txt'), remote);
+    return { stdout: '', stderr: '', exitCode: 0 };
+  };
+  const clone = (repository: string) => cloneInBackground({
+    repository, parentPath: base, token: 'synthetic-test-token',
+  }, { runner });
+  const alice = path.join(base, 'alice', 'tools');
+  const acme = path.join(base, 'acme', 'tools');
+  const aliceUrl = 'https://github.com/alice/tools.git';
+  const acmeUrl = 'https://github.com/acme/tools.git';
+
+  assert.deepEqual(await clone('alice/tools'), { path: alice });
+  assert.deepEqual(await clone('acme/tools'), { path: acme });
+  await assert.rejects(clone('alice/tools'), { message: `Destination path already exists: "${alice}"` });
+  assert.deepEqual(cloneCalls, [aliceUrl, acmeUrl], 'retry must not invoke a clone subprocess');
+  assert.equal(fs.readFileSync(path.join(alice, 'checkout.txt'), 'utf8'), aliceUrl);
+  assert.equal(fs.readFileSync(path.join(acme, 'checkout.txt'), 'utf8'), acmeUrl);
+  assert.deepEqual(fs.readdirSync(base).sort(), ['acme', 'alice']);
+});
+
 // ---------------------------------------------------------------------------
 // 5. Clone execution: precedence, argument vectors, timeout and cleanup
 // ---------------------------------------------------------------------------

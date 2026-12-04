@@ -70,7 +70,7 @@ export interface UseSessionEventsOptions {
   projectSessionIds?: Record<string, string | null>;
   projects?: ProjectItem[];
   activeProjectId?: string | null;
-  onAttention?: (event: ProjectAttentionEvent) => void;
+  onAttention?: (event: ProjectAttentionEvent) => boolean | void;
   dispatch: (action: ChatAction & { targetProjectId?: string }) => void;
   /**
    * Real branching this hook must not import the workspace feature to perform (T5 plan:

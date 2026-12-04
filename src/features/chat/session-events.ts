@@ -71,7 +71,8 @@ export interface SessionEventControllerOptions {
   getPreferences?: () => UiPreferences;
   notifyAppEventFn?: (params: NotifyAppEventParams) => void;
   resolveNotificationOriginName?: (cwd: string) => string | Promise<string>;
-  onAttention?: (event: ProjectAttentionEvent) => void;
+  /** Return true when in-view delivery replaces system delivery for this turn. */
+  onAttention?: (event: ProjectAttentionEvent) => boolean | void;
 }
 
 interface QuestionTool {
@@ -118,7 +119,7 @@ export class SessionEventController {
   private readonly outcomeTracker = new AgentOutcomeTracker();
   private readonly turnDurations = new TurnDurationTracker();
   private readonly completions = new CompletionNotifications();
-  private readonly attentionTurns = new Map<string, Set<string>>();
+  private readonly attentionTurns = new Map<string, Map<string, boolean>>();
 
   constructor(options: SessionEventControllerOptions) {
     this.options = options;
@@ -180,18 +181,21 @@ export class SessionEventController {
     return matches.length === 1 ? matches[0] : undefined;
   }
 
-  private emitAttention(projectId: string | undefined, sessionId: string | undefined, sessionKey: string, type: NotificationEventType | null, identity: string): void {
-    if (!projectId || !this.options.onAttention) return;
+  private emitAttention(projectId: string | undefined, sessionId: string | undefined, sessionKey: string, type: NotificationEventType | null, identity: string): boolean {
+    if (!projectId || !this.options.onAttention) return false;
     let seen = this.attentionTurns.get(sessionKey);
     if (!seen) {
       if (this.attentionTurns.size >= 256) this.attentionTurns.delete(this.attentionTurns.keys().next().value!);
-      seen = new Set();
+      seen = new Map();
       this.attentionTurns.set(sessionKey, seen);
     }
-    if (seen.has(identity)) return;
-    if (seen.size >= 256) seen.delete(seen.values().next().value!);
-    seen.add(identity);
-    if (type !== null) this.options.onAttention({ projectId, sessionId, type });
+    const previous = seen.get(identity);
+    if (previous !== undefined) return previous;
+    if (seen.size >= 256) seen.delete(seen.keys().next().value!);
+    seen.set(identity, false);
+    const handled = type !== null && this.options.onAttention({ projectId, sessionId, type }) === true;
+    seen.set(identity, handled);
+    return handled;
   }
 
   /**
@@ -226,10 +230,10 @@ export class SessionEventController {
     const attentionKey = JSON.stringify([targetProjectId ?? '', attentionSessionId ?? event.sessionFile ?? '']);
     if (eventType === 'agent_start') this.attentionTurns.delete(attentionKey);
     if (notificationEvent) {
-      this.emitAttention(targetProjectId, attentionSessionId, attentionKey, outcome ?? 'task_complete', 'settled');
+      const handledInView = this.emitAttention(targetProjectId, attentionSessionId, attentionKey, outcome ?? 'task_complete', 'settled');
       const selected = targetProjectId && this.options.getProjectSessionId
         ? this.options.getProjectSessionId(targetProjectId) : this.options.getCurrentSessionId();
-      if (!attentionSessionId || !selected || attentionSessionId === selected || eventType !== 'agent_settled') {
+      if (!handledInView && (!attentionSessionId || !selected || attentionSessionId === selected || eventType !== 'agent_settled')) {
         const prefs = this.options.getPreferences ? this.options.getPreferences() : loadUiPreferences().preferences;
         const type = outcome ?? 'task_complete';
         notifyWithOrigin({ eventType: type, sessionId: attentionSessionId ?? selected ?? undefined, projectId: targetProjectId, title: translate(prefs?.language ?? DEFAULT_LOCALE, `notifications.${type}_title`), body: translate(prefs?.language ?? DEFAULT_LOCALE, `notifications.${type}_body`), preferences: prefs?.notifications ?? DEFAULT_NOTIFICATION_PREFERENCES });

@@ -3,11 +3,13 @@ import { createPortal } from 'react-dom';
 import {
   createGitHubCloneController,
   getSavedGitHubPat,
+  previewGitHubCloneDestination,
   type GitHubCloneController,
   type GitHubCloneState,
 } from '../github-clone';
 import { FolderPickerModal } from './FolderPickerModal';
 import { translate, type SupportedLocale } from '@shared/i18n';
+import { isWebShim } from '@infra/web-oauth-access';
 import type {
   GitHubAuthStatus,
   CloneGitHubRepositoryPayload,
@@ -38,6 +40,7 @@ export interface GitHubCloneModalProps {
   locale: SupportedLocale;
   onClose: () => void;
   onCloneSuccess: (clonedPath: string) => void;
+  onJobAccepted?: (id: string) => void;
   onOpenLocalFolder?: () => void;
   onOpenCreateRepo?: () => void;
   getAuthStatus?: () => Promise<GitHubAuthStatus>;
@@ -62,6 +65,7 @@ export const GitHubCloneModal: React.FC<GitHubCloneModalProps> = ({
   locale,
   onClose,
   onCloneSuccess,
+  onJobAccepted,
   onOpenLocalFolder,
   onOpenCreateRepo,
   getAuthStatus,
@@ -72,6 +76,8 @@ export const GitHubCloneModal: React.FC<GitHubCloneModalProps> = ({
   const [activeTab, setActiveTab] = useState<'browse' | 'manual'>('browse');
   const [repository, setRepository] = useState('');
   const [destinationPath, setDestinationPath] = useState(initialDestinationPath);
+  const web = isWebShim();
+  const destinationPreview = web ? previewGitHubCloneDestination(repository, destinationPath) : undefined;
   const [token, setToken] = useState(() => getSavedGitHubPat(storage));
   const [isSubmitting, setIsSubmitting] = useState(initialIsSubmitting);
   const [authStatus, setAuthStatus] = useState<{
@@ -109,6 +115,8 @@ export const GitHubCloneModal: React.FC<GitHubCloneModalProps> = ({
 
   const onCloneSuccessRef = useRef(onCloneSuccess);
   onCloneSuccessRef.current = onCloneSuccess;
+  const onJobAcceptedRef = useRef(onJobAccepted);
+  onJobAcceptedRef.current = onJobAccepted;
   const getAuthStatusRef = useRef(getAuthStatus);
   getAuthStatusRef.current = getAuthStatus;
   const cloneRepositoryRef = useRef(cloneRepository);
@@ -132,6 +140,7 @@ export const GitHubCloneModal: React.FC<GitHubCloneModalProps> = ({
       onSuccess: (clonedPath) => {
         onCloneSuccessRef.current(clonedPath);
       },
+      onJobAccepted: (id) => onJobAcceptedRef.current?.(id),
       onStateChange: (state: GitHubCloneState) => {
         setIsSubmitting(state.isSubmitting);
         setAuthStatus(state.authStatus);
@@ -762,8 +771,13 @@ export const GitHubCloneModal: React.FC<GitHubCloneModalProps> = ({
                   </button>
                 </div>
                 <span className="github-clone-hint">
-                  {translate(locale, 'projects.github_clone.destination_hint')}
+                  {translate(locale, web ? 'projects.github_clone.web_destination_hint' : 'projects.github_clone.destination_hint')}
                 </span>
+                {destinationPreview && (
+                  <span className="github-clone-destination-preview">
+                    {translate(locale, 'projects.github_clone.destination_preview', { path: destinationPreview })}
+                  </span>
+                )}
               </div>
             </div>
 
@@ -785,7 +799,7 @@ export const GitHubCloneModal: React.FC<GitHubCloneModalProps> = ({
                 {isSubmitting ? (
                   <span className="github-clone-spinner-text">
                     <span className="github-clone-spinner" aria-hidden="true" />
-                    {translate(locale, 'projects.github_clone.cloning')}
+                    {translate(locale, web ? 'projects.github_clone.starting' : 'projects.github_clone.cloning')}
                   </span>
                 ) : (
                   translate(locale, 'projects.github_clone.submit')

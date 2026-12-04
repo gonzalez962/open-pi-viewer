@@ -14,6 +14,7 @@ import { createWebPush, resolveWebPushConfig, type WebPushConfig } from './bridg
 import { addPushNotificationHook } from './bridge/rpc';
 import { isTerminalCommand, handleTerminalIpcCommand, validateTerminalAccess, getTerminalManager } from './terminal';
 import { manageDocker, DockerRequestError, type DockerRunner } from './bridge/docker';
+import { createGithubCloneJobs, isGithubCloneJobCommand, type BackgroundGithubClone } from './bridge/github-clone-jobs';
 
 export type Middleware = (req: IncomingMessage, res: ServerResponse, next: (error?: unknown) => void) => void | Promise<void>;
 export interface MiddlewareApp {
@@ -29,8 +30,14 @@ function hasGithubIssueOrigin(req: IncomingMessage, secureCookie: boolean): bool
   return new URL(source).protocol === protocol;
 }
 
-export function installWebApi(app: MiddlewareApp, server: EventEmitter | null, authConfig: WebAuthConfig, pushConfig: WebPushConfig = resolveWebPushConfig(), options: { dockerRunner?: DockerRunner } = {}) {
+export function installWebApi(app: MiddlewareApp, server: EventEmitter | null, authConfig: WebAuthConfig, pushConfig: WebPushConfig = resolveWebPushConfig(), options: {
+  dockerRunner?: DockerRunner;
+  backgroundGithubClone?: BackgroundGithubClone;
+} = {}) {
   const webAuth = createWebAuth(authConfig);
+  const githubCloneJobs = createGithubCloneJobs(options.backgroundGithubClone);
+  // Auth-disabled installations have a single shared server perimeter, not individual viewers.
+  const sharedCloneJobOwner = Symbol('auth-disabled clone jobs');
   const secureCookie = authConfig.secureCookie ?? (process.env.PI_VIEWER_AUTH_SECURE_COOKIE === 'true');
   const oauthAccess = createOAuthAccess();
   const activeWebAuthSseClients = new Map<string, Set<ServerResponse>>();
@@ -66,6 +73,7 @@ export function installWebApi(app: MiddlewareApp, server: EventEmitter | null, a
   });
 
   server?.once("close", () => {
+    githubCloneJobs.dispose();
     unsubscribePush();
     activeWebAuthSseClients.clear();
     webPush.dispose();
@@ -332,6 +340,23 @@ export function installWebApi(app: MiddlewareApp, server: EventEmitter | null, a
       let githubIssueWrite = false;
       try {
         const { cmd, args } = JSON.parse(body || "{}");
+        if (isGithubCloneJobCommand(cmd)) {
+          res.setHeader('Content-Type', 'application/json');
+          res.setHeader('Cache-Control', 'no-store');
+          const viewerOwner = authEnabled ? (hasLiveViewerSession?.() ? owner : null) : sharedCloneJobOwner;
+          if (!validateSameOrigin(req)) {
+            res.statusCode = 403;
+            res.end(JSON.stringify({ error: 'Origin validation failed: access denied' }));
+          } else if (!viewerOwner) {
+            res.statusCode = 401;
+            res.end(JSON.stringify({ error: 'Unauthorized: Web login session required' }));
+          } else {
+            const result = await handleIpcCommand(cmd, args, { viewerOwner, githubCloneJobs });
+            res.statusCode = 200;
+            res.end(JSON.stringify({ result }));
+          }
+          return;
+        }
         const githubIssueRead = cmd === "get_project_github_issue_detail" || cmd === "list_project_github_issue_comments";
         if (githubIssueRead) {
           res.setHeader("Cache-Control", "no-store");

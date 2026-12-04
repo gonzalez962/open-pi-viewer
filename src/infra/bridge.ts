@@ -3294,6 +3294,28 @@ export async function cloneGitHubRepositoryPi(
   return await invokeFn<CloneGitHubRepositoryResult>('clone_github_repository', { payload });
 }
 
+export type GitHubCloneJob = { id: string; repository: string } & (
+  | { status: 'running' }
+  | { status: 'succeeded'; path: string }
+  | { status: 'failed'; error: string; cleanupIncomplete?: true }
+  | { status: 'cancelled'; cleanupIncomplete?: true }
+);
+
+export function startGitHubCloneJobPi(payload: CloneGitHubRepositoryPayload): Promise<{ id: string }> {
+  if (!isWebShim()) throw new Error('Background GitHub cloning requires the web viewer');
+  return defaultInvoke('start_github_clone_job', { payload });
+}
+
+export function listGitHubCloneJobsPi(): Promise<GitHubCloneJob[]> {
+  if (!isWebShim()) throw new Error('Background GitHub cloning requires the web viewer');
+  return defaultInvoke('list_github_clone_jobs', {});
+}
+
+export function cancelGitHubCloneJobPi(id: string): Promise<{ cancelled: boolean }> {
+  if (!isWebShim()) throw new Error('Background GitHub cloning requires the web viewer');
+  return defaultInvoke('cancel_github_clone_job', { payload: { id } });
+}
+
 /**
  * Create a new GitHub repository and optionally clone it into parentPath.
  * Fixed IPC contract: create_github_repository payload {name, description?, isPrivate?, autoInit?, parentPath?, token?, organization?} -> {repository, path?}.

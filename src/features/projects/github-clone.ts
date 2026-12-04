@@ -1,6 +1,7 @@
 import {
   getGitHubAuthStatusPi,
   cloneGitHubRepositoryPi,
+  startGitHubCloneJobPi,
   listGitHubRepositoriesPi,
   type GitHubAuthStatus,
   type CloneGitHubRepositoryPayload,
@@ -11,6 +12,7 @@ import {
 } from '@infra/bridge';
 
 import { isWebShim } from '@infra/web-oauth-access';
+import type { TranslationKey } from '@shared/i18n';
 import { githubCredentialPi } from '@infra/viewer-storage';
 import { clearSavedGitHubPat, getSavedGitHubPat, saveGitHubPat } from '@infra/github-credentials';
 
@@ -140,11 +142,36 @@ export function normalizeGitHubRepository(rawInput: string): GitHubRepoValidatio
   };
 }
 
+/** Preview the server-side owner/repository layout under the entered base. */
+export function previewGitHubCloneDestination(repository: string, basePath: string): string | undefined {
+  const normalized = normalizeGitHubRepository(repository).normalized;
+  const base = basePath.trim();
+  if (!normalized || !base || base.includes('\0')) return undefined;
+
+  // The server parses the normalized HTTPS identifier, including a case-insensitive .git suffix.
+  const name = new URL(normalized).pathname.slice(1).replace(/\.git$/i, '');
+  const drive = /^[a-z]:[\\/]/i.exec(base);
+  const unc = /^[\\/]{2}([^\\/]+)[\\/]+([^\\/]+)/.exec(base);
+  const windows = Boolean(drive || unc);
+  if (!windows && !base.startsWith('/')) return undefined;
+
+  // Resolve only within the known root; a relative base needs the server's cwd.
+  const separator = windows ? '\\' : '/';
+  const root = unc ? [separator, unc[1], unc[2], ''].join(separator) : (drive ? drive[0].slice(0, 2) : '') + separator;
+  const tail = base.slice(unc?.[0].length ?? drive?.[0].length ?? 1);
+  const parts: string[] = [];
+  for (const segment of tail.split(windows ? /[\\/]+/ : /\/+/)) {
+    if (segment === '..') parts.pop();
+    else if (segment && segment !== '.') parts.push(segment);
+  }
+  return root + [...parts, ...name.split('/')].join(separator);
+}
+
 /**
  * Sanitizes arbitrary backend errors into safe, fixed localized translation keys.
  * Never leaks raw server stderr, credential fragments, or paths into user-facing UI.
  */
-export function sanitizeCloneErrorMessage(err: unknown): string {
+export function sanitizeCloneErrorMessage(err: unknown): TranslationKey {
   if (err && typeof err === 'object') {
     const message = String((err as { message?: unknown }).message || '').toLowerCase();
     if (message.includes('timeout') || message.includes('timed out')) {
@@ -211,6 +238,7 @@ export interface GitHubCloneControllerOptions {
   cloneRepository?: (payload: CloneGitHubRepositoryPayload) => Promise<CloneGitHubRepositoryResult>;
   listRepositories?: (payload?: { token?: string }) => Promise<ListGitHubRepositoriesResult>;
   onSuccess?: (clonedPath: string) => void;
+  onJobAccepted?: (id: string) => void;
   onStateChange?: (state: GitHubCloneState) => void;
 }
 
@@ -490,6 +518,13 @@ export function createGitHubCloneController(
       };
 
       try {
+        if (isWebShim()) {
+          const { id } = await startGitHubCloneJobPi(payload);
+          if (isDisposed) return;
+          updateState({ isSubmitting: false, error: null });
+          options.onJobAccepted?.(id);
+          return;
+        }
         const res = await cloneRepo(payload);
         if (isDisposed) return;
         updateState({
