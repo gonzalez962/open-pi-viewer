@@ -259,8 +259,8 @@ async function readProjectGithubIssue<T extends object>(
   if (!hasLivePrivateIssueSession()) throw new Error(DETAIL_ERROR);
   const stored = await getGithubCliToken(true).catch(() => undefined);
   if (stored) return finish(await read(stored, 'allow'));
-  if (!saved) throw new Error(AUTH_ERROR);
-  if (!parseSavedPrivate || !hasLivePrivateIssueSession()) throw new Error(DETAIL_ERROR);
+  if (!parseSavedPrivate) throw new Error(AUTH_ERROR);
+  if (!hasLivePrivateIssueSession()) throw new Error(DETAIL_ERROR);
   return parseSavedPrivate();
 }
 

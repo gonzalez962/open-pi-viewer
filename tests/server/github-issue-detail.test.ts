@@ -466,6 +466,19 @@ test('S1.1 PAT-D01: a Viewer session reads private detail with a saved PAT and n
   assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
 });
 
+test('S1.1 PAT-D04: a denied saved PAT with no stored gh preserves the detail auth error', async t => {
+  const f = await fixture(t);
+  const before = await f.ipc('get_viewer_storage');
+  f.responses.push(new Response(markdown, { status: 403 }));
+  assert.equal(redactedError(await f.ipc(detailCommand, payload), markdown),
+    'Save a GitHub token or sign in with gh auth login --hostname github.com');
+  assert.equal(f.upstreamCount(), 1);
+  assert.deepEqual(f.authorizations, [`Bearer ${pat}`]);
+  assertStoredGhLookups(f.ghCalls, 1);
+  assertDetailQuery(f.calls[0]!);
+  assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
+});
+
 test('S1.2 detail rejects unexpected client fields', async t => {
   const f = await fixture(t, { storedGh: true });
   const before = await f.ipc('get_viewer_storage');

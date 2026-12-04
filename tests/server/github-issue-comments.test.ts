@@ -369,6 +369,19 @@ test('S1.2 PAT-C01 (C06a): a saved PAT can read a private page without stored gh
   assert.deepEqual(await f.ipc('get_viewer_storage'), before);
 });
 
+test('S1.2 PAT-C04: a denied saved PAT with no stored gh preserves the comments auth error', async t => {
+  const f = await fixture(t);
+  const before = await f.ipc('get_viewer_storage');
+  f.responses.push(new Response(JSON.stringify(privateComments), { status: 403 }));
+  assertResponse(await f.ipc(commentsCommand, payload),
+    { error: 'Save a GitHub token or sign in with gh auth login --hostname github.com' });
+  assert.equal(f.upstreamCount(), 1);
+  assert.deepEqual(f.authorizations, ['Bearer ' + pat]);
+  assert.deepEqual(f.ghCalls, [storedGhLookup]);
+  assertCommentsQuery(f.calls[0]!, null);
+  assert.deepEqual(await f.ipc('get_viewer_storage'), before);
+});
+
 test('S3.2 PAT-C02 (C06b): ambient credentials alone cannot read a private page', async t => {
   const f = await fixture(t, { savedPat: false, ambientTokens: true });
   const before = await f.ipc('get_viewer_storage');
