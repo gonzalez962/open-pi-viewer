@@ -4,25 +4,29 @@ import os from 'node:os';
 import path from 'node:path';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { CloneGithubRepositoryArgs, CloneGithubRepositoryResult } from '@server/bridge/github';
+import { createGithubCloneJobs, type GithubCloneJobs } from '@server/bridge/github-clone-jobs';
 import { handleIpcCommand, type WebIpcContext } from '@server/web-ipc-bridge';
 
 // Exercise the job lifecycle through the public IPC commands, not the registry.
-function cloneFixture(viewerOwner: string) {
+function cloneFixture(viewerOwner: string, shared?: { jobs: GithubCloneJobs; execute: Map<string, () => Promise<CloneGithubRepositoryResult>> }) {
   const payload = { repository: 'alice/tools', parentPath: os.tmpdir(), token: 'synthetic-clone-input' };
   const destination = path.join(payload.parentPath, 'alice', 'tools');
   let resolve!: (result: CloneGithubRepositoryResult) => void;
   let reject!: (error: Error) => void;
   const clone = new Promise<CloneGithubRepositoryResult>((res, rej) => { resolve = res; reject = rej; });
   const calls: Array<{ args: CloneGithubRepositoryArgs; signal: AbortSignal }> = [];
-  const context: WebIpcContext & {
-    viewerOwner: string;
-    backgroundGithubClone: (args: CloneGithubRepositoryArgs, options: { signal: AbortSignal }) => Promise<CloneGithubRepositoryResult>;
-  } = {
+  const execute = () => clone;
+  // The limits test shares a registry and dispatches fixture executors by synthetic input.
+  if (shared) {
+    payload.token = viewerOwner;
+    shared.execute.set(payload.token, execute);
+  }
+  const context: WebIpcContext = {
     viewerOwner,
-    backgroundGithubClone: (args, { signal }) => {
+    githubCloneJobs: shared?.jobs ?? createGithubCloneJobs((args, { signal }) => {
       calls.push({ args, signal });
-      return clone;
-    },
+      return execute();
+    }),
   };
   const list = () => handleIpcCommand('list_github_clone_jobs', {}, { ...context });
   return {
@@ -40,7 +44,7 @@ function cloneFixture(viewerOwner: string) {
     },
     cancel: (id: string) => handleIpcCommand('cancel_github_clone_job', { payload: { id } }, context),
     succeed: () => resolve({ path: destination }),
-    fail: () => reject(new Error(`unrecognized fake clone output: ${payload.token}`)),
+    fail: (message = `unrecognized fake clone output: ${payload.token}`) => reject(new Error(message)),
   };
 }
 
@@ -82,6 +86,8 @@ test('S2.2 cancellation that wins cannot be overwritten by a later clone success
   assert.equal(job.calls[0].signal.aborted, false);
   assert.deepEqual(await job.cancel(id), { cancelled: true });
   assert.equal(job.calls[0].signal.aborted, true);
+  assert.deepEqual(await job.list(), [{ id, repository: job.payload.repository, status: 'running' }]);
+  assert.deepEqual(await job.cancel(id), { cancelled: false });
 
   job.succeed(); // The fake deliberately resolves normally despite the abort.
   await nextTurn();
@@ -90,4 +96,68 @@ test('S2.2 cancellation that wins cannot be overwritten by a later clone success
   assert.deepEqual(await job.cancel(id), { cancelled: false });
   assert.deepEqual(await job.list(), [cancelled]);
   assert.equal(job.calls.length, 1);
+});
+
+test('S2.2 cancellation reports incomplete cleanup only after the executor settles', async (t) => {
+  const job = cloneFixture('viewer-cleanup');
+  t.after(job.succeed);
+  const id = await job.start();
+  await nextTurn();
+  assert.deepEqual(await job.cancel(id), { cancelled: true });
+  assert.deepEqual(await job.list(), [{ id, repository: job.payload.repository, status: 'running' }]);
+  job.fail('Clone cancelled; cleanup incomplete');
+  await nextTurn();
+  assert.deepEqual(await job.list(), [{ id, repository: job.payload.repository, status: 'cancelled', cleanupIncomplete: true }]);
+});
+
+test('S2.1 admission bounds each viewer and the server without displacing or starting jobs', async (t) => {
+  const execute = new Map<string, () => Promise<CloneGithubRepositoryResult>>();
+  const calls: string[] = [];
+  const jobs = createGithubCloneJobs((args) => {
+    calls.push(args.token!);
+    return execute.get(args.token!)!();
+  });
+  const shared = { jobs, execute };
+  const first = cloneFixture('viewer-limit-first', shared);
+  const second = cloneFixture('viewer-limit-second', shared);
+  const third = cloneFixture('viewer-limit-third', shared);
+  t.after(() => { first.succeed(); second.succeed(); third.succeed(); });
+  const firstId = await first.start();
+  const secondId = await first.start();
+  await assert.rejects(first.start(), { message: 'Too many active GitHub clone jobs for this viewer' });
+  await second.start();
+  await second.start();
+  await assert.rejects(third.start(), { message: 'Too many active GitHub clone jobs' });
+  await nextTurn();
+  assert.deepEqual(await first.list(), [firstId, secondId].map(id => ({ id, repository: first.payload.repository, status: 'running' })));
+  assert.deepEqual(await third.list(), []);
+  assert.deepEqual(calls, [first.payload.token, first.payload.token, second.payload.token, second.payload.token]);
+
+  // An abort request does not free a worker until the executor settles.
+  assert.deepEqual(await first.cancel(firstId), { cancelled: true });
+  await assert.rejects(third.start(), { message: 'Too many active GitHub clone jobs' });
+  first.succeed();
+  await nextTurn();
+  await third.start();
+});
+
+test('S2.1 bounded history evicts the oldest terminal entry, never a running job', async (t) => {
+  // Share two viewers on one registry; keep one result pending while filling history.
+  const execute = new Map<string, () => Promise<CloneGithubRepositoryResult>>();
+  const jobs = createGithubCloneJobs((args) => execute.get(args.token!)!());
+  const shared = { jobs, execute };
+  const active = cloneFixture('viewer-history-active', shared);
+  const history = cloneFixture('viewer-history-terminal', shared);
+  t.after(active.succeed);
+  const activeId = await active.start();
+  history.succeed();
+  const terminalIds: string[] = [];
+  for (let i = 0; i < 100; i++) {
+    terminalIds.push(await history.start());
+    await nextTurn();
+  }
+  assert.deepEqual(await active.list(), [{ id: activeId, repository: active.payload.repository, status: 'running' }]);
+  assert.deepEqual(await history.list(), terminalIds.slice(1).map(id => ({
+    id, repository: history.payload.repository, status: 'succeeded', path: history.destination,
+  })));
 });

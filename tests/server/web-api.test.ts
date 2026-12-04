@@ -156,7 +156,7 @@ test('home download web middleware enforces auth and origin and streams large ex
 });
 
 // Run the real Viewer authentication and IPC middleware with in-process requests.
-function cloneJobWebApi() {
+function cloneJobWebApi(enabled = true) {
   const key = 'fixture-viewer-key';
   const layers: { route?: string; handler: Middleware }[] = [];
   const app = { use(route: string | Middleware, handler?: Middleware) {
@@ -171,12 +171,12 @@ function cloneJobWebApi() {
       });
     },
   };
-  installWebApi(app, server, { enabled: true, key, secureCookie: false }, { available: false }, options);
+  installWebApi(app, server, { enabled, key: enabled ? key : undefined, secureCookie: false }, { available: false }, options);
 
-  function post(url: string, body: unknown, cookie?: string) {
+  function post(url: string, body: unknown, cookie?: string, origin = 'http://viewer.test') {
     const req = Object.assign(Readable.from([JSON.stringify(body)]), {
       url, method: 'POST', socket: { remoteAddress: '127.0.0.1' },
-      headers: { host: 'viewer.test', origin: 'http://viewer.test', 'content-type': 'application/json', cookie },
+      headers: { host: 'viewer.test', origin, 'content-type': 'application/json', cookie },
     });
     return new Promise<{ status: number; body: any; cookie?: string }>((resolve, reject) => {
       const headers = new Map<string, string>();
@@ -210,7 +210,7 @@ function cloneJobWebApi() {
       assert.ok(response.cookie);
       return response.cookie;
     },
-    ipc(cookie: string, cmd: string, args = {}) { return post('/api/ipc', { cmd, args }, cookie); },
+    ipc(cookie: string | undefined, cmd: string, args = {}, origin?: string) { return post('/api/ipc', { cmd, args }, cookie, origin); },
   };
 }
 
@@ -251,4 +251,22 @@ test('S2.2 clone job lists and cancellation are scoped to each authenticated Vie
   await nextTurn();
   expectReply(await list(firstViewer), [{ ...first, status: 'cancelled' }]);
   expectReply(await list(secondViewer), [second]);
+});
+
+test('S2.2 auth-disabled clone jobs use the same-origin server perimeter and need no login', async (t) => {
+  const api = cloneJobWebApi(false);
+  t.after(api.close);
+  const payload = { repository: 'acme/tools', parentPath: os.tmpdir() };
+  const rejected = await api.ipc(undefined, 'start_github_clone_job', { payload }, 'http://another.test');
+  assert.equal(rejected.status, 403);
+  assert.deepEqual(rejected.body, { error: 'Origin validation failed: access denied' });
+  assert.equal(api.running.size, 0);
+  const accepted = await api.ipc(undefined, 'start_github_clone_job', { payload });
+  assert.equal(accepted.status, 200);
+  const id = accepted.body?.result?.id;
+  assert.ok(typeof id === 'string' && id.length > 0, 'same-origin start must return a job ID without login');
+  assert.deepEqual(accepted.body, { result: { id } });
+  const reloaded = await api.ipc(undefined, 'list_github_clone_jobs');
+  assert.equal(reloaded.status, 200);
+  assert.deepEqual(reloaded.body, { result: [{ id, repository: payload.repository, status: 'running' }] });
 });
