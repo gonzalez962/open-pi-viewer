@@ -1848,6 +1848,34 @@ test('prompt-controls-utils: calculateContextMetrics calculates metrics with tok
   assert.strictEqual(metricsExplicitLow.isHighContext, false);
 });
 
+test('PromptControls: the context percent uses the same window as the displayed token counts', () => {
+  const model: ModelInfo = {
+    id: 'large-context',
+    provider: 'openai',
+    name: 'Large Context',
+    contextWindow: 1_050_000,
+  };
+  const html = renderToStaticMarkup(
+    React.createElement(PromptControls, {
+      modelInfo: model,
+      availableModels: [model],
+      isChangingModel: false,
+      thinkingLevel: null,
+      availableThinkingLevels: [],
+      sessionStats: {
+        contextUsage: { tokens: 35_000, contextWindow: 128_000, percent: 27.34 },
+      },
+      isConnected: true,
+      isBusy: false,
+      onSelectModel: async () => {},
+      onSelectThinkingLevel: async () => {},
+      t: (k: string) => k,
+    })
+  );
+  assert.match(html, /stats-tokens">35k<.*stats-limit">1\.05M<.*stats-percent">\(3\.33%\)/);
+  assert.match(html, /context-mini-fill" style="width:3\.33%"/);
+});
+
 test('PromptControls: stats-btn includes context-pulse-red when context is >= 70% and omits it when < 70%', () => {
   const model: ModelInfo = {
     id: 'gpt-4o',
