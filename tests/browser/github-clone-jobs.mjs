@@ -142,6 +142,14 @@ test('S3.1: web modal previews the owner/repository path below the base', () => 
   const input = modal.getByRole('textbox', { name: 'Repository', exact: true });
   await input.fill('https://github.com/other/tools.git');
   await expectVisible(modal.getByText(`${base}/other/tools`, { exact: false }), 'preview should use the entered GitHub owner and strip .git');
+  const directory = modal.getByRole('textbox', { name: 'Destination directory', exact: true });
+  await directory.fill('/workspace/public/../clones');
+  await expectVisible(modal.getByText('/workspace/clones/other/tools', { exact: false }), 'preview should resolve POSIX parent segments');
+  await directory.fill(String.raw`C:\workspace\public\..\clones`);
+  await expectVisible(modal.getByText(String.raw`C:\workspace\clones\other\tools`, { exact: false }), 'preview should resolve Windows parent segments');
+  await directory.fill('public/../clones');
+  assert.equal(await modal.getByText(/Final destination:/).count(), 0, 'relative base depends on the server working directory');
+  await directory.fill(base);
   await input.fill('invalid');
   assert.equal(await modal.getByText(`${base}/other/tools`, { exact: false }).count(), 0);
   assert.deepEqual(calls.filter(call => [start, cancel, nativeClone].includes(call.command)), []);

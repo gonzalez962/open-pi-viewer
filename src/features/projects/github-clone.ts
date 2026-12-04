@@ -150,11 +150,21 @@ export function previewGitHubCloneDestination(repository: string, basePath: stri
 
   // The server parses the normalized HTTPS identifier, including a case-insensitive .git suffix.
   const name = new URL(normalized).pathname.slice(1).replace(/\.git$/i, '');
-  const windows = /^[a-z]:[\\/]|^\\\\/i.test(base);
-  if (windows) {
-    return `${base.replace(/\//g, '\\').replace(/\\+$/, '')}\\${name.replace('/', '\\')}`;
+  const drive = /^[a-z]:[\\/]/i.exec(base);
+  const unc = /^[\\/]{2}([^\\/]+)[\\/]+([^\\/]+)/.exec(base);
+  const windows = Boolean(drive || unc);
+  if (!windows && !base.startsWith('/')) return undefined;
+
+  // Resolve only within the known root; a relative base needs the server's cwd.
+  const separator = windows ? '\\' : '/';
+  const root = unc ? [separator, unc[1], unc[2], ''].join(separator) : (drive ? drive[0].slice(0, 2) : '') + separator;
+  const tail = base.slice(unc?.[0].length ?? drive?.[0].length ?? 1);
+  const parts: string[] = [];
+  for (const segment of tail.split(windows ? /[\\/]+/ : /\/+/)) {
+    if (segment === '..') parts.pop();
+    else if (segment && segment !== '.') parts.push(segment);
   }
-  return `${base.replace(/\/+$/, '')}/${name}`;
+  return root + [...parts, ...name.split('/')].join(separator);
 }
 
 /**

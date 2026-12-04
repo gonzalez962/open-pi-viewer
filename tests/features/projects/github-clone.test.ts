@@ -11,6 +11,7 @@ import {
 } from '@infra/bridge';
 import {
   normalizeGitHubRepository,
+  previewGitHubCloneDestination,
   createGitHubCloneController,
   getSavedGitHubPat,
   saveGitHubPat,
@@ -356,6 +357,28 @@ test('github-clone: normalizeGitHubRepository rejects invalid owner formats and 
   // Owner maximum length is 39 characters
   assert.strictEqual(normalizeGitHubRepository(`${'a'.repeat(40)}/repo`).valid, false);
   assert.strictEqual(normalizeGitHubRepository(`${'a'.repeat(39)}/repo`).valid, true);
+});
+
+test('S3.1: clone preview resolves POSIX bases without walking above root', () => {
+  assert.strictEqual(previewGitHubCloneDestination('acme/tools', '/workspace//public/../clones/./'), '/workspace/clones/acme/tools');
+  assert.strictEqual(previewGitHubCloneDestination('acme/tools', '/../../'), '/acme/tools');
+  assert.strictEqual(previewGitHubCloneDestination('acme/tools', String.raw`/workspace/with\backslash`), String.raw`/workspace/with\backslash/acme/tools`);
+});
+
+test('S3.1: clone preview resolves Windows absolute drive paths without losing the drive', () => {
+  assert.strictEqual(previewGitHubCloneDestination('acme/tools', String.raw`C:\workspace\public\..\clones\.`), String.raw`C:\workspace\clones\acme\tools`);
+  assert.strictEqual(previewGitHubCloneDestination('acme/tools', String.raw`D:/../public\..`), String.raw`D:\acme\tools`);
+});
+
+test('S3.1: clone preview resolves Windows UNC paths without walking above the share', () => {
+  assert.strictEqual(previewGitHubCloneDestination('acme/tools', String.raw`\\server\share\public\..\..\clones`), String.raw`\\server\share\clones\acme\tools`);
+  assert.strictEqual(previewGitHubCloneDestination('acme/tools', String.raw`\\server\share`), String.raw`\\server\share\acme\tools`);
+});
+
+test('S3.1: clone preview does not invent a destination for bases that depend on server CWD', () => {
+  for (const base of ['clones', 'public/../clones', String.raw`C:public\..\clones`, String.raw`\clones`]) {
+    assert.strictEqual(previewGitHubCloneDestination('acme/tools', base), undefined, base);
+  }
 });
 
 // 3. Controller behavior tests
