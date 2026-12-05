@@ -189,8 +189,8 @@ test('S3.1: acceptance lets the modal close; only completion registers one proje
   const listCalls = calls.filter(call => call.command === list).length;
   const projectSaves = () => calls.filter(call => call.command === 'update_viewer_storage_key' && call.args.payload.key === 'projects').length;
   assert.equal(projectSaves(), 1);
-  await closeActivity(page).click();
-  await indicator(page).waitFor({ state: 'hidden' });
+  await page.keyboard.press('Escape'); // Leave the completed job unacknowledged for reload recovery.
+  await activity(page).waitFor({ state: 'hidden' });
   await page.reload();
   await indicator(page).click();
   await expectVisible(jobState(page, /^(succeeded|completed|success)$/i), 'reload should recover the completed job');
@@ -258,4 +258,25 @@ test('a clone that fails before the first running poll toasts once with the moda
   await closeActivity(page).click();
   await indicator(page).waitFor({ state: 'hidden' });
   assert.equal(await project(page, 'tools').count(), 0);
+}));
+
+test('Close keeps finished clone activity dismissed after a reload', () => withViewer(async ({ page, jobs }) => {
+  jobs.push({ id: 'dismissed-job', repository, status: 'failed' });
+  await indicator(page).click();
+  await expectVisible(jobRow(page, repository), 'the finished job is visible before Close');
+  await closeActivity(page).click();
+  await indicator(page).waitFor({ state: 'hidden' });
+
+  const isListResponse = response => response.url() === `${origin}/api/ipc`
+    && response.request().method() === 'POST' && response.request().postDataJSON().cmd === list;
+  const listed = page.waitForResponse(isListResponse);
+  await page.reload();
+  assert.deepEqual(await (await listed).json(), { result: jobs }, 'the server still returns the dismissed job');
+  await page.waitForResponse(isListResponse); // The first poll had time to update the UI.
+  assert.equal(await indicator(page).count(), 0, 'Close keeps the icon hidden after reload');
+
+  jobs.push({ id: 'new-job', repository: 'acme/new-repo', status: 'running' });
+  await indicator(page).click();
+  await expectVisible(jobRow(page, 'acme/new-repo'), 'a new running clone brings the icon back');
+  assert.equal(await jobRow(page, repository).count(), 0, 'older dismissed activity stays hidden');
 }));
