@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { replaceStagedFileSync } from './atomic-file';
 import path from 'node:path';
 import { broadcastSse } from './bridge/sse';
+import { isSameRemovalPath, reconcileProjectsRegistry, validateProjectsRegistry } from '../src/features/projects/projects';
 
 export interface OpenPiViewerStorageData {
   version: number;
@@ -60,6 +61,10 @@ export function sanitizeStorageForClient(data: OpenPiViewerStorageData): OpenPiV
  * If file does not exist, returns safe defaults.
  */
 export function loadViewerStorage(): OpenPiViewerStorageData {
+  return readViewerStorage(true);
+}
+
+function readViewerStorage(persistCleanup: boolean): OpenPiViewerStorageData {
   const filePath = resolveStorageFilePath();
   if (!fs.existsSync(filePath)) {
     return { ...DEFAULT_STORAGE_DATA };
@@ -73,21 +78,71 @@ export function loadViewerStorage(): OpenPiViewerStorageData {
     }
     const original = { ...DEFAULT_STORAGE_DATA, ...parsed, version: typeof parsed.version === 'number' ? parsed.version : 1 };
     const cleaned = sanitizeVoiceKeys(original);
-    if (cleaned !== original) fs.writeFileSync(filePath, JSON.stringify(cleaned, null, 2), 'utf8');
+    if (persistCleanup && cleaned !== original) fs.writeFileSync(filePath, JSON.stringify(cleaned, null, 2), 'utf8');
     return cleaned;
   } catch (error) {
     throw new Error('Unable to load or clean viewer storage');
   }
 }
 
+function reconcileProjectWrite(current: unknown, incoming: unknown): unknown {
+  const hasHistory = (value: unknown) => value !== null && typeof value === 'object' && Object.prototype.hasOwnProperty.call(value, 'removals');
+  // Leave legacy writes (including null resets) and unrelated keys unchanged.
+  if (!hasHistory(current) && !hasHistory(incoming)) return incoming;
+
+  const persisted = validateProjectsRegistry(current ?? { projects: [], activeProjectId: null });
+  const proposed = validateProjectsRegistry(incoming === null ? { projects: [], activeProjectId: null } : incoming);
+  if (!persisted.valid || !proposed.valid) throw new Error('Invalid projects registry with removal history');
+
+  const seen = new Map<string, string>();
+  for (const registry of [persisted.registry, proposed.registry]) {
+    const ids = new Set<string>();
+    const paths: string[] = [];
+    for (const { id, path } of registry.projects) {
+      if (ids.has(id)) throw new Error('Duplicate project ID in projects registry');
+      if (paths.some((previous) => isSameRemovalPath(previous, path))) throw new Error('Duplicate project path in projects registry');
+      paths.push(path);
+      ids.add(id);
+      const previous = seen.get(id);
+      if (previous && !isSameRemovalPath(previous, path)) throw new Error('Conflicting project paths for the same ID');
+      seen.set(id, path);
+    }
+    for (const { id, path } of registry.removals ?? []) {
+      const previous = seen.get(id);
+      if (previous && !isSameRemovalPath(previous, path)) throw new Error('Conflicting project paths for the same ID');
+      if (ids.has(id)) throw new Error('Project is both registered and removed');
+      seen.set(id, path);
+    }
+  }
+
+  // A stale client cannot delete an entry merely by omitting it. In this mode
+  // only an explicit removal marker invalidates the persisted entry.
+  const merged = reconcileProjectsRegistry(
+    { ...persisted.registry, activeProjectId: null }, proposed.registry, () => true,
+  );
+  for (const project of persisted.registry.projects) {
+    if (merged.projects.some((other) => other.id !== project.id && isSameRemovalPath(other.path, project.path)) &&
+        !merged.removals?.some(({ id }) => id === project.id)) {
+      throw new Error('Conflicting registrations for the same project path');
+    }
+  }
+  return merged;
+}
+
 /**
  * Saves viewer storage data atomically using a temporary file and rename.
  */
 export function saveViewerStorage(data: Partial<OpenPiViewerStorageData>): OpenPiViewerStorageData {
-  const current = loadViewerStorage();
+  const savesProjects = Object.prototype.hasOwnProperty.call(data, 'projects');
+  // Defer cleanup to the atomic write so a rejected project patch leaves the file untouched.
+  const current = savesProjects ? readViewerStorage(false) : loadViewerStorage();
+  const projectPatch = savesProjects
+    ? { projects: reconcileProjectWrite(current.projects, data.projects) as OpenPiViewerStorageData['projects'] }
+    : {};
   const updated: OpenPiViewerStorageData = sanitizeVoiceKeys({
     ...current,
     ...data,
+    ...projectPatch,
     // Preserve existing voiceCredentials unless explicitly overridden by internal storage calls
     voiceCredentials: data.voiceCredentials !== undefined ? data.voiceCredentials : current.voiceCredentials,
     version: 1,
@@ -129,9 +184,5 @@ export function updateViewerStorageKey(
   key: keyof OpenPiViewerStorageData,
   value: unknown
 ): OpenPiViewerStorageData {
-  const current = loadViewerStorage();
-  return saveViewerStorage({
-    ...current,
-    [key]: value,
-  });
+  return saveViewerStorage({ [key]: value });
 }
