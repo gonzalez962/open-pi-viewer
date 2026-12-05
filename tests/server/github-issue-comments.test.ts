@@ -356,20 +356,54 @@ test('S1.1 C05: matched PRIVATE pages require a stored-only gh grant and are not
   assert.deepEqual(await f.ipc('get_viewer_storage'), before);
 });
 
-for (const [id, savedPat, authorization, overrides] of [
-  ['C06a', true, 'Bearer ' + pat, []], ['C06b', false, 'Bearer synthetic-ambient-GH_TOKEN', [githubTokenOverrides]],
-] as const) {
-  test('S1.1 ' + id + ': without stored gh, a private page is withheld even if the first credential can read it', async t => {
-    const f = await fixture(t, { savedPat, ambientTokens: true });
-    const before = await f.ipc('get_viewer_storage');
-    f.responses.push(githubPage(privateComments, lastPage, 'PRIVATE'));
-    const response = await f.ipc(commentsCommand, payload);
-    assertResponse(response, { error: 'Save a GitHub token or sign in with gh auth login --hostname github.com' });
-    assert.deepEqual(f.authorizations, [authorization]);
-    assert.deepEqual(f.ghCalls, [...overrides.map(override => ({ ...storedGhLookup, overrides: override })), storedGhLookup]);
-    assert.deepEqual(await f.ipc('get_viewer_storage'), before);
-  });
-}
+test('S1.2 PAT-C01 (C06a): a saved PAT can read a private page without stored gh', async t => {
+  const f = await fixture(t, { ambientTokens: true });
+  const before = await f.ipc('get_viewer_storage');
+  const cursor = 'older-page';
+  f.responses.push(githubPage(privateComments, lastPage, 'PRIVATE'));
+  assertResponse(await f.ipc(commentsCommand, { ...payload, before: cursor }),
+    { result: { number, comments: privateComments, pageInfo: lastPage } });
+  assert.deepEqual(f.authorizations, ['Bearer ' + pat]);
+  assert.deepEqual(f.ghCalls, [storedGhLookup]);
+  f.calls.forEach(call => assertCommentsQuery(call, cursor));
+  assert.deepEqual(await f.ipc('get_viewer_storage'), before);
+});
+
+test('S1.2 PAT-C04: a denied saved PAT with no stored gh preserves the comments auth error', async t => {
+  const f = await fixture(t);
+  const before = await f.ipc('get_viewer_storage');
+  f.responses.push(new Response(JSON.stringify(privateComments), { status: 403 }));
+  assertResponse(await f.ipc(commentsCommand, payload),
+    { error: 'Save a GitHub token or sign in with gh auth login --hostname github.com' });
+  assert.equal(f.upstreamCount(), 1);
+  assert.deepEqual(f.authorizations, ['Bearer ' + pat]);
+  assert.deepEqual(f.ghCalls, [storedGhLookup]);
+  assertCommentsQuery(f.calls[0]!, null);
+  assert.deepEqual(await f.ipc('get_viewer_storage'), before);
+});
+
+test('S3.2 PAT-C02 (C06b): ambient credentials alone cannot read a private page', async t => {
+  const f = await fixture(t, { savedPat: false, ambientTokens: true });
+  const before = await f.ipc('get_viewer_storage');
+  f.responses.push(githubPage(privateComments, lastPage, 'PRIVATE'));
+  assertResponse(await f.ipc(commentsCommand, payload),
+    { error: 'Save a GitHub token or sign in with gh auth login --hostname github.com' });
+  assert.deepEqual(f.authorizations, ['Bearer synthetic-ambient-GH_TOKEN']);
+  assert.deepEqual(f.ghCalls, [{ ...storedGhLookup, overrides: githubTokenOverrides }, storedGhLookup]);
+  assertCommentsQuery(f.calls[0]!, null);
+  assert.deepEqual(await f.ipc('get_viewer_storage'), before);
+});
+
+test('S3.1 PAT-C03: a stored gh denial never retries a private comment page with the saved PAT', async t => {
+  const f = await fixture(t, { storedGh: true, ambientTokens: true });
+  const before = await f.ipc('get_viewer_storage');
+  f.responses.push(githubPage(privateComments, lastPage, 'PRIVATE'), new Response(null, { status: 403 }));
+  assertResponse(await f.ipc(commentsCommand, payload), { error: readError });
+  assert.deepEqual(f.authorizations, ['Bearer ' + pat, 'Bearer ' + cliToken]);
+  assert.deepEqual(f.ghCalls, [storedGhLookup]);
+  f.calls.forEach(call => assertCommentsQuery(call, null));
+  assert.deepEqual(await f.ipc('get_viewer_storage'), before);
+});
 
 test('S1.1 C07: same-origin external HTTPS perimeter allows stored gh, but missing, foreign or wrong-scheme origins do not', async t => {
   const f = await fixture(t, { authEnabled: false, secureCookie: true, storedGh: true });

@@ -279,17 +279,21 @@ test('External perimeter S1.2 denies missing, foreign or wrong-scheme origin bef
   }
 });
 
-test('External perimeter S1.2 refuses capabilities and writes without a stored gh identity', async t => {
+test('S2.1 PAT-W01: same-origin perimeter can resolve capabilities and close with the saved PAT', async t => {
   const f = await fixture(t, { authEnabled: false, ambientTokens: true });
   const before = await f.ipc('get_viewer_storage');
-  const replies = [await f.ipc(capabilities, payload), await f.ipc(mutate, close)];
-  assert.equal(f.upstreamCount(), 0);
-  assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
-  for (const reply of replies) {
-    assertError(reply, 200, errors.login);
-    assert.equal(reply.cacheControl, 'no-store');
-  }
+  f.responses.push(target(), target(), { data: { closeIssue: { issue: { ...issue, state: 'CLOSED' } } } });
+  const capabilityReply = await f.ipc(capabilities, payload);
+  const closeReply = await f.ipc(mutate, close);
+  assertResult(capabilityReply, allowed);
+  assertResult(closeReply, { operation: 'close', ...issueResult });
+  for (const reply of [capabilityReply, closeReply]) assert.equal(reply.cacheControl, 'no-store');
+  assert.deepEqual(f.authorizations, Array(3).fill(`Bearer ${pat}`));
   assert.deepEqual(f.ghCalls, [storedAuth, storedAuth]);
+  assertTargetQuery(f.calls[0]!);
+  assertTargetQuery(f.calls[1]!);
+  assertMutation(f.calls[2]!, 'closeIssue', { issueId });
+  assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
 });
 
 test('External perimeter S1.3 does not authorize terminal IPC on a non-loopback host', async t => {
@@ -369,14 +373,35 @@ test('S1.2a capabilities use stored gh, the project origin and explicit permissi
   assertNoMutation(f);
 });
 
-test('S1.2b missing stored gh never falls back to saved PAT or ambient credentials', async t => {
-  const f = await fixture(t, { ambientTokens: true });
+test('S3.2 PAT-W02: ambient credentials alone never enable capabilities or writes', async t => {
+  const f = await fixture(t, { savedPat: false, ambientTokens: true });
   const before = await f.ipc('get_viewer_storage');
   const replies = [await f.ipc(capabilities, payload), await f.ipc(mutate, close)];
   assert.equal(f.upstreamCount(), 0);
+  assertNoMutation(f);
   assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
-  for (const reply of replies) assertError(reply, 200, errors.login);
+  for (const reply of replies) {
+    assertError(reply, 200, errors.login);
+    assert.equal(reply.cacheControl, 'no-store');
+  }
   assert.deepEqual(f.ghCalls, [storedAuth, storedAuth]);
+});
+
+test('S2.1 PAT-W03: a saved PAT resolves repository and issue capabilities without stored gh', async t => {
+  const f = await fixture(t, { ambientTokens: true });
+  const before = await f.ipc('get_viewer_storage');
+  f.responses.push(target({ issue: undefined }), target());
+  const repository = await f.ipc(capabilities, { projectId: payload.projectId });
+  const selected = await f.ipc(capabilities, payload);
+  assertResult(repository, { ...none, canCreate: true });
+  assertResult(selected, allowed);
+  for (const reply of [repository, selected]) assert.equal(reply.cacheControl, 'no-store');
+  assert.deepEqual(f.authorizations, Array(2).fill(`Bearer ${pat}`));
+  assert.deepEqual(f.ghCalls, [storedAuth, storedAuth]);
+  assertTargetQuery(f.calls[0]!, false);
+  assertTargetQuery(f.calls[1]!);
+  assertNoMutation(f);
+  assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
 });
 
 test('S1.2c rejects client authority overrides, unknown actions and malformed fields before GitHub', async t => {
@@ -421,28 +446,38 @@ test('S1.2d unknown projects, non-GitHub origins and mismatched upstream resourc
   f.calls.forEach(call => assertTargetQuery(call));
 });
 
-test('S1.2e permission denial gates every action before mutation', async t => {
-  const f = await fixture(t, { storedGh: true });
-  const before = await f.ipc('get_viewer_storage');
-  const cases = [
-    [{ projectId: payload.projectId, operation: 'create', title: 'New', body: '' }, target({ hasIssuesEnabled: false, issue: undefined })],
-    [{ projectId: payload.projectId, operation: 'create', title: 'New', body: '' }, target({ isArchived: true, issue: undefined })],
-    [{ ...payload, operation: 'comment', body: 'Comment' }, target({}, { locked: true })],
-    [{ ...payload, operation: 'edit', title: 'Edited', body: '' }, target({}, { viewerCanUpdate: false })],
-    [close, target({}, { viewerCanClose: false })],
-    [{ ...payload, operation: 'reopen' }, target({}, { state: 'CLOSED', viewerCanReopen: false })],
-  ] as const;
-  const replies = [];
-  for (const [input, upstream] of cases) {
-    f.responses.push(upstream);
-    replies.push(await f.ipc(mutate, input));
-  }
-  assertNoMutation(f);
-  assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
-  for (const reply of replies) assertError(reply, 200, errors.denied);
-  assert.equal(f.upstreamCount(), cases.length);
-  f.calls.forEach((call, i) => assertTargetQuery(call, i >= 2));
-});
+for (const [scenario, storedGh] of [
+  ['S1.2e permission denial gates every action with stored gh', true],
+  ['S2.1 PAT-W04: existing permission checks deny disallowed PAT mutations', false],
+] as const) {
+  test(scenario, async t => {
+    const f = await fixture(t, { storedGh, ambientTokens: true });
+    const before = await f.ipc('get_viewer_storage');
+    const cases = [
+      [{ projectId: payload.projectId, operation: 'create', title: 'New', body: '' }, target({ hasIssuesEnabled: false, issue: undefined })],
+      [{ projectId: payload.projectId, operation: 'create', title: 'New', body: '' }, target({ isArchived: true, issue: undefined })],
+      [{ ...payload, operation: 'comment', body: 'Comment' }, target({}, { locked: true })],
+      [{ ...payload, operation: 'edit', title: 'Edited', body: '' }, target({}, { viewerCanUpdate: false })],
+      [close, target({}, { viewerCanClose: false })],
+      [{ ...payload, operation: 'reopen' }, target({}, { state: 'CLOSED', viewerCanReopen: false })],
+    ] as const;
+    const replies = [];
+    for (const [input, upstream] of cases) {
+      f.responses.push(upstream);
+      replies.push(await f.ipc(mutate, input));
+    }
+    assertNoMutation(f);
+    assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
+    for (const reply of replies) {
+      assertError(reply, 200, errors.denied);
+      assert.equal(reply.cacheControl, 'no-store');
+    }
+    assert.deepEqual(f.authorizations, Array(cases.length).fill(`Bearer ${storedGh ? cliToken : pat}`));
+    assert.deepEqual(f.ghCalls, Array(cases.length).fill(storedAuth));
+    assert.equal(f.upstreamCount(), cases.length);
+    f.calls.forEach((call, i) => assertTargetQuery(call, i >= 2));
+  });
+}
 
 test('S1.2f upstream mutation denial is sanitized and is never retried', async t => {
   const f = await fixture(t, { storedGh: true, ambientTokens: true });
@@ -460,6 +495,22 @@ test('S1.2f upstream mutation denial is sanitized and is never retried', async t
   }
 });
 
+test('S3.1 PAT-W05: stored gh target denial does not fall back to the saved PAT', async t => {
+  const f = await fixture(t, { storedGh: true, ambientTokens: true });
+  const before = await f.ipc('get_viewer_storage');
+  f.responses.push(new Response(null, { status: 403 }), new Response(null, { status: 403 }));
+  for (const [command, input] of [[capabilities, payload], [mutate, close]] as const) {
+    const reply = await f.ipc(command, input);
+    assertError(reply, 200, errors.target);
+    assert.equal(reply.cacheControl, 'no-store');
+  }
+  assert.deepEqual(f.authorizations, Array(2).fill(`Bearer ${cliToken}`));
+  assert.deepEqual(f.ghCalls, [storedAuth, storedAuth]);
+  assertNoMutation(f);
+  f.calls.forEach(call => assertTargetQuery(call));
+  assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
+});
+
 function assertMutation({ query, variables }: GraphqlCall, field: string, input: object) {
   assert.match(query, /^\s*mutation\b/);
   const argument = query.match(new RegExp(`\\b${field}\\s*\\(\\s*input\\s*:\\s*\\$(\\w+)\\s*\\)`))?.[1];
@@ -472,17 +523,25 @@ function assertMutation({ query, variables }: GraphqlCall, field: string, input:
 async function successfulMutation(t: TestContext, options: {
   request: object; field: string; input: object; lookup?: object; mutation: object; result: object; selected?: boolean;
 }) {
-  const f = await fixture(t, { storedGh: true, ambientTokens: true });
-  const before = await f.ipc('get_viewer_storage');
-  f.responses.push(options.lookup ?? target(), { data: { [options.field]: options.mutation } });
-  const response = await f.ipc(mutate, options.request);
-  assertResult(response, options.result);
-  assert.equal(f.upstreamCount(), 2);
-  assert.deepEqual(f.ghCalls, [storedAuth]);
-  assert.deepEqual(f.authorizations, Array(2).fill(`Bearer ${cliToken}`));
-  assertTargetQuery(f.calls[0]!, options.selected);
-  assertMutation(f.calls[1]!, options.field, options.input);
-  assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
+  for (const [scenario, storedGh] of [
+    ['stored gh remains authoritative', true],
+    ['S2.1 PAT-W06: saved PAT fallback', false],
+  ] as const) {
+    await t.test(scenario, async t => {
+      const f = await fixture(t, { storedGh, ambientTokens: true });
+      const before = await f.ipc('get_viewer_storage');
+      f.responses.push(options.lookup ?? target(), { data: { [options.field]: options.mutation } });
+      const response = await f.ipc(mutate, options.request);
+      assertResult(response, options.result);
+      assert.equal(response.cacheControl, 'no-store');
+      assert.equal(f.upstreamCount(), 2);
+      assert.deepEqual(f.ghCalls, [storedAuth]);
+      assert.deepEqual(f.authorizations, Array(2).fill(`Bearer ${storedGh ? cliToken : pat}`));
+      assertTargetQuery(f.calls[0]!, options.selected);
+      assertMutation(f.calls[1]!, options.field, options.input);
+      assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
+    });
+  }
 }
 
 const issue = { id: issueId, number, url: issueUrl, state: 'OPEN', repository: { nameWithOwner: repo } };
