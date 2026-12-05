@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { handleRemoteStorageUpdate, initStorageSynchronization } from '@app/storage-sync';
+import { addProject, loadProjectsRegistry, PROJECTS_STORAGE_KEY, removeProject, saveProjectsRegistry } from '@features/projects/projects';
 import { GITHUB_PAT_STORAGE_KEY, saveGitHubPat, createGitHubCloneController } from '@features/projects/github-clone';
 import { createGitHubCreateController } from '@features/projects/github-create';
 import { MOCK_CUSTOM_PROVIDERS_STORAGE_KEY, MOCK_MCP_SERVERS_STORAGE_KEY, saveMcpServerPi } from '@infra/bridge';
@@ -20,8 +21,51 @@ function browser(initial: Record<string, string>, invoke: (cmd: string, args?: a
     clear: () => data.clear(),
   };
   const previous = (globalThis as any).window;
-  (globalThis as any).window = { localStorage, __IS_WEB_IPC__: true, __TAURI_INTERNALS__: { invoke }, addEventListener() {}, dispatchEvent() {} };
-  return { localStorage, restore: () => { (globalThis as any).window = previous; } };
+  const events = new EventTarget();
+  (globalThis as any).window = { localStorage, __IS_WEB_IPC__: true, __TAURI_INTERNALS__: { invoke }, addEventListener: events.addEventListener.bind(events), dispatchEvent: events.dispatchEvent.bind(events) };
+  return { localStorage, events, restore: () => { (globalThis as any).window = previous; } };
+}
+
+for (const source of ['startup', 'live'] as const) {
+  test(`sidebar removal S1.3: ${source} hydration keeps removal and explicit re-add ahead of the same stale snapshot`, async () => {
+    const kept = addProject({ projects: [], activeProjectId: null }, '/sidebar/keep');
+    const removed = addProject(kept.registry, 'Z:\\sidebar\\removed');
+    const canonicalCwd = '/home/hermes/Desarrollos/sidebar/removed';
+    const stale = { version: 1, projects: {
+      projects: [kept.project, { ...removed.project, path: canonicalCwd }],
+      activeProjectId: removed.project.id,
+    } };
+    const local = removeProject(removed.registry, removed.project.id).registry;
+    const b = browser({ [PROJECTS_STORAGE_KEY]: JSON.stringify(local) }, async (cmd, args) => {
+      if (cmd === 'get_viewer_storage') return structuredClone(stale);
+      if (cmd === 'save_viewer_storage') return { ...structuredClone(stale), ...args.payload };
+      if (cmd === 'update_viewer_storage_key' && args.key === 'projects') return { version: 1, projects: args.value };
+      throw new Error(`Unexpected command ${cmd}`);
+    });
+    try {
+      const broadcasts: unknown[] = [];
+      b.events.addEventListener('viewer:storage_synced', (event) => broadcasts.push((event as CustomEvent).detail.projects));
+      const hydrate = async () => {
+        const updates: unknown[] = [];
+        const callbacks = { onProjectsUpdated: (projects: Record<string, unknown>) => updates.push(projects) };
+        if (source === 'startup') await initStorageSynchronization(callbacks);
+        else handleRemoteStorageUpdate(structuredClone(stale), callbacks);
+        return { registry: loadProjectsRegistry(b.localStorage).registry, updates, broadcasts: broadcasts.splice(0) };
+      };
+
+      const afterRemoval = await hydrate();
+      const readded = addProject(local, canonicalCwd, 'Added again');
+      assert.deepEqual(saveProjectsRegistry(readded.registry, b.localStorage), { success: true });
+      const afterReadd = await hydrate();
+
+      assert.deepEqual([afterRemoval.registry.projects, afterReadd.registry.projects], [[kept.project], [kept.project, readded.project]]);
+      assert.deepEqual([afterRemoval.registry.activeProjectId, afterReadd.registry.activeProjectId], [kept.project.id, readded.project.id]);
+      for (const state of [afterRemoval, afterReadd]) {
+        assert.deepEqual(state.updates, [state.registry]);
+        assert.deepEqual(state.broadcasts, [state.registry]);
+      }
+    } finally { b.restore(); }
+  });
 }
 
 test('preview rejects MCP secret saves without writing local storage', async () => {
