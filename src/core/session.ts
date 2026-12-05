@@ -9,50 +9,12 @@ import type { SubagentReport } from './types/agent-activity';
 import type { AuthoritativeMessage } from './types/events';
 import type { ChatMessage, ChatTranscript, ReportedAssistantModel, ToolCallBlock } from './types/messages';
 import type { ViewerSessionRecord } from './types/sessions';
+import { isWindowsPath, normalizeWorkingDirectory } from './project-registry';
+
+export { isWindowsPath, normalizeWorkingDirectory } from './project-registry';
 
 /** Key in localStorage for Pi Viewer owned session records */
 export const PI_VIEWER_SESSIONS_STORAGE_KEY = 'pi_viewer_sessions';
-
-/**
- * Identify whether a normalized path is a Windows-style path (drive letter or UNC).
- * Windows filesystem paths are case-insensitive, whereas POSIX paths are case-sensitive.
- */
-export function isWindowsPath(pathStr: string): boolean {
-  if (!pathStr) return false;
-  return /^[a-zA-Z]:(\/|$)/.test(pathStr) || /^(\/\/|\\\\)/.test(pathStr);
-}
-
-/**
- * Lexical normalization of working directory paths cross-platform:
- * - Trims whitespace
- * - Replaces backslashes with forward slashes
- * - Removes redundant trailing slashes (preserves root like "/" or "C:/")
- * - Normalizes Windows drive letter to uppercase (e.g. c:/ -> C:/)
- *
- * Note: This is client-side lexical normalization. Authoritative canonicalization
- * (symlink resolution, verbatim prefix stripping, actual filesystem casing)
- * is performed on the backend via dunce::canonicalize.
- */
-export function normalizeWorkingDirectory(dir: string): string {
-  if (!dir) return '';
-  let normalized = dir.trim().replace(/\\/g, '/');
-
-  // Strip trailing slashes while preserving root slashes (e.g. "/" or "C:/")
-  while (
-    normalized.length > 1 &&
-    normalized.endsWith('/') &&
-    !/^[a-zA-Z]:\/$/.test(normalized)
-  ) {
-    normalized = normalized.slice(0, -1);
-  }
-
-  // Normalize Windows drive letter casing (e.g. c:/ -> C:/)
-  if (/^[a-zA-Z]:(\/|$)/.test(normalized)) {
-    normalized = normalized[0].toUpperCase() + normalized.slice(1);
-  }
-
-  return normalized;
-}
 
 /**
  * Find matching session record key in storage:

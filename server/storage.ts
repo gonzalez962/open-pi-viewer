@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import { replaceStagedFileSync } from './atomic-file';
 import path from 'node:path';
 import { broadcastSse } from './bridge/sse';
-import { isSameRemovalPath, reconcileProjectsRegistry, validateProjectsRegistry } from '../src/features/projects/projects';
+import { isSameRemovalPath, reconcileProjectsRegistry, validateProjectsRegistry } from '../src/core/project-registry';
 
 export interface OpenPiViewerStorageData {
   version: number;
