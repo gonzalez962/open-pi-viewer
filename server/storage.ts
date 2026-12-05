@@ -61,6 +61,10 @@ export function sanitizeStorageForClient(data: OpenPiViewerStorageData): OpenPiV
  * If file does not exist, returns safe defaults.
  */
 export function loadViewerStorage(): OpenPiViewerStorageData {
+  return readViewerStorage(true);
+}
+
+function readViewerStorage(persistCleanup: boolean): OpenPiViewerStorageData {
   const filePath = resolveStorageFilePath();
   if (!fs.existsSync(filePath)) {
     return { ...DEFAULT_STORAGE_DATA };
@@ -74,7 +78,7 @@ export function loadViewerStorage(): OpenPiViewerStorageData {
     }
     const original = { ...DEFAULT_STORAGE_DATA, ...parsed, version: typeof parsed.version === 'number' ? parsed.version : 1 };
     const cleaned = sanitizeVoiceKeys(original);
-    if (cleaned !== original) fs.writeFileSync(filePath, JSON.stringify(cleaned, null, 2), 'utf8');
+    if (persistCleanup && cleaned !== original) fs.writeFileSync(filePath, JSON.stringify(cleaned, null, 2), 'utf8');
     return cleaned;
   } catch (error) {
     throw new Error('Unable to load or clean viewer storage');
@@ -129,8 +133,10 @@ function reconcileProjectWrite(current: unknown, incoming: unknown): unknown {
  * Saves viewer storage data atomically using a temporary file and rename.
  */
 export function saveViewerStorage(data: Partial<OpenPiViewerStorageData>): OpenPiViewerStorageData {
-  const current = loadViewerStorage();
-  const projectPatch = Object.prototype.hasOwnProperty.call(data, 'projects')
+  const savesProjects = Object.prototype.hasOwnProperty.call(data, 'projects');
+  // Defer cleanup to the atomic write so a rejected project patch leaves the file untouched.
+  const current = savesProjects ? readViewerStorage(false) : loadViewerStorage();
+  const projectPatch = savesProjects
     ? { projects: reconcileProjectWrite(current.projects, data.projects) as OpenPiViewerStorageData['projects'] }
     : {};
   const updated: OpenPiViewerStorageData = sanitizeVoiceKeys({
