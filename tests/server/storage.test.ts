@@ -125,3 +125,17 @@ test('server/storage: normal read returns and persists sanitized preferences', (
     assert.deepEqual(persisted.uiPreferences, cleanPreferences);
   });
 });
+
+test('server/storage: non-project update persists sanitized preferences and keeps the registry', () => {
+  withLegacyVoiceStorage((file, original) => {
+    const { projects } = JSON.parse(original.toString('utf8'));
+    const connectConfig = { nodePath: 'node', workingDirectory: '/test' };
+    const updated = updateViewerStorageKey('connectConfig', connectConfig);
+    const persisted = JSON.parse(fs.readFileSync(file, 'utf8'));
+    for (const data of [updated, persisted]) {
+      assert.deepEqual(data.connectConfig, connectConfig);
+      assert.deepEqual(data.uiPreferences, cleanPreferences);
+      assert.deepEqual(data.projects, projects);
+    }
+  });
+});
