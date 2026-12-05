@@ -9,9 +9,11 @@ import {
   decideRemoveProject,
   decideSelectProject,
   loadProjectsRegistry,
+  reconcileProjectsRegistry,
   saveProjectsRegistry,
   updateProjectName,
   validateProjectsRegistry,
+  wasProjectPathRemoved,
   type ProjectItem,
   type ProjectsRegistry,
 } from '@features/projects/projects';
@@ -26,6 +28,12 @@ export interface UseProjectsOptions {
   applyWorkingDirectory: (workingDirectory: string) => void;
   /** Optional callback to activate project chat state in multi-project state when a project becomes active. */
   onActivateProject?: (projectId: string) => void;
+}
+
+interface AddProjectForPathOptions {
+  activate?: boolean;
+  promote?: boolean;
+  source?: 'discovery';
 }
 
 export interface UseProjectsResult {
@@ -44,10 +52,10 @@ export interface UseProjectsResult {
    * new working directory into the form; now that the registry setter is encapsulated
    * here, this mirrors that exact inline block (addProject + save + setProjectsRegistry,
    * no applyWorkingDirectory call - the settings panel drives its own connection apply).
-   * Supports an optional `options.activate` flag (defaults to true) to prevent background
-   * discovery/connection from hijacking the active project selection.
+   * Connection discovery passes `source: 'discovery'` to respect prior removals,
+   * and `activate: false` when another project is already active.
    */
-  addProjectForPath: (path: string, options?: { activate?: boolean; promote?: boolean }) => ProjectItem;
+  addProjectForPath: (path: string, options?: AddProjectForPathOptions) => ProjectItem | undefined;
 }
 
 /**
@@ -118,16 +126,8 @@ export function useProjects({
           ? validateProjectsRegistry(detail.projects).registry
           : loadProjectsRegistry(undefined, workingDirectory).registry;
 
-      // Preserve currently active project if it exists in the incoming project list
-      const effectiveActive =
-        prevActive && incomingRegistry.projects.some((p) => p.id === prevActive)
-          ? prevActive
-          : incomingRegistry.activeProjectId;
-
-      const nextRegistry: ProjectsRegistry = {
-        ...incomingRegistry,
-        activeProjectId: effectiveActive,
-      };
+      const nextRegistry = reconcileProjectsRegistry(projectsRegistryRef.current, incomingRegistry);
+      const effectiveActive = nextRegistry.activeProjectId;
 
       projectsRegistryRef.current = nextRegistry;
       setProjectsRegistry(nextRegistry);
@@ -223,8 +223,11 @@ export function useProjects({
   );
 
   const addProjectForPath = useCallback(
-    (path: string, options?: { activate?: boolean; promote?: boolean }) => {
+    (path: string, options?: AddProjectForPathOptions) => {
       const currentRegistry = projectsRegistryRef.current;
+      if (options?.source === 'discovery' && wasProjectPathRemoved(currentRegistry, path)) {
+        return currentRegistry.projects.find((project) => isSameProjectPath(project.path, path));
+      }
       const { registry: nextRegistry, project: addedProj } = addProject(
         currentRegistry,
         path,

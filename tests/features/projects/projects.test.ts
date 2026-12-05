@@ -1527,6 +1527,7 @@ test('S12.1-S12.2: project hook persists explicit visits but not discovery or au
   assert.deepEqual(loadProjectOrder(fakeStorage), ['one', 'two']);
   const background = hook.addProjectForPath('/background', { activate: false });
   hook.addProjectForPath('/automatic', { activate: true });
+  assert.ok(background);
   hook.handleSelectProject(background, { promote: false });
   assert.deepEqual(loadProjectOrder(fakeStorage), ['one', 'two']);
   await hook.handleAddProject('/one');
@@ -1770,7 +1771,7 @@ test('sidebar removal S1.2: canonical cwd discovery leaves a removed project out
 
   // Same hook call and options used by App after a successful connection returns canonicalCwd.
   const savedRemoval = storage.getItem(PROJECTS_STORAGE_KEY);
-  hook.addProjectForPath(canonicalCwd, { activate: false });
+  assert.strictEqual(hook.addProjectForPath(canonicalCwd, { activate: false, source: 'discovery' }), undefined);
   const afterDiscovery = loadProjectsRegistry(storage).registry;
   const savedAfterDiscovery = storage.getItem(PROJECTS_STORAGE_KEY);
   assert.deepStrictEqual(applied, [initial.project.path]);
@@ -1789,6 +1790,12 @@ test('sidebar removal S1.2: canonical cwd discovery leaves a removed project out
   assert.deepStrictEqual(afterDiscovery.projects.map((project) => project.path), [initial.project.path]);
   assert.strictEqual(afterDiscovery.activeProjectId, initial.project.id);
   assert.strictEqual(savedAfterDiscovery, savedRemoval, 'discovery must not change persisted removal');
+
+  const firstDiscovery = hook.addProjectForPath('/sidebar/new', { activate: false, source: 'discovery' });
+  assert.ok(firstDiscovery, 'discovery still registers a previously unknown cwd');
+  const afterNewDiscovery = loadProjectsRegistry(storage).registry;
+  assert.deepStrictEqual(afterNewDiscovery.projects, [initial.project, readded, firstDiscovery]);
+  assert.strictEqual(afterNewDiscovery.activeProjectId, readded.id);
 });
 
 test('useProjects: handleAddProject activates newly added project and guards cancellation', async (t) => {

@@ -68,6 +68,105 @@ for (const source of ['startup', 'live'] as const) {
   });
 }
 
+test('sidebar removal: a fresh browser uses the server removal history instead of seeding the cwd', async () => {
+  const project = addProject({ projects: [], activeProjectId: null }, '/sidebar/server-removal');
+  const removed = removeProject(project.registry, project.project.id).registry;
+  const b = browser({}, async (cmd, args) => {
+    if (cmd === 'get_viewer_storage') return { version: 1, projects: removed };
+    if (cmd === 'save_viewer_storage') return { version: 1, projects: removed, ...args.payload };
+    throw new Error(`Unexpected command ${cmd}`);
+  });
+  try {
+    await initStorageSynchronization();
+    const boot = loadProjectsRegistry(b.localStorage, project.project.path);
+    assert.equal(boot.warning, undefined);
+    assert.deepEqual(boot.registry, removed);
+  } finally { b.restore(); }
+});
+
+test('sidebar removal: startup migration response cannot undo a newer removal and re-add', async () => {
+  const original = addProject({ projects: [], activeProjectId: null }, '/sidebar/race');
+  const stale = { version: 1, projects: { projects: [original.project], activeProjectId: original.project.id } };
+  const unrelated = addProject({ projects: [], activeProjectId: null }, '/sidebar/remote');
+  let migrationStarted!: () => void;
+  let finishMigration!: () => void;
+  const started = new Promise<void>((resolve) => { migrationStarted = resolve; });
+  const waiting = new Promise<void>((resolve) => { finishMigration = resolve; });
+  const b = browser({ [PROJECTS_STORAGE_KEY]: JSON.stringify(original.registry) }, async (cmd, args) => {
+    if (cmd === 'get_viewer_storage') return structuredClone(stale);
+    if (cmd === 'save_viewer_storage') {
+      assert.equal(args.payload.projects, undefined, 'startup must not publish this stale registry');
+      migrationStarted();
+      await waiting;
+      return { ...structuredClone(stale), ...args.payload, projects: {
+        projects: [original.project, unrelated.project], activeProjectId: original.project.id,
+      } };
+    }
+    if (cmd === 'update_viewer_storage_key' && args.key === 'projects') return { version: 1, projects: args.value };
+    throw new Error(`Unexpected command ${cmd}`);
+  });
+  try {
+    const updates: unknown[] = [];
+    const broadcasts: unknown[] = [];
+    b.events.addEventListener('viewer:storage_synced', (event) => broadcasts.push((event as CustomEvent).detail.projects));
+    const sync = initStorageSynchronization({ onProjectsUpdated: (projects) => updates.push(projects) });
+    await Promise.race([started, sync.then(() => assert.fail('Startup did not invoke migration'))]);
+    const local = addProject(loadProjectsRegistry(b.localStorage).registry, '/sidebar/local-only', undefined, { activate: false });
+    const removed = removeProject(local.registry, original.project.id).registry;
+    const readded = addProject(removed, original.project.path);
+    assert.deepEqual(saveProjectsRegistry(readded.registry, b.localStorage), { success: true });
+    finishMigration();
+    await sync;
+
+    const registry = loadProjectsRegistry(b.localStorage).registry;
+    assert.deepEqual(registry.projects, [unrelated.project, readded.project]);
+    assert.equal(registry.activeProjectId, readded.project.id);
+    assert.deepEqual(updates, [registry]);
+    assert.deepEqual(broadcasts, [registry]);
+  } finally { finishMigration(); b.restore(); }
+});
+
+test('sidebar removal: project writes reach the server in removal and re-add order', { timeout: 2000 }, async () => {
+  const initial = addProject({ projects: [], activeProjectId: null }, '/sidebar/publish-order');
+  const removed = removeProject(initial.registry, initial.project.id).registry;
+  const readded = addProject(removed, initial.project.path);
+  let startRemoval!: () => void;
+  let completeRemoval!: () => void;
+  let completeTest!: () => void;
+  const removalStarted = new Promise<void>((resolve) => { startRemoval = resolve; });
+  const removalPending = new Promise<void>((resolve) => { completeRemoval = resolve; });
+  const bothWritten = new Promise<void>((resolve) => { completeTest = resolve; });
+  const started: string[][] = [];
+  let remote: Record<string, unknown> | undefined;
+  const b = browser({}, async (cmd, args) => {
+    assert.equal(cmd, 'update_viewer_storage_key');
+    assert.equal(args.key, 'projects');
+    const ids = args.value.projects.map((project: { id: string }) => project.id);
+    started.push(ids);
+    if (!ids.length) {
+      startRemoval();
+      await removalPending;
+    }
+    remote = args.value;
+    if (ids.length) completeTest();
+    return { version: 1, projects: remote };
+  });
+  try {
+    assert.deepEqual(saveProjectsRegistry(removed, b.localStorage), { success: true });
+    assert.deepEqual(saveProjectsRegistry(readded.registry, b.localStorage), { success: true });
+    assert.deepEqual(loadProjectsRegistry(b.localStorage).registry, readded.registry);
+    await removalStarted;
+    // Let any independent IPC start while the first is still pending.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const beforeAcknowledgement = [...started];
+    completeRemoval();
+    await bothWritten;
+    assert.deepEqual(beforeAcknowledgement, [[]]);
+    assert.deepEqual(started, [[], [readded.project.id]]);
+    assert.deepEqual(remote, readded.registry);
+  } finally { completeRemoval(); b.restore(); }
+});
+
 test('preview rejects MCP secret saves without writing local storage', async () => {
   const b = browser({}, async () => { throw new Error('unexpected IPC'); });
   delete (globalThis as any).window.__IS_WEB_IPC__;
