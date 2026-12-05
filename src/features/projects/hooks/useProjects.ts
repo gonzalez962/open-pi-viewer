@@ -6,6 +6,7 @@ import { getProjectDockGroups, includeHiddenWorktreeRanks } from '@features/proj
 import {
   addProject,
   isSameProjectPath,
+  isSameRemovalPath,
   decideRemoveProject,
   decideSelectProject,
   loadProjectsRegistry,
@@ -126,7 +127,15 @@ export function useProjects({
           ? validateProjectsRegistry(detail.projects).registry
           : loadProjectsRegistry(undefined, workingDirectory).registry;
 
-      const nextRegistry = reconcileProjectsRegistry(projectsRegistryRef.current, incomingRegistry);
+      const web = isWebShim();
+      if (!web) delete incomingRegistry.removals;
+      const nextRegistry = web
+        ? reconcileProjectsRegistry(projectsRegistryRef.current, incomingRegistry)
+        : {
+            ...incomingRegistry,
+            activeProjectId: incomingRegistry.projects.some((project) => project.id === prevActive)
+              ? prevActive : incomingRegistry.activeProjectId,
+          };
       const effectiveActive = nextRegistry.activeProjectId;
 
       projectsRegistryRef.current = nextRegistry;
@@ -209,7 +218,7 @@ export function useProjects({
   const handleRemoveProject = useCallback(
     (projectId: string) => {
       const currentRegistry = projectsRegistryRef.current;
-      const decision = decideRemoveProject(currentRegistry, projectId);
+      const decision = decideRemoveProject(currentRegistry, projectId, isWebShim());
       saveProjectsRegistry(decision.registry);
       projectsRegistryRef.current = decision.registry;
       setProjectsRegistry(decision.registry);
@@ -225,8 +234,8 @@ export function useProjects({
   const addProjectForPath = useCallback(
     (path: string, options?: AddProjectForPathOptions) => {
       const currentRegistry = projectsRegistryRef.current;
-      if (options?.source === 'discovery' && wasProjectPathRemoved(currentRegistry, path)) {
-        return currentRegistry.projects.find((project) => isSameProjectPath(project.path, path));
+      if (isWebShim() && options?.source === 'discovery' && wasProjectPathRemoved(currentRegistry, path)) {
+        return currentRegistry.projects.find((project) => isSameRemovalPath(project.path, path));
       }
       const { registry: nextRegistry, project: addedProj } = addProject(
         currentRegistry,
