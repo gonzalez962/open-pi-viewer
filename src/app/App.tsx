@@ -287,7 +287,7 @@ export const App: React.FC = () => {
         ? findProjectByCwd(projectsRegistryRef.current.projects, cfg.workingDirectory)
         : undefined;
       const targetProjectId = matched?.id;
-      if (!targetProjectId && cfg.workingDirectory && wasProjectPathRemoved(projectsRegistryRef.current, cfg.workingDirectory)) return;
+      if (isWebShim() && !targetProjectId && cfg.workingDirectory && wasProjectPathRemoved(projectsRegistryRef.current, cfg.workingDirectory)) return;
 
       if (targetProjectId) {
         const targetState = multiProjectStateRef.current.projects[targetProjectId];
@@ -379,7 +379,7 @@ export const App: React.FC = () => {
         ? findProjectByCwd(projectsRegistryRef.current.projects, cfg.workingDirectory)
         : undefined;
       const targetProjectId = matched?.id;
-      if (!targetProjectId && cfg?.workingDirectory && wasProjectPathRemoved(projectsRegistryRef.current, cfg.workingDirectory)) return;
+      if (isWebShim() && !targetProjectId && cfg?.workingDirectory && wasProjectPathRemoved(projectsRegistryRef.current, cfg.workingDirectory)) return;
       dispatch({
         type: 'CONNECT_FAIL',
         targetProjectId,

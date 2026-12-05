@@ -14,6 +14,7 @@ import {
   queueProjectsWrite,
   reconcileProjectsRegistry,
   validateProjectsRegistry,
+  type ProjectsRegistry,
 } from '@features/projects/projects';
 import { PI_VIEWER_SESSIONS_STORAGE_KEY, loadAllSessionRecords } from '@core/session';
 import {
@@ -32,11 +33,19 @@ export interface StorageSyncCallbacks {
   onProjectsUpdated?: (projects: Record<string, unknown>) => void;
 }
 
-function applyIncomingProjects(projects: Record<string, unknown>, callbacks: StorageSyncCallbacks): Record<string, unknown> {
+function applyIncomingProjects(projects: Record<string, unknown>, callbacks: StorageSyncCallbacks, addedDuringImport?: Set<string>): Record<string, unknown> {
   const storage = window.localStorage;
   const local = loadProjectsRegistry(storage).registry;
   const incoming = validateProjectsRegistry(projects).registry;
-  const reconciled = reconcileProjectsRegistry(local, incoming);
+  const web = isWebShim();
+  if (!web) delete incoming.removals;
+  const reconciled: ProjectsRegistry = web
+    ? reconcileProjectsRegistry(local, incoming, (project) => addedDuringImport?.has(project.id) ?? false)
+    : {
+        ...incoming,
+        activeProjectId: incoming.projects.some((project) => project.id === local.activeProjectId)
+          ? local.activeProjectId : incoming.activeProjectId,
+      };
   storage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify(reconciled));
   const payload = reconciled as unknown as Record<string, unknown>;
   callbacks.onProjectsUpdated?.(payload);
@@ -89,11 +98,14 @@ export async function initStorageSynchronization(callbacks: StorageSyncCallbacks
       }
     }
 
-    // 3. Migrate local projects only when the server has no projects or removal history.
+    // 3. Native startup still applies the server registry immediately, as before.
+    const web = isWebShim();
     const remoteProjects = validateProjectsRegistry(serverStorage.projects).registry;
     const localProjects = loadProjectsRegistry(window.localStorage).registry;
-    const hasRemoteProjects = Boolean(remoteProjects.projects.length || remoteProjects.removals?.length);
-    if (!hasRemoteProjects && (localProjects.projects.length || localProjects.removals?.length)) {
+    const hasRemoteProjects = Boolean(remoteProjects.projects.length || (web && remoteProjects.removals?.length));
+    if (!web && remoteProjects.projects.length && serverStorage.projects) {
+      serverStorage.projects = applyIncomingProjects(serverStorage.projects, callbacks);
+    } else if (!hasRemoteProjects && (localProjects.projects.length || (web && localProjects.removals?.length))) {
       migrationPatch.projects = localProjects as unknown as Record<string, unknown>;
       serverStorage.projects = migrationPatch.projects;
     }
@@ -125,7 +137,9 @@ export async function initStorageSynchronization(callbacks: StorageSyncCallbacks
     }
 
     // 6. GitHub PAT: web migration removes the legacy copy only after backend acknowledgement.
-    if (isWebShim()) {
+    const addedDuringImport = new Set<string>();
+    if (web) {
+      const beforeImport = new Set(loadProjectsRegistry(window.localStorage).registry.projects.map(({ id }) => id));
       await migrateLegacyProviderCredentials(window.localStorage);
       const legacyMcp = window.localStorage.getItem(MOCK_MCP_SERVERS_STORAGE_KEY);
       if (legacyMcp !== null) {
@@ -148,6 +162,9 @@ export async function initStorageSynchronization(callbacks: StorageSyncCallbacks
         } catch { /* Keep the legacy source for retry. */ }
       }
       delete serverStorage.githubPat;
+      for (const { id } of loadProjectsRegistry(window.localStorage).registry.projects) {
+        if (!beforeImport.has(id)) addedDuringImport.add(id);
+      }
     } else if (serverStorage.githubPat !== undefined && serverStorage.githubPat !== null) {
       if (serverStorage.githubPat) {
         window.localStorage.setItem(GITHUB_PAT_STORAGE_KEY, serverStorage.githubPat);
@@ -163,7 +180,7 @@ export async function initStorageSynchronization(callbacks: StorageSyncCallbacks
 
     // If client had local data to migrate to server, upload it atomically
     if (Object.keys(migrationPatch).length > 0) {
-      const saved = await (migrationPatch.projects
+      const saved = await (web && migrationPatch.projects
         ? queueProjectsWrite(() => saveViewerStoragePi({
             ...migrationPatch,
             // A queued user edit may already have superseded the migration snapshot.
@@ -177,10 +194,10 @@ export async function initStorageSynchronization(callbacks: StorageSyncCallbacks
 
     // Reconcile against current local state after all awaits: the user may have
     // removed or re-added a project while startup IPC was in flight.
-    if (serverStorage.projects) {
+    if (web && serverStorage.projects) {
       const incoming = validateProjectsRegistry(serverStorage.projects).registry;
       if (incoming.projects.length || incoming.removals?.length || hasRemoteProjects || migrationPatch.projects) {
-        serverStorage.projects = applyIncomingProjects(serverStorage.projects, callbacks);
+        serverStorage.projects = applyIncomingProjects(serverStorage.projects, callbacks, addedDuringImport);
       }
     }
 

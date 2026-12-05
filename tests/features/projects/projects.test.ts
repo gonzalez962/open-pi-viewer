@@ -1746,7 +1746,7 @@ test('sidebar removal S1.2: canonical cwd discovery leaves a removed project out
   assert.strictEqual(isSameProjectPath(target.project.path, canonicalCwd), true);
   assert.deepStrictEqual(saveProjectsRegistry(target.registry, storage), { success: true });
   const previousWindow = globalThis.window;
-  globalThis.window = { localStorage: storage } as Window & typeof globalThis;
+  globalThis.window = { localStorage: storage, __IS_WEB_IPC__: true } as unknown as Window & typeof globalThis;
   t.after(() => { globalThis.window = previousWindow; });
 
   const applied: string[] = [];
