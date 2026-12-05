@@ -391,6 +391,22 @@ test('projects: loadProjectsRegistry auto-seeds default project when storage is 
   assert.ok(seeded.lastOpenedAt);
 });
 
+test('sidebar removal S1.1: reloading the last removed project as cwd leaves the registry empty', () => {
+  const storage = createMockStorage();
+  const cwd = '/sidebar/last';
+  const initial = loadProjectsRegistry(storage, cwd).registry;
+  const reference = initial.projects[0];
+  const removal = decideRemoveProject(initial, reference.id);
+  assert.strictEqual(removal.removedProject, reference);
+  assert.strictEqual(removal.applyPath, undefined);
+  assert.deepStrictEqual(saveProjectsRegistry(removal.registry, storage), { success: true });
+
+  const boot = loadProjectsRegistry(storage, cwd);
+  assert.strictEqual(boot.warning, undefined);
+  assert.deepStrictEqual(boot.registry.projects, []);
+  assert.strictEqual(boot.registry.activeProjectId, null);
+});
+
 test('projects: loadProjectsRegistry returns empty registry when storage is empty and no fallbackCwd', () => {
   const storage = createMockStorage();
   const res = loadProjectsRegistry(storage);
@@ -1511,6 +1527,7 @@ test('S12.1-S12.2: project hook persists explicit visits but not discovery or au
   assert.deepEqual(loadProjectOrder(fakeStorage), ['one', 'two']);
   const background = hook.addProjectForPath('/background', { activate: false });
   hook.addProjectForPath('/automatic', { activate: true });
+  assert.ok(background);
   hook.handleSelectProject(background, { promote: false });
   assert.deepEqual(loadProjectOrder(fakeStorage), ['one', 'two']);
   await hook.handleAddProject('/one');
@@ -1719,6 +1736,66 @@ test('useProjects: handleSelectProject calls onActivateProject and applyWorkingD
   hookResult.handleSelectProject(proj2);
   assert.strictEqual(activatedId, null, 'Selecting already-active project must NOT call onActivateProject');
   assert.strictEqual(appliedPath, null, 'Selecting already-active project must NOT call applyWorkingDirectory');
+});
+
+test('sidebar removal S1.2: canonical cwd discovery leaves a removed project out until an explicit add', async (t) => {
+  const storage = createMockStorage();
+  const initial = addProject({ projects: [], activeProjectId: null }, '/sidebar/keep');
+  const target = addProject(initial.registry, 'Z:\\sidebar\\removed');
+  const canonicalCwd = '/home/hermes/Desarrollos/sidebar/removed';
+  assert.strictEqual(isSameProjectPath(target.project.path, canonicalCwd), true);
+  assert.deepStrictEqual(saveProjectsRegistry(target.registry, storage), { success: true });
+  const previousWindow = globalThis.window;
+  globalThis.window = { localStorage: storage } as Window & typeof globalThis;
+  t.after(() => { globalThis.window = previousWindow; });
+
+  const applied: string[] = [];
+  const activated: string[] = [];
+  let hook!: UseProjectsResult;
+  function Harness() {
+    hook = useProjects({
+      workingDirectory: canonicalCwd,
+      isBusy: false,
+      applyWorkingDirectory: (path) => applied.push(path),
+      onActivateProject: (id) => activated.push(id),
+    });
+    return null;
+  }
+  renderToStaticMarkup(React.createElement(Harness));
+  hook.handleRemoveProject(target.project.id);
+  const afterRemoval = loadProjectsRegistry(storage).registry;
+  assert.deepStrictEqual(afterRemoval.projects, [initial.project]);
+  assert.strictEqual(afterRemoval.activeProjectId, initial.project.id);
+  assert.deepStrictEqual(applied, [initial.project.path]);
+  assert.deepStrictEqual(activated, [initial.project.id]);
+
+  // Same hook call and options used by App after a successful connection returns canonicalCwd.
+  const savedRemoval = storage.getItem(PROJECTS_STORAGE_KEY);
+  assert.strictEqual(hook.addProjectForPath(canonicalCwd, { activate: false, source: 'discovery' }), undefined);
+  const afterDiscovery = loadProjectsRegistry(storage).registry;
+  const savedAfterDiscovery = storage.getItem(PROJECTS_STORAGE_KEY);
+  assert.deepStrictEqual(applied, [initial.project.path]);
+  assert.deepStrictEqual(activated, [initial.project.id]);
+
+  await hook.handleAddProject(canonicalCwd);
+  const afterExplicitAdd = loadProjectsRegistry(storage).registry;
+  const readded = findProjectByCwd(afterExplicitAdd.projects, canonicalCwd);
+  assert.ok(readded);
+  assert.notStrictEqual(readded.id, target.project.id);
+  assert.deepStrictEqual(afterExplicitAdd.projects, [initial.project, readded]);
+  assert.strictEqual(afterExplicitAdd.activeProjectId, readded.id);
+  assert.deepStrictEqual(applied, [initial.project.path, canonicalCwd]);
+  assert.deepStrictEqual(activated, [initial.project.id, readded.id]);
+
+  assert.deepStrictEqual(afterDiscovery.projects.map((project) => project.path), [initial.project.path]);
+  assert.strictEqual(afterDiscovery.activeProjectId, initial.project.id);
+  assert.strictEqual(savedAfterDiscovery, savedRemoval, 'discovery must not change persisted removal');
+
+  const firstDiscovery = hook.addProjectForPath('/sidebar/new', { activate: false, source: 'discovery' });
+  assert.ok(firstDiscovery, 'discovery still registers a previously unknown cwd');
+  const afterNewDiscovery = loadProjectsRegistry(storage).registry;
+  assert.deepStrictEqual(afterNewDiscovery.projects, [initial.project, readded, firstDiscovery]);
+  assert.strictEqual(afterNewDiscovery.activeProjectId, readded.id);
 });
 
 test('useProjects: handleAddProject activates newly added project and guards cancellation', async (t) => {

@@ -164,6 +164,7 @@ import {
   type ProjectItem,
   type ProjectStatusInfo,
   loadProjectsRegistry,
+  wasProjectPathRemoved,
 } from '@features/projects/projects';
 import { useSessions } from '@features/sessions/hooks/useSessions';
 import { usePromptState } from '@features/chat/hooks/usePromptState';
@@ -286,6 +287,7 @@ export const App: React.FC = () => {
         ? findProjectByCwd(projectsRegistryRef.current.projects, cfg.workingDirectory)
         : undefined;
       const targetProjectId = matched?.id;
+      if (!targetProjectId && cfg.workingDirectory && wasProjectPathRemoved(projectsRegistryRef.current, cfg.workingDirectory)) return;
 
       if (targetProjectId) {
         const targetState = multiProjectStateRef.current.projects[targetProjectId];
@@ -307,7 +309,9 @@ export const App: React.FC = () => {
 
       if (!targetProjectId && res.canonicalCwd) {
         const shouldActivate = !projectsRegistryRef.current.activeProjectId;
-        addProjectForPath(res.canonicalCwd, { activate: shouldActivate });
+        const discovered = addProjectForPath(res.canonicalCwd, { activate: shouldActivate, source: 'discovery' });
+        // A removed cwd has no sidebar session to hydrate; do not route it to another project.
+        if (!discovered) return;
         const recheck = findProjectByCwd(
           projectsRegistryRef.current.projects,
           res.canonicalCwd
@@ -375,6 +379,7 @@ export const App: React.FC = () => {
         ? findProjectByCwd(projectsRegistryRef.current.projects, cfg.workingDirectory)
         : undefined;
       const targetProjectId = matched?.id;
+      if (!targetProjectId && cfg?.workingDirectory && wasProjectPathRemoved(projectsRegistryRef.current, cfg.workingDirectory)) return;
       dispatch({
         type: 'CONNECT_FAIL',
         targetProjectId,
