@@ -53,3 +53,75 @@ test('server/storage: atomically saves and updates viewer storage', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+function withLegacyVoiceStorage(check: (file: string, original: Buffer) => void): void {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-viewer-storage-test-'));
+  const file = path.join(tmpDir, 'test-open-pi-viewer.json');
+  const original = Buffer.from(JSON.stringify({
+    version: 1,
+    uiPreferences: {
+      theme: 'dark',
+      speech: {
+        sttEnabled: true,
+        openAiApiKey: 'synthetic-openai-placeholder',
+        compatibleSttApiKey: 'synthetic-compatible-placeholder',
+      },
+    },
+    projects: {
+      activeProjectId: null,
+      projects: [],
+      removals: [{ id: 'removed', path: '/test/removed' }],
+    },
+  }) + '\n');
+  setStorageFilePathForTest(file);
+
+  try {
+    fs.writeFileSync(file, original);
+    check(file, original);
+  } finally {
+    setStorageFilePathForTest(null);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+const cleanPreferences = { theme: 'dark', speech: { sttEnabled: true } };
+
+test('server/storage: rejected project save leaves the storage file byte-for-byte unchanged', () => {
+  withLegacyVoiceStorage((file, original) => {
+    assert.throws(() => saveViewerStorage({ projects: { projects: null } }), {
+      name: 'Error',
+      message: 'Invalid projects registry with removal history',
+    });
+    assert.ok(fs.readFileSync(file).equals(original), 'Rejected save changed the storage file bytes');
+  });
+});
+
+test('server/storage: accepted project save persists sanitized preferences and the registry', () => {
+  withLegacyVoiceStorage((file) => {
+    const registry = {
+      activeProjectId: 'new',
+      projects: [{
+        id: 'new',
+        path: '/test/new',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        lastOpenedAt: '2026-01-01T00:00:00.000Z',
+      }],
+      removals: [{ id: 'removed', path: '/test/removed' }],
+    };
+    const saved = saveViewerStorage({ projects: registry });
+    const persisted = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.deepEqual(saved.uiPreferences, cleanPreferences);
+    assert.deepEqual(saved.projects, registry);
+    assert.deepEqual(persisted.uiPreferences, cleanPreferences);
+    assert.deepEqual(persisted.projects, registry);
+  });
+});
+
+test('server/storage: normal read returns and persists sanitized preferences', () => {
+  withLegacyVoiceStorage((file) => {
+    const loaded = loadViewerStorage();
+    const persisted = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.deepEqual(loaded.uiPreferences, cleanPreferences);
+    assert.deepEqual(persisted.uiPreferences, cleanPreferences);
+  });
+});
