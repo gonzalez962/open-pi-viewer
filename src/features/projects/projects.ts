@@ -1,5 +1,6 @@
-import { isWindowsPath, normalizeWorkingDirectory } from '@core/session';
-import { isWebShim } from '@infra/web-oauth-access';
+/// <reference lib="dom" />
+import { isWindowsPath, normalizeWorkingDirectory } from '../../core/session';
+import { isWebShim } from '../../infra/web-oauth-access';
 
 export const PROJECTS_STORAGE_KEY = 'pi_viewer_projects';
 
@@ -232,8 +233,10 @@ export function validateProjectsRegistry(input: unknown): {
         const path = typeof item?.path === 'string' ? normalizeProjectPath(item.path) : '';
         if (!id || !path) {
           warnings.push('Invalid project removal; expected a project id and path');
-        } else if (!removals.some((removal) => removal.id === id)) {
-          removals.push({ id, path });
+        } else {
+          const previous = removals.find((removal) => removal.id === id);
+          if (!previous) removals.push({ id, path });
+          else if (!isSameRemovalPath(previous.path, path)) warnings.push('Conflicting paths for the same project removal ID');
         }
       }
     }
@@ -298,7 +301,7 @@ function createInitialRegistry(fallbackCwd?: string): ProjectsRegistry {
  */
 export function loadProjectsRegistry(
   storage?: Storage | null,
-  fallbackCwd?: string
+  fallbackCwd?: string,
 ): ProjectsLoadResult {
   let store: Storage | null = null;
   try {
@@ -351,7 +354,10 @@ export function loadProjectsRegistry(
   }
 
   const validation = validateProjectsRegistry(parsed);
-  if (!validation.valid && !validation.registry.projects.length && !validation.registry.removals?.length && fallbackCwd) {
+  const preserveRemovals = typeof window === 'undefined' || isWebShim();
+  if (!preserveRemovals) delete validation.registry.removals;
+  if (!validation.registry.projects.length && fallbackCwd &&
+      (!preserveRemovals || (!validation.valid && !validation.registry.removals?.length))) {
     return {
       registry: createInitialRegistry(fallbackCwd),
       ...(validation.warning ? { warning: validation.warning } : {}),
@@ -504,7 +510,8 @@ export function addProject(
  */
 export function removeProject(
   registry: ProjectsRegistry,
-  id: string
+  id: string,
+  recordRemoval = true,
 ): { registry: ProjectsRegistry; removedProject?: ProjectItem } {
   const removedProject = registry.projects.find((p) => p.id === id);
   const remainingProjects = registry.projects.filter((p) => p.id !== id);
@@ -524,7 +531,7 @@ export function removeProject(
       ...registry,
       projects: remainingProjects,
       activeProjectId,
-      ...(removedProject && !registry.removals?.some((removal) => removal.id === id)
+      ...(recordRemoval && removedProject && !registry.removals?.some((removal) => removal.id === id)
         ? { removals: [...(registry.removals ?? []), { id, path: removedProject.path }] }
         : {}),
     },
@@ -638,9 +645,10 @@ export interface RemoveProjectDecision {
  */
 export function decideRemoveProject(
   registry: ProjectsRegistry,
-  projectId: string
+  projectId: string,
+  recordRemoval = true,
 ): RemoveProjectDecision {
-  const { registry: next, removedProject } = removeProject(registry, projectId);
+  const { registry: next, removedProject } = removeProject(registry, projectId, recordRemoval);
   const wasActive = removedProject?.id === registry.activeProjectId;
 
   if (!wasActive || !next.activeProjectId) {
@@ -655,12 +663,32 @@ export function decideRemoveProject(
   };
 }
 
+// Compare aliases lexically only for web removal; leave ordinary path matching unchanged.
+export function isSameRemovalPath(a: string, b: string): boolean {
+  const collapse = (path: string) => {
+    const normalized = normalizeProjectPath(path);
+    const root = normalized.match(/^(?:[a-z]:\/|\/\/[^/]+\/[^/]+(?:\/|$)|\/(?!\/))/i)?.[0];
+    if (!root) return normalized;
+    const parts: string[] = [];
+    for (const part of normalized.slice(root.length).split('/')) {
+      if (part === '..') parts.pop();
+      else if (part && part !== '.') parts.push(part);
+    }
+    return root + parts.join('/');
+  };
+  return isSameProjectPath(collapse(a), collapse(b));
+}
+
 export function wasProjectPathRemoved(registry: ProjectsRegistry, path: string): boolean {
-  return registry.removals?.some((removal) => isSameProjectPath(removal.path, path)) ?? false;
+  return registry.removals?.some((removal) => isSameRemovalPath(removal.path, path)) ?? false;
 }
 
 /** Incoming entries keep precedence except where the removal history proves them stale. */
-export function reconcileProjectsRegistry(local: ProjectsRegistry, incoming: ProjectsRegistry): ProjectsRegistry {
+export function reconcileProjectsRegistry(
+  local: ProjectsRegistry,
+  incoming: ProjectsRegistry,
+  preserveLocal: (project: ProjectItem) => boolean = () => false,
+): ProjectsRegistry {
   const allRemovals = new Map([...(incoming.removals ?? []), ...(local.removals ?? [])]
     .map((removal) => [removal.id, removal] as const));
   const removals = [...allRemovals.values()];
@@ -668,14 +696,16 @@ export function reconcileProjectsRegistry(local: ProjectsRegistry, incoming: Pro
   const incomingRemovalIds = new Set(incoming.removals?.map(({ id }) => id));
   const knowsRemovals = (project: ProjectItem, known: Set<string>) =>
     !allRemovals.has(project.id) && removals.every(({ path, id }) =>
-      !isSameProjectPath(path, project.path) || known.has(id)
+      !isSameRemovalPath(path, project.path) || known.has(id)
     );
 
   const projects = incoming.projects.filter((project) => knowsRemovals(project, incomingRemovalIds));
   for (const project of local.projects) {
     // Explicit re-add carries the removal history and a fresh ID. Keep it when an older
     // snapshot (even an empty one) has no replacement for that path.
-    if (wasProjectPathRemoved(local, project.path) && knowsRemovals(project, localRemovalIds) && !findProjectByCwd(projects, project.path)) {
+    const readded = wasProjectPathRemoved(local, project.path);
+    if ((readded || preserveLocal(project)) && knowsRemovals(project, localRemovalIds) &&
+        !projects.some((entry) => isSameRemovalPath(entry.path, project.path))) {
       projects.push(project);
     }
   }
