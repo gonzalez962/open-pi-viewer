@@ -1,4 +1,5 @@
 import { isWindowsPath, normalizeWorkingDirectory } from '@core/session';
+import { isWebShim } from '@infra/web-oauth-access';
 
 export const PROJECTS_STORAGE_KEY = 'pi_viewer_projects';
 
@@ -10,9 +11,15 @@ export interface ProjectItem {
   lastOpenedAt: string;
 }
 
+interface ProjectRemoval {
+  id: string;
+  path: string;
+}
+
 export interface ProjectsRegistry {
   projects: ProjectItem[];
   activeProjectId: string | null;
+  removals?: ProjectRemoval[];
 }
 
 export interface ProjectsLoadResult {
@@ -215,6 +222,23 @@ export function validateProjectsRegistry(input: unknown): {
     });
   }
 
+  const removals: ProjectRemoval[] = [];
+  if (raw.removals !== undefined) {
+    if (!Array.isArray(raw.removals)) {
+      warnings.push('Projects registry removals property must be an array');
+    } else {
+      for (const item of raw.removals) {
+        const id = typeof item?.id === 'string' ? item.id.trim() : '';
+        const path = typeof item?.path === 'string' ? normalizeProjectPath(item.path) : '';
+        if (!id || !path) {
+          warnings.push('Invalid project removal; expected a project id and path');
+        } else if (!removals.some((removal) => removal.id === id)) {
+          removals.push({ id, path });
+        }
+      }
+    }
+  }
+
   let activeProjectId: string | null = null;
   if (typeof raw.activeProjectId === 'string') {
     const matchingProject = validProjects.find((p) => p.id === raw.activeProjectId);
@@ -241,6 +265,7 @@ export function validateProjectsRegistry(input: unknown): {
     registry: {
       projects: validProjects,
       activeProjectId,
+      ...(removals.length ? { removals } : {}),
     },
     ...(warnings.length > 0 ? { warning: warnings.join('; ') } : {}),
   };
@@ -269,7 +294,7 @@ function createInitialRegistry(fallbackCwd?: string): ProjectsRegistry {
 
 /**
  * Reads from localStorage, catching throws honestly.
- * If storage is empty/missing and fallbackCwd is provided, seeds a default initial project with that fallbackCwd.
+ * Seeds from fallbackCwd when no usable registry was saved, not when a saved registry is intentionally empty.
  */
 export function loadProjectsRegistry(
   storage?: Storage | null,
@@ -326,7 +351,7 @@ export function loadProjectsRegistry(
   }
 
   const validation = validateProjectsRegistry(parsed);
-  if (validation.registry.projects.length === 0 && fallbackCwd) {
+  if (!validation.valid && !validation.registry.projects.length && !validation.registry.removals?.length && fallbackCwd) {
     return {
       registry: createInitialRegistry(fallbackCwd),
       ...(validation.warning ? { warning: validation.warning } : {}),
@@ -337,6 +362,16 @@ export function loadProjectsRegistry(
     registry: validation.registry,
     ...(validation.warning ? { warning: validation.warning } : {}),
   };
+}
+
+let pendingProjectsWrite: Promise<unknown> = Promise.resolve();
+
+/** Keep whole-registry writes (including startup migration) in call order within this viewer. */
+export function queueProjectsWrite<T>(write: () => Promise<T>): Promise<T> {
+  if (!isWebShim()) return write();
+  const result = pendingProjectsWrite.then(write);
+  pendingProjectsWrite = result.catch(() => {});
+  return result;
 }
 
 /**
@@ -381,11 +416,11 @@ export function saveProjectsRegistry(
     store.setItem(PROJECTS_STORAGE_KEY, JSON.stringify(validation.registry));
     // Fire-and-forget sync to server viewer storage
     if (typeof window !== 'undefined') {
-      import('@infra/viewer-storage')
-        .then(({ updateViewerStorageKeyPi }) => {
-          void updateViewerStorageKeyPi('projects', validation.registry);
-        })
-        .catch(() => {});
+      const owner = window;
+      void queueProjectsWrite(async () => {
+        const { updateViewerStorageKeyPi } = await import('@infra/viewer-storage');
+        if (globalThis.window === owner) await updateViewerStorageKeyPi('projects', validation.registry);
+      }).catch(() => {});
     }
     return { success: true };
   } catch (err) {
@@ -432,6 +467,7 @@ export function addProject(
     updatedProjects[existingIndex] = updatedProject;
     return {
       registry: {
+        ...registry,
         projects: updatedProjects,
         activeProjectId: shouldActivate
           ? updatedProject.id
@@ -452,6 +488,7 @@ export function addProject(
 
   return {
     registry: {
+      ...registry,
       projects: [...registry.projects, newProject],
       activeProjectId: shouldActivate
         ? newProject.id
@@ -484,8 +521,12 @@ export function removeProject(
 
   return {
     registry: {
+      ...registry,
       projects: remainingProjects,
       activeProjectId,
+      ...(removedProject && !registry.removals?.some((removal) => removal.id === id)
+        ? { removals: [...(registry.removals ?? []), { id, path: removedProject.path }] }
+        : {}),
     },
     removedProject,
   };
@@ -612,6 +653,39 @@ export function decideRemoveProject(
     removedProject,
     ...(nextActive ? { applyPath: nextActive.path } : {}),
   };
+}
+
+export function wasProjectPathRemoved(registry: ProjectsRegistry, path: string): boolean {
+  return registry.removals?.some((removal) => isSameProjectPath(removal.path, path)) ?? false;
+}
+
+/** Incoming entries keep precedence except where the removal history proves them stale. */
+export function reconcileProjectsRegistry(local: ProjectsRegistry, incoming: ProjectsRegistry): ProjectsRegistry {
+  const allRemovals = new Map([...(incoming.removals ?? []), ...(local.removals ?? [])]
+    .map((removal) => [removal.id, removal] as const));
+  const removals = [...allRemovals.values()];
+  const localRemovalIds = new Set(local.removals?.map(({ id }) => id));
+  const incomingRemovalIds = new Set(incoming.removals?.map(({ id }) => id));
+  const knowsRemovals = (project: ProjectItem, known: Set<string>) =>
+    !allRemovals.has(project.id) && removals.every(({ path, id }) =>
+      !isSameProjectPath(path, project.path) || known.has(id)
+    );
+
+  const projects = incoming.projects.filter((project) => knowsRemovals(project, incomingRemovalIds));
+  for (const project of local.projects) {
+    // Explicit re-add carries the removal history and a fresh ID. Keep it when an older
+    // snapshot (even an empty one) has no replacement for that path.
+    if (wasProjectPathRemoved(local, project.path) && knowsRemovals(project, localRemovalIds) && !findProjectByCwd(projects, project.path)) {
+      projects.push(project);
+    }
+  }
+
+  const present = (id: string | null) => id !== null && projects.some((project) => project.id === id);
+  const activeProjectId = present(local.activeProjectId) ? local.activeProjectId
+    : present(incoming.activeProjectId) ? incoming.activeProjectId
+      : incoming.activeProjectId !== null ? (projects[0]?.id ?? null) : null;
+
+  return { projects, activeProjectId, ...(removals.length ? { removals } : {}) };
 }
 
 /**

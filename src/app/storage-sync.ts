@@ -11,8 +11,9 @@ import { CONFIG_STORAGE_KEY, loadConnectConfig } from '@features/settings/config
 import {
   PROJECTS_STORAGE_KEY,
   loadProjectsRegistry,
+  queueProjectsWrite,
+  reconcileProjectsRegistry,
   validateProjectsRegistry,
-  type ProjectsRegistry,
 } from '@features/projects/projects';
 import { PI_VIEWER_SESSIONS_STORAGE_KEY, loadAllSessionRecords } from '@core/session';
 import {
@@ -29,6 +30,17 @@ export interface StorageSyncCallbacks {
   onUiPreferencesUpdated?: (prefs: Record<string, unknown>) => void;
   onConnectConfigUpdated?: (config: Record<string, unknown>) => void;
   onProjectsUpdated?: (projects: Record<string, unknown>) => void;
+}
+
+function applyIncomingProjects(projects: Record<string, unknown>, callbacks: StorageSyncCallbacks): Record<string, unknown> {
+  const storage = window.localStorage;
+  const local = loadProjectsRegistry(storage).registry;
+  const incoming = validateProjectsRegistry(projects).registry;
+  const reconciled = reconcileProjectsRegistry(local, incoming);
+  storage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify(reconciled));
+  const payload = reconciled as unknown as Record<string, unknown>;
+  callbacks.onProjectsUpdated?.(payload);
+  return payload;
 }
 
 /**
@@ -77,40 +89,13 @@ export async function initStorageSynchronization(callbacks: StorageSyncCallbacks
       }
     }
 
-    // 3. Projects: Server is authoritative when it has an existing registry
-    if (serverStorage.projects) {
-      const serverValidation = validateProjectsRegistry(serverStorage.projects);
-      if (serverValidation.registry.projects.length > 0) {
-        const localActive = loadProjectsRegistry(window.localStorage).registry.activeProjectId;
-        const effectiveActive =
-          localActive && serverValidation.registry.projects.some((p) => p.id === localActive)
-            ? localActive
-            : serverValidation.registry.activeProjectId;
-
-        const syncedRegistry: ProjectsRegistry = {
-          ...serverValidation.registry,
-          activeProjectId: effectiveActive,
-        };
-
-        window.localStorage.setItem(
-          PROJECTS_STORAGE_KEY,
-          JSON.stringify(syncedRegistry)
-        );
-        serverStorage.projects = syncedRegistry as unknown as Record<string, unknown>;
-        callbacks.onProjectsUpdated?.(syncedRegistry as unknown as Record<string, unknown>);
-      } else {
-        const localProjects = loadProjectsRegistry(window.localStorage).registry;
-        if (localProjects && localProjects.projects.length > 0) {
-          migrationPatch.projects = localProjects as unknown as Record<string, unknown>;
-          serverStorage.projects = localProjects as unknown as Record<string, unknown>;
-        }
-      }
-    } else {
-      const localProjects = loadProjectsRegistry(window.localStorage).registry;
-      if (localProjects && localProjects.projects.length > 0) {
-        migrationPatch.projects = localProjects as unknown as Record<string, unknown>;
-        serverStorage.projects = localProjects as unknown as Record<string, unknown>;
-      }
+    // 3. Migrate local projects only when the server has no projects or removal history.
+    const remoteProjects = validateProjectsRegistry(serverStorage.projects).registry;
+    const localProjects = loadProjectsRegistry(window.localStorage).registry;
+    const hasRemoteProjects = Boolean(remoteProjects.projects.length || remoteProjects.removals?.length);
+    if (!hasRemoteProjects && (localProjects.projects.length || localProjects.removals?.length)) {
+      migrationPatch.projects = localProjects as unknown as Record<string, unknown>;
+      serverStorage.projects = migrationPatch.projects;
     }
 
     // 4. Sessions
@@ -178,9 +163,24 @@ export async function initStorageSynchronization(callbacks: StorageSyncCallbacks
 
     // If client had local data to migrate to server, upload it atomically
     if (Object.keys(migrationPatch).length > 0) {
-      const saved = await saveViewerStoragePi(migrationPatch);
+      const saved = await (migrationPatch.projects
+        ? queueProjectsWrite(() => saveViewerStoragePi({
+            ...migrationPatch,
+            // A queued user edit may already have superseded the migration snapshot.
+            projects: loadProjectsRegistry(window.localStorage).registry as unknown as Record<string, unknown>,
+          }))
+        : saveViewerStoragePi(migrationPatch));
       if (saved) {
         Object.assign(serverStorage, saved);
+      }
+    }
+
+    // Reconcile against current local state after all awaits: the user may have
+    // removed or re-added a project while startup IPC was in flight.
+    if (serverStorage.projects) {
+      const incoming = validateProjectsRegistry(serverStorage.projects).registry;
+      if (incoming.projects.length || incoming.removals?.length || hasRemoteProjects || migrationPatch.projects) {
+        serverStorage.projects = applyIncomingProjects(serverStorage.projects, callbacks);
       }
     }
 
@@ -249,24 +249,7 @@ export function handleRemoteStorageUpdate(
   }
 
   if (updated.projects) {
-    const remoteValidation = validateProjectsRegistry(updated.projects);
-    const localActive = loadProjectsRegistry(window.localStorage).registry.activeProjectId;
-    const effectiveActive =
-      localActive && remoteValidation.registry.projects.some((p) => p.id === localActive)
-        ? localActive
-        : remoteValidation.registry.activeProjectId;
-
-    const nextProjects: ProjectsRegistry = {
-      ...remoteValidation.registry,
-      activeProjectId: effectiveActive,
-    };
-
-    window.localStorage.setItem(
-      PROJECTS_STORAGE_KEY,
-      JSON.stringify(nextProjects)
-    );
-    updated.projects = nextProjects as unknown as Record<string, unknown>;
-    callbacks.onProjectsUpdated?.(nextProjects as unknown as Record<string, unknown>);
+    updated.projects = applyIncomingProjects(updated.projects, callbacks);
   }
 
   if (updated.sessions) {
