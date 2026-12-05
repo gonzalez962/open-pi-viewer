@@ -7,6 +7,17 @@ import { translate, type SupportedLocale } from '@shared/i18n';
 import { sanitizeCloneErrorMessage } from '../github-clone';
 
 const POLL_INTERVAL_MS = 2_000;
+const DISMISSED_JOBS_KEY = 'pi_viewer_dismissed_clone_jobs';
+
+function loadDismissedJobs(): Set<string> {
+  try {
+    const value: unknown = JSON.parse(window.localStorage.getItem(DISMISSED_JOBS_KEY) ?? '[]');
+    if (Array.isArray(value)) return new Set(value.filter((id): id is string => typeof id === 'string'));
+  } catch {
+    // Storage can be unavailable; Close still works for the current page.
+  }
+  return new Set();
+}
 
 interface GitHubCloneJobsProps {
   locale: SupportedLocale;
@@ -19,7 +30,7 @@ export function GitHubCloneJobs({ locale, refreshVersion, acceptedJobs, onSuccee
   const titleId = useId();
   const dialog = useRef<HTMLDialogElement>(null);
   const [open, setOpen] = useState(false);
-  const dismissed = useRef(new Set<string>());
+  const [dismissed] = useState(loadDismissedJobs);
   const observedRunning = useRef(new Set<string>());
   const toast = useToastManager();
   const { showToast } = toast;
@@ -40,8 +51,8 @@ export function GitHubCloneJobs({ locale, refreshVersion, acceptedJobs, onSuccee
         if (!Array.isArray(rows)) throw new Error('Invalid clone activity');
         const currentIds = new Set(rows.map(job => job.id));
         const runningIds = new Set(rows.filter(job => job.status === 'running').map(job => job.id));
-        for (const id of dismissed.current) if (!currentIds.has(id)) dismissed.current.delete(id);
-        const visibleRows = rows.filter(job => !dismissed.current.has(job.id));
+        for (const id of dismissed) if (!currentIds.has(id)) dismissed.delete(id);
+        const visibleRows = rows.filter(job => job.status === 'running' || !dismissed.has(job.id));
         setJobs(previous => [
           ...previous.filter(job => job.status !== 'running' && !currentIds.has(job.id)).slice(-100),
           ...visibleRows,
@@ -77,7 +88,7 @@ export function GitHubCloneJobs({ locale, refreshVersion, acceptedJobs, onSuccee
       disposed = true;
       clearTimeout(timer);
     };
-  }, [acceptedJobs, locale, onSucceeded, refreshVersion, showToast]);
+  }, [acceptedJobs, dismissed, locale, onSucceeded, refreshVersion, showToast]);
 
   async function cancel(id: string) {
     setCancelError(undefined);
@@ -92,7 +103,12 @@ export function GitHubCloneJobs({ locale, refreshVersion, acceptedJobs, onSuccee
   }
 
   function clearFinished() {
-    for (const job of jobs) if (job.status !== 'running') dismissed.current.add(job.id);
+    for (const job of jobs) if (job.status !== 'running') dismissed.add(job.id);
+    try {
+      window.localStorage.setItem(DISMISSED_JOBS_KEY, JSON.stringify([...dismissed]));
+    } catch {
+      // Keep the in-memory dismissal if the browser rejects persistence.
+    }
     setJobs(previous => previous.filter(job => job.status === 'running'));
     dialog.current?.close();
   }
