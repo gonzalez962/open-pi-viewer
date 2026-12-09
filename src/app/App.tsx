@@ -2401,19 +2401,19 @@ export const App: React.FC = () => {
                   <span className={isIndicatorActive ? 'prompt-job-count-accessible' : 'working-text'}>{t(selectedSessionJobCount === 1 ? 'jobs.count_one' : 'jobs.count_many', { count: selectedSessionJobCount })}</span>
                 )}
               </div>
-              <span id="prompt-status-hint" className="prompt-hint">
-                {isBusy
-                  ? t('prompt.hint_busy')
-                  : state.isResetting
-                    ? t('prompt.hint_resetting')
-                    : !state.isHydrated && isConnected
-                      ? t('prompt.hint_hydrating')
-                      : isConnected
-                        ? t('prompt.hint_ready')
+              {!isReadyToSend && (
+                <span id="prompt-status-hint" className="prompt-hint">
+                  {isBusy
+                    ? t('prompt.hint_busy')
+                    : state.isResetting
+                      ? t('prompt.hint_resetting')
+                      : !state.isHydrated && isConnected
+                        ? t('prompt.hint_hydrating')
                         : isConnecting
                           ? t('prompt.hint_connecting')
                           : t('prompt.hint_disabled')}
-              </span>
+                </span>
+              )}
             </div>
 
             <PendingAttachments key={JSON.stringify([projectsRegistry.activeProjectId, state.sessionId])} draftKey={JSON.stringify([projectsRegistry.activeProjectId, state.sessionId])} id="prompt-pending-attachments" hidden={secondaryPromptControlsHidden} files={attachedFiles} onRemove={removeAttachedFile} t={t} />
@@ -2448,25 +2448,23 @@ export const App: React.FC = () => {
                             ? t('prompt.placeholder_offline')
                             : isBusy
                               ? t('prompt.placeholder_busy')
-                              : t('prompt.placeholder_ready')
+                              : t('prompt.hint_ready')
                 }
                 disabled={!isReadyToSend && !canQueue}
                 aria-disabled={!isReadyToSend && !canQueue}
-                aria-describedby="prompt-status-hint"
+                aria-describedby={isReadyToSend ? undefined : "prompt-status-hint"}
                 rows={3}
               />
 
               {preferences.speech?.sttEnabled && (
-                <span id="prompt-mic-options" className="prompt-secondary-slot" hidden={secondaryPromptControlsHidden}>
-                  <PromptMicButton
-                    preferences={preferences.speech}
-                    onRecordingChange={setIsPromptRecording}
-                    onTranscription={(transcribedText) => {
-                      setPrompt((prev) => (prev ? `${prev} ${transcribedText}` : transcribedText));
-                    }}
-                    disabled={isBusy}
-                  />
-                </span>
+                <PromptMicButton
+                  preferences={preferences.speech}
+                  onRecordingChange={setIsPromptRecording}
+                  onTranscription={(transcribedText) => {
+                    setPrompt((prev) => (prev ? `${prev} ${transcribedText}` : transcribedText));
+                  }}
+                  disabled={isBusy}
+                />
               )}
             </div>
 
@@ -2486,10 +2484,7 @@ export const App: React.FC = () => {
                 open: mobilePromptOptionsExpanded,
                 lockedOpen: isPromptRecording,
                 onToggle: () => setMobilePromptOptionsOpen(open => !open),
-                relatedIds: [
-                  ...(attachedFiles.length > 0 ? ['prompt-pending-attachments'] : []),
-                  ...(preferences.speech?.sttEnabled ? ['prompt-mic-options'] : []),
-                ],
+                relatedIds: attachedFiles.length > 0 ? ['prompt-pending-attachments'] : [],
               } : undefined}
               gentleMode={isWebShim() && isConnected ? state.gentleMode : null}
               modelInfo={effectiveModelInfo}

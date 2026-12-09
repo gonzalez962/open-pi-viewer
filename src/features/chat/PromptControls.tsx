@@ -148,6 +148,7 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
   const confirmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const secondaryControlsId = useId();
   const stopId = useId();
+  const gentleModeTooltipId = useId();
   const secondaryControlsHidden = mobileOptions?.open === false;
   const pendingAttachmentCount = attachedFiles?.length ?? 0;
   const displayedGentleMode = gentleMode?.trim().replace(/^Permissions:\s*/i, '');
@@ -354,6 +355,10 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
     : modelInfo;
 
   const activeModelName = effectiveModel?.name || effectiveModel?.id || t('prompt_controls.default_model');
+  const modelNameCharacters = Array.from(activeModelName);
+  const compactModelName = modelNameCharacters.length > 15
+    ? `${modelNameCharacters.slice(0, 14).join('')}…`
+    : activeModelName;
   const supportsFiles = supportsFilesProp ?? modelSupportsFiles(effectiveModel);
   const supportedCategories = getSupportedAttachmentCategories(effectiveModel);
   const supportsReasoning = Boolean(
@@ -494,7 +499,6 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
               <span className="stats-tokens">{formatTokens(contextTokens)}</span>
               <span className="stats-separator">/</span>
               <span className="stats-limit">{formatTokens(contextWindow)}</span>
-              <span className="stats-percent">({formatPercent(usagePercent)}%)</span>
             </>
           ) : (
             <span>{formatTokens(contextTokens)} tokens</span>
@@ -587,13 +591,12 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
             disabled={!isConnected || isBusy}
             aria-expanded={isFileAttachOpen}
             aria-haspopup="menu"
+            aria-label={t('prompt_controls.attach_file')}
             title={t('prompt_controls.attach_file_title')}
           >
             <svg className="control-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
             </svg>
-            <span className="control-text text-fg-default">{t('prompt_controls.attach_file')}</span>
-            <span className="chevron-icon" aria-hidden="true">▾</span>
           </button>
 
           {isFileAttachOpen && (
@@ -728,7 +731,6 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
           <span className="control-text profile-name">
             {activeProfileName || t('prompt_controls.profiles_none_global')}
           </span>
-          <span className="chevron-icon" aria-hidden="true">▾</span>
         </button>
 
         {isProfileOpen && (
@@ -861,15 +863,15 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
           disabled={!isConnected || isBusy || isChangingModel}
           aria-expanded={isModelOpen}
           aria-haspopup="listbox"
-          title={t('prompt_controls.select_model_title')}
+          aria-label={activeModelName}
+          title={activeModelName}
         >
           <svg className="control-icon" viewBox="0 0 16 16" width="13" height="13" fill="currentColor" aria-hidden="true">
             <path d="M8 1a2 2 0 0 1 2 2v1h3.5a1.5 1.5 0 0 1 1.5 1.5v7a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 1 12.5v-7A1.5 1.5 0 0 1 2.5 4H6V3a2 2 0 0 1 2-2zm-2 4H2.5a.5.5 0 0 0-.5.5v7a.5.5 0 0 0 .5.5h11a.5.5 0 0 0 .5-.5v-7a.5.5 0 0 0-.5-.5H10v1a1 1 0 0 1-2 0V5H6V4zm2-2a1 1 0 0 0-1 1v1h2V3a1 1 0 0 0-1-1z" />
             <circle cx="5.5" cy="8.5" r="1" />
             <circle cx="10.5" cy="8.5" r="1" />
           </svg>
-          <span className="control-text model-name">{activeModelName}</span>
-          <span className="chevron-icon" aria-hidden="true">▾</span>
+          <span className="control-text model-name">{compactModelName}</span>
         </button>
 
         {isModelOpen && (
@@ -955,7 +957,6 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
                 ? t(`thinking_level.${effectiveThinkingLevel}` as TranslationKey)
                 : t('thinking_level.medium')}
             </span>
-            <span className="chevron-icon" aria-hidden="true">▾</span>
           </button>
 
           {isThinkingOpen && (
@@ -1040,7 +1041,6 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
           <span className="control-text mcp-label">
             MCP {mcpActiveCount ?? 0}/{mcpTotalCount ?? 0}
           </span>
-          <span className="chevron-icon" aria-hidden="true">▾</span>
         </button>
 
         {isMcpOpen && (
@@ -1177,7 +1177,6 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
           <span className="control-text ext-label">
             Ext {piActiveCount ?? 0}/{piTotalCount ?? 0}
           </span>
-          <span className="chevron-icon" aria-hidden="true">▾</span>
         </button>
 
         {isExtOpen && (
@@ -1337,7 +1336,6 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
             aria-haspopup="dialog"
           >
             <span className="control-icon-emoji" aria-hidden="true">🧠</span>
-            <span className="control-text engram-project-name">{engramProject}</span>
             {cloudStatus?.configured && (
               <span
                 className={`engram-cloud-dot ${
@@ -1580,10 +1578,10 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
       )}
       {attachmentNotice && <span className="prompt-attachment-notice" role="status">{attachmentNotice}</span>}
       {selectors}
-      {normalizedGentleMode && (
-        <span className="prompt-gentle-mode" role="status" aria-label="Gentle" title="Permissions">
-          {showGentleFire && <span aria-hidden="true">🔥</span>}
-          <span>{displayedGentleMode}</span>
+      {showGentleFire && (
+        <span className="prompt-gentle-mode" role="status" aria-label="Gentle" aria-describedby={gentleModeTooltipId} tabIndex={0}>
+          <span aria-hidden="true">🔥</span>
+          <span className="prompt-gentle-tooltip" id={gentleModeTooltipId} role="tooltip">{displayedGentleMode}</span>
         </span>
       )}
     </div>

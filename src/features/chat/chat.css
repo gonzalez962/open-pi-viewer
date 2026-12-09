@@ -987,18 +987,27 @@
 .prompt-gentle-mode {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 4px 8px;
-  border: 1px solid var(--border-muted);
-  border-radius: var(--radius-md);
-  color: var(--fg-default);
+  position: relative;
+  padding: 4px;
   font-size: 11px;
-  overflow-wrap: anywhere;
-  min-width: 0;
 }
 
-.prompt-gentle-mode svg {
-  flex: none;
+.prompt-gentle-tooltip {
+  display: none;
+  position: absolute;
+  z-index: 120;
+  inset-block-end: 100%;
+  inset-inline-end: 0;
+  width: max-content;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--fg-default);
+}
+
+.prompt-gentle-mode:hover .prompt-gentle-tooltip,
+.prompt-gentle-mode:focus-within .prompt-gentle-tooltip {
+  display: block;
 }
 
 /* Keep the desktop flex layout and mobile popover anchor unchanged. */
@@ -1105,6 +1114,13 @@
   user-select: none;
 }
 
+@media (width > 768px) {
+  .thinking-btn {
+    gap: 5px;
+    padding: 4px 9px;
+  }
+}
+
 .prompt-control-btn:hover:not(:disabled) {
   border-color: var(--border-active);
   color: var(--fg-default);
@@ -1135,6 +1151,12 @@
 .control-icon-emoji {
   font-size: 12px;
   line-height: 1;
+}
+
+.thinking-btn > .control-icon-emoji {
+  flex: 0 0 14px;
+  min-inline-size: 0;
+  text-align: center;
 }
 
 .control-text {
@@ -1216,11 +1238,6 @@
 
 .stats-separator {
   opacity: 0.5;
-}
-
-.stats-percent {
-  opacity: 0.75;
-  font-size: 10px;
 }
 
 /* Prompt Popovers (rendered upwards above prompt controls) */
@@ -3039,9 +3056,14 @@
 }
 
 /* File Attachment Selector & Popover */
-.file-attach-btn {
-  /* Inherits prompt-control-btn base */
+.prompt-control-btn.file-attach-btn {
+  --attach-size: 23px;
+  inline-size: var(--attach-size);
+  block-size: var(--attach-size);
+  padding: 0;
+  justify-content: center;
 }
+
 
 .file-attach-popover {
   min-width: 240px;
@@ -4041,13 +4063,6 @@
   color: var(--fg-default);
 }
 
-.engram-project-name {
-  max-width: 140px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .engram-enroll-trigger {
   cursor: pointer;
   background: rgba(245, 158, 11, 0.15);
@@ -4361,10 +4376,6 @@
     display: none;
   }
 
-  .stats-btn .stats-percent {
-    display: none;
-  }
-
   .prompt-hint {
     font-size: 10.5px;
   }
@@ -4419,6 +4430,10 @@
     font-size: 11px;
     gap: 5px;
     min-height: 30px;
+  }
+
+  .prompt-control-btn.file-attach-btn {
+    --attach-size: 30px;
   }
 
   .model-name {
@@ -4511,6 +4526,10 @@
     font-size: 10.5px;
     gap: 4px;
     min-height: 28px;
+  }
+
+  .prompt-control-btn.file-attach-btn {
+    --attach-size: 28px;
   }
 
   .model-name {
