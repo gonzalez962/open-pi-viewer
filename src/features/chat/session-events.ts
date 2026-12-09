@@ -75,10 +75,18 @@ export interface SessionEventControllerOptions {
   onAttention?: (event: ProjectAttentionEvent) => boolean | void;
 }
 
+type QuestionToolName = 'ask_user_choice' | 'ask_user_question';
+
+const freeTextControls: Record<QuestionToolName, string> = {
+  ask_user_choice: 'Type your answer',
+  ask_user_question: 'Type something.',
+};
+
 interface QuestionTool {
   cwd: string;
   sessionId: string;
   toolCallId: string;
+  toolName: QuestionToolName;
   args: unknown;
 }
 
@@ -91,6 +99,40 @@ interface PendingDialogRequest {
   cwd?: string;
   method?: string;
   sessionFile?: string;
+}
+
+function isQuestionTool(name: unknown): name is QuestionToolName {
+  return name === 'ask_user_question' || name === 'ask_user_choice';
+}
+
+export interface PendingPromptSnapshot {
+  cwd?: string;
+  sessionId?: string;
+  sessionFile?: string;
+  messages?: unknown[];
+  pendingExtensionPrompts?: ExtensionUiRequest[];
+}
+
+function snapshotQuestionTools(event: PendingPromptSnapshot): QuestionTool[] {
+  if (typeof event.cwd !== 'string' || !event.cwd.trim() || typeof event.sessionId !== 'string' || !event.sessionId.trim() || !Array.isArray(event.messages)) return [];
+  const cwd = normalizeWorkingDirectory(event.cwd);
+  const sessionId = event.sessionId;
+  const calls: QuestionTool[] = [];
+  const finished = new Set<string>();
+  for (const message of event.messages as Array<Record<string, unknown> | null>) {
+    if (message?.role === 'toolResult' && typeof message.toolCallId === 'string') {
+      finished.add(message.toolCallId);
+    } else if (message?.role === 'assistant' && Array.isArray(message.content)) {
+      for (const block of message.content as Array<Record<string, unknown> | null>) {
+        if (block?.type !== 'toolCall' && block?.type !== 'tool_call') continue;
+        const toolName = typeof block.name === 'string' ? block.name : block.toolName;
+        if (typeof block.id === 'string' && block.id && isQuestionTool(toolName)) {
+          calls.push({ cwd, sessionId, toolCallId: block.id, toolName, args: block.arguments !== undefined ? block.arguments : block.args });
+        }
+      }
+    }
+  }
+  return calls.filter(call => !finished.has(call.toolCallId));
 }
 
 /**
@@ -142,12 +184,12 @@ export class SessionEventController {
     const cwd = normalizeWorkingDirectory(event.cwd);
     const index = this.questionTools.findIndex(tool => tool.cwd === cwd && tool.sessionId === event.sessionId && tool.toolCallId === event.toolCallId);
     if (index !== -1) this.questionTools.splice(index, 1);
-    if (event.type === 'tool_execution_start' && (event.toolName === 'ask_user_question' || event.toolName === 'ask_user_choice')) {
-      this.questionTools.push({ cwd, sessionId: event.sessionId, toolCallId: event.toolCallId, args: event.args });
+    if (event.type === 'tool_execution_start' && isQuestionTool(event.toolName)) {
+      this.questionTools.push({ cwd, sessionId: event.sessionId, toolCallId: event.toolCallId, toolName: event.toolName, args: event.args });
     }
   }
 
-  private descriptionsFor(request: ExtensionUiRequest): Array<string | undefined> | undefined {
+  private descriptionsFor(request: ExtensionUiRequest, questionTools: readonly QuestionTool[]): Array<string | undefined> | undefined {
     if (!request.cwd || typeof request.sessionId !== 'string' || !request.sessionId || request.method !== 'select' || !request.options?.length || !request.title) return undefined;
     const cwd = normalizeWorkingDirectory(request.cwd);
     const step = parseQuestionStepInfo(request.title);
@@ -156,8 +198,9 @@ export class SessionEventController {
     const multi = rawOptions[rawOptions.length - 1] === 'Done' && rawOptions.slice(0, -1).every(option => /^\[[ xX]\] /.test(option));
     if (multi) rawOptions.pop();
     const labels = multi ? rawOptions.map(option => option.slice(4)) : rawOptions;
-    const matches: Array<Array<string | undefined>> = [];
-    for (const tool of this.questionTools) {
+    const exactMatches: Array<Array<string | undefined>> = [];
+    const matchesWithFreeText: Array<Array<string | undefined>> = [];
+    for (const tool of questionTools) {
       if (tool.cwd !== cwd || tool.sessionId !== request.sessionId || !tool.args || typeof tool.args !== 'object') continue;
       const args = tool.args as Record<string, unknown>;
       const questions = Array.isArray(args.questions) ? args.questions : [args];
@@ -174,10 +217,16 @@ export class SessionEventController {
         }
         if (!titles.includes(request.title!)) return;
         const options = question.options;
-        if (options.length !== labels.length || options.some((option, i) => !option || typeof option !== 'object' || (option as Record<string, unknown>).label !== labels[i])) return;
-        matches.push(options.map(option => typeof option.description === 'string' ? option.description : undefined));
+        const exact = options.length === labels.length;
+        const hasFreeText = !multi && labels.length === options.length + 1 && labels[options.length] === freeTextControls[tool.toolName];
+        if ((!exact && !hasFreeText) || options.some((option, i) => !option || typeof option !== 'object' || (option as Record<string, unknown>).label !== labels[i])) return;
+        const descriptions = options.map(option => typeof option.description === 'string' ? option.description : undefined);
+        if (exact) exactMatches.push(descriptions);
+        else matchesWithFreeText.push([...descriptions, undefined]);
       });
     }
+    // A configured marker label wins over interpreting that row as a control.
+    const matches = exactMatches.length ? exactMatches : matchesWithFreeText;
     return matches.length === 1 ? matches[0] : undefined;
   }
 
@@ -275,31 +324,25 @@ export class SessionEventController {
       if (typeof event.sessionId === 'string' && Array.isArray(event.activeJobs)) {
         this.options.dispatch({ type: 'JOB_SNAPSHOT', payload: { sessionId: event.sessionId, jobs: event.activeJobs as string[] }, targetProjectId });
       }
-      const restoredRequests = (event.pendingExtensionPrompts as ExtensionUiRequest[] ?? []).map(request => ({
-        ...request, cwd: request.cwd ?? event.cwd,
-        sessionId: request.sessionId ?? event.sessionId, sessionFile: request.sessionFile ?? event.sessionFile,
-      }));
-      if (selected && event.sessionId && selected !== event.sessionId) {
-        for (const request of restoredRequests) void this.handleExtensionUiRequest(request);
-        return;
+      if (!selected || !event.sessionId || selected === event.sessionId) {
+        this.options.dispatch({
+          type: 'SESSION_READY', targetProjectId,
+          payload: {
+            sessionId: event.sessionId as string,
+            sessionFile: event.sessionFile as string,
+            messages: hydrateChatMessages(event.messages as unknown[] ?? []),
+            todo: parseTodo(event.todo) ?? todoFromHistory(event.messages as unknown[] ?? []),
+            activity: event.activity as 'idle' | 'busy' | 'waiting',
+            activeJobs: Array.isArray(event.activeJobs) ? event.activeJobs as string[] : undefined,
+            ...(web ? {
+              liveSnapshot: true,
+              gentleMode: typeof event.gentleMode === 'string' && event.gentleMode.trim() ? event.gentleMode : null,
+            } : {}),
+            hasMore: Boolean(event.hasMore),
+          },
+        });
       }
-      this.options.dispatch({
-        type: 'SESSION_READY', targetProjectId,
-        payload: {
-          sessionId: event.sessionId as string,
-          sessionFile: event.sessionFile as string,
-          messages: hydrateChatMessages(event.messages as unknown[] ?? []),
-          todo: parseTodo(event.todo) ?? todoFromHistory(event.messages as unknown[] ?? []),
-          activity: event.activity as 'idle' | 'busy' | 'waiting',
-          activeJobs: Array.isArray(event.activeJobs) ? event.activeJobs as string[] : undefined,
-          ...(web ? {
-            liveSnapshot: true,
-            gentleMode: typeof event.gentleMode === 'string' && event.gentleMode.trim() ? event.gentleMode : null,
-          } : {}),
-          hasMore: Boolean(event.hasMore),
-        },
-      });
-      for (const request of restoredRequests) void this.handleExtensionUiRequest(request);
+      this.restorePendingExtensionPrompts(event as RpcEventBase & PendingPromptSnapshot);
       return;
     }
 
@@ -676,17 +719,36 @@ export class SessionEventController {
     }
   }
 
-  /**
-   * Handle an interactive extension UI dialog request (select, input, confirm).
-   * Prompts the user through the dialog adapter and sends the response back to Pi RPC.
-   * Adapter failures can trigger best-effort cancellation; failed web submissions are never replayed.
-   */
+  /** Restore pending dialogs using only the raw history from their snapshot, not the live cache. */
+  public restorePendingExtensionPrompts(snapshot: PendingPromptSnapshot): void {
+    const { cwd, sessionId, sessionFile, pendingExtensionPrompts } = snapshot;
+    if (!pendingExtensionPrompts?.length) return;
+    const questionTools = snapshotQuestionTools(snapshot);
+    for (const request of pendingExtensionPrompts) {
+      const ownedRequest = {
+        ...request, cwd: request.cwd ?? cwd,
+        sessionId: request.sessionId ?? sessionId, sessionFile: request.sessionFile ?? sessionFile,
+      };
+      const sameFile = typeof sessionFile === 'string' && !!sessionFile.trim() && ownedRequest.sessionFile === sessionFile;
+      void this.showExtensionUiRequest(ownedRequest, sameFile ? questionTools : []);
+    }
+  }
+
   private rememberExpiredWebDialog(key: string) {
     this.expiredWebDialogs.add(key);
     if (this.expiredWebDialogs.size > 256) this.expiredWebDialogs.delete(this.expiredWebDialogs.values().next().value!);
   }
 
-  public async handleExtensionUiRequest(request: ExtensionUiRequest): Promise<void> {
+  /**
+   * Handle an interactive extension UI dialog request (select, input, confirm).
+   * Prompts the user through the dialog adapter and sends the response back to Pi RPC.
+   * Adapter failures can trigger best-effort cancellation; failed web submissions are never replayed.
+   */
+  public handleExtensionUiRequest(request: ExtensionUiRequest): Promise<void> {
+    return this.showExtensionUiRequest(request, this.questionTools);
+  }
+
+  private async showExtensionUiRequest(request: ExtensionUiRequest, questionTools: readonly QuestionTool[]): Promise<void> {
     const id = typeof request.id === 'string' ? request.id.trim() : '';
     if (!id) {
       return;
@@ -702,7 +764,7 @@ export class SessionEventController {
       ? this.options.getProjectSessionId(targetProjectId)
       : (!reqCwd || (activeCwd && normalizeWorkingDirectory(reqCwd) === normalizeWorkingDirectory(activeCwd)) ? this.options.getCurrentSessionId() : null);
     const originSessionId = request.sessionId ?? (!request.sessionFile ? currentSession ?? undefined : undefined);
-    const descriptions = this.descriptionsFor(request);
+    const descriptions = this.descriptionsFor(request, questionTools);
     const { optionDescriptions: _untrustedDescriptions, ...trustedRequest } = request;
     const dialogRequest = { ...trustedRequest, cwd: originCwd, sessionId: originSessionId, ...(descriptions ? { optionDescriptions: descriptions } : {}) };
     const web = isWebShim();

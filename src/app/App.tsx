@@ -369,10 +369,13 @@ export const App: React.FC = () => {
               : 'Connected to fresh session',
         },
       });
-      restoreExtensionPrompts((res.pendingExtensionPrompts ?? []).map(request => ({
-        ...request, cwd: request.cwd ?? res.canonicalCwd,
-        sessionId: request.sessionId ?? res.sessionId, sessionFile: request.sessionFile ?? res.sessionFile,
-      })));
+      restorePendingExtensionPrompts({
+        cwd: res.canonicalCwd,
+        sessionId: res.sessionId,
+        sessionFile: res.sessionFile,
+        messages: res.messages,
+        pendingExtensionPrompts: res.pendingExtensionPrompts,
+      });
     },
     onConnectError: (err: string, cfg?: ConnectConfig) => {
       const matched = cfg?.workingDirectory
@@ -846,7 +849,7 @@ export const App: React.FC = () => {
   // requestFileTreeRefresh (workspace), setStorageWarning (connection) and
   // startConnection/cancelConnection (connection) all cross feature lines and arrive as
   // injected callbacks - the hook itself imports none of those features.
-  const restoreExtensionPrompts = useSessionEvents({
+  const { restoreExtensionPrompts, restorePendingExtensionPrompts } = useSessionEvents({
     config,
     sessionId: state.sessionId,
     projectSessionIds: Object.fromEntries(Object.entries(multiProjectState.projects).map(([id, project]) => [id, project.sessionId])),
