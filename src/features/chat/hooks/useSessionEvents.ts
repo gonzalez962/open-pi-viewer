@@ -8,7 +8,7 @@ import {
   type DiscoveredEnvironment,
   type DiscoverEnvironmentPayload,
 } from '@infra/bridge';
-import { SessionEventController, shouldRefreshWorkspaceOnEvent, type ProjectAttentionEvent } from '@features/chat/session-events';
+import { SessionEventController, shouldRefreshWorkspaceOnEvent, type PendingPromptSnapshot, type ProjectAttentionEvent } from '@features/chat/session-events';
 import type { ExtensionUiDialogAdapter } from '@core/protocol';
 import type { ChatAction } from '@core/reducer';
 import type { ConnectConfig } from '@core/types/connection';
@@ -304,7 +304,7 @@ export function useSessionEvents({
   discoverEnvironmentFn,
   onDiscoverySettled,
   onMissingConfiguration,
-}: UseSessionEventsOptions): (requests: ExtensionUiRequest[]) => void {
+}: UseSessionEventsOptions) {
   // Dynamic references avoiding stale closures in bridge listeners.
   const configRef = useRef<ConnectConfig>(config);
   configRef.current = config;
@@ -416,7 +416,12 @@ export function useSessionEvents({
     // effect exactly (this repository has no ESLint step to satisfy or suppress).
   }, []);
 
-  return (requests) => {
-    for (const request of requests) void sessionEventControllerRef.current?.handleExtensionUiRequest(request);
+  return {
+    restoreExtensionPrompts: (requests: ExtensionUiRequest[]) => {
+      for (const request of requests) void sessionEventControllerRef.current?.handleExtensionUiRequest(request);
+    },
+    restorePendingExtensionPrompts: (snapshot: PendingPromptSnapshot) => {
+      sessionEventControllerRef.current?.restorePendingExtensionPrompts(snapshot);
+    },
   };
 }

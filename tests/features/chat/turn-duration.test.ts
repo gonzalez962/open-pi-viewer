@@ -44,23 +44,28 @@ after(async () => { await browser?.close(); });
 
 type Owner = typeof owner;
 type Model = typeof model;
-async function withViewer(run: (page: Page) => Promise<void>) {
+type InitialConnect = Pick<import('../../../src/core/types/connection').ConnectResult, 'activity' | 'pendingExtensionPrompts'> & { messages: object[] };
+type UiResponse = import('../../../src/core/types/events').ExtensionUiResponsePayload;
+
+async function withViewer(run: (page: Page) => Promise<void>, initialConnect?: InitialConnect) {
   const page = await browser.newPage();
   try {
     page.setDefaultTimeout(5000);
     await page.route('**/*', route => route.request().url() === `${origin}/`
       ? route.fulfill({ contentType: 'text/html', body: '<div id="root"></div>' })
       : route.abort());
-    const init = (defaults: { owner: Owner; model: Model }) => {
+    const init = (defaults: { owner: Owner; model: Model; initialConnect?: InitialConnect }) => {
       const { owner, messages = [] } = JSON.parse(sessionStorage.getItem('fixture-reopen') ?? 'null') ?? defaults;
+      const fixtureUiResponses: UiResponse[] = [];
       const callbacks = new Map<number, (event: object) => void>();
       const listeners = new Map<string, Set<number>>();
       let next = 1;
       let elapsed = 0;
-      const promptCommands: { command: string; payload?: { id: string; message: string; streamingBehavior?: string } }[] = [];
+      const promptCommands: { command: string; payload?: { id: string; message?: string; streamingBehavior?: string } }[] = [];
       Date.now = () => 1704067200000 + elapsed;
       performance.now = () => elapsed;
       Object.assign(window, {
+        fixtureUiResponses,
         isTauri: true,
         __TAURI_INTERNALS__: {
           transformCallback(callback: (event: object) => void) {
@@ -69,7 +74,7 @@ async function withViewer(run: (page: Page) => Promise<void>) {
             return id;
           },
           unregisterCallback(id: number) { callbacks.delete(id); },
-          async invoke(command: string, args: { event: string; handler: number; eventId: number; payload?: { id: string; message: string; streamingBehavior?: string } }) {
+          async invoke(command: string, args: { event: string; handler: number; eventId: number; payload?: UiResponse & { message?: string; streamingBehavior?: string } }) {
             if (command === 'plugin:event|listen') {
               if (!listeners.has(args.event)) listeners.set(args.event, new Set());
               listeners.get(args.event)!.add(args.handler);
@@ -79,11 +84,15 @@ async function withViewer(run: (page: Page) => Promise<void>) {
               listeners.get(args.event)?.delete(args.eventId);
               return null;
             }
-            if (command === 'connect') return { ...owner, canonicalCwd: owner.cwd, connected: true, messages, activity: 'idle', model: defaults.model };
+            if (command === 'connect') return { ...owner, canonicalCwd: owner.cwd, connected: true, messages, activity: 'idle', model: defaults.model, ...defaults.initialConnect };
             if (['send_prompt', 'abort', 'new_session', 'reset_session'].includes(command)) {
               promptCommands.push({ command, payload: args?.payload });
             }
             if (command === 'send_prompt') return { accepted: true, id: args.payload?.id };
+            if (command === 'send_extension_ui_response' && args.payload) {
+              fixtureUiResponses.push(args.payload);
+              return { id: args.payload.id, success: true };
+            }
             if (command === 'get_custom_providers') return { providers: {} };
             if (command === 'get_mcp_servers') return { servers: [] };
             if (command === 'get_sdd_profiles') return { profiles: [] };
@@ -105,19 +114,71 @@ async function withViewer(run: (page: Page) => Promise<void>) {
     };
     await page.addInitScript({ content: `(() => {
       const __name = value => value;
-      (${init.toString()})(${JSON.stringify({ owner, model })});
+      (${init.toString()})(${JSON.stringify({ owner, model, initialConnect })});
     })()` });
     await page.goto(origin);
-    await mount(page);
+    await mount(page, initialConnect?.pendingExtensionPrompts?.[0]?.title);
     await run(page);
   } finally {
     await page.close();
   }
 }
 
-async function mount(page: Page) {
+for (const name of ['ask_user_choice', 'ask_user_question']) {
+  test(`S2.1 restores ${name} descriptions on initial connect and sends the original selection`, () => {
+    const question = {
+      question: 'Which delivery method should we use?',
+      options: [
+        { label: 'Morning delivery', description: 'Arrives before noon.' },
+        { label: 'Evening delivery', description: 'Arrives after six.' },
+      ],
+    };
+    const labels = question.options.map(option => option.label);
+    const requestId = 'connect-prompt';
+    const initialConnect: InitialConnect = {
+      activity: 'waiting',
+      messages: [user, {
+        ...toolCall,
+        content: [{ type: 'toolCall', id: 'call_connect_question', name,
+          arguments: name === 'ask_user_question' ? { questions: [question] } : question }],
+      }],
+      pendingExtensionPrompts: [{
+        type: 'extension_ui_request', id: requestId, method: 'select', title: question.question, options: labels,
+      }],
+    };
+
+    return withViewer(async page => {
+      const choices = page.getByRole('contentinfo').locator('.extension-prompt-choice-item');
+      assert.deepEqual(await choices.locator('.extension-prompt-choice-label').allTextContents(), labels);
+      const descriptions = await choices.evaluateAll(items => items.map(item => {
+        const description = item.querySelector('button + .extension-prompt-choice-description');
+        return description?.getClientRects().length ? description.textContent : null;
+      }));
+
+      // Check the existing response behavior before asserting the missing descriptions.
+      await choices.getByRole('option').filter({ hasText: labels[1] }).click();
+      await page.getByRole('contentinfo').locator('.extension-prompt-footer-actions .btn-extension-prompt-primary').click();
+      const response = await page.waitForFunction(() => {
+        if (!('fixtureUiResponses' in window) || !Array.isArray(window.fixtureUiResponses)) throw new Error('missing fixture response recorder');
+        return window.fixtureUiResponses.length > 0 && window.fixtureUiResponses;
+      }, undefined, { timeout: 5000 });
+      await choices.first().waitFor({ state: 'hidden' });
+      assert.deepEqual(await response.jsonValue(), [{
+        id: requestId, method: 'select', value: labels[1], cwd: owner.cwd, sessionFile: owner.sessionFile,
+      }]);
+      assert.deepEqual(descriptions, question.options.map(option => option.description),
+        'initial connect should restore both tool-call descriptions below their labels');
+    }, initialConnect);
+  });
+}
+
+async function mount(page: Page, pendingTitle?: string) {
   await page.addScriptTag({ content: script });
-  await page.locator('.model-name').getByText(model.id, { exact: true }).waitFor();
+  // A restored dialog replaces the prompt form, including its model indicator.
+  const ready = pendingTitle
+    ? page.getByRole('contentinfo').getByText(pendingTitle, { exact: true })
+    : page.locator('.model-name').getByText(model.id, { exact: true });
+  await ready.waitFor();
 }
 
 async function reopen(page: Page, owner: Owner, messages: object[]) {

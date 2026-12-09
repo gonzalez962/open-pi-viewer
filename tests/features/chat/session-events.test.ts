@@ -209,6 +209,103 @@ for (const transport of ['web', 'native'] as const) {
   );
 }
 
+const restoredQuestion = {
+  question: 'Which delivery method should we use?',
+  options: [
+    { label: 'Morning delivery', description: 'Arrives before noon.' },
+    { label: 'Evening delivery', description: 'Arrives after six.' },
+  ],
+};
+
+async function restoreSnapshotQuestion(
+  toolName: 'ask_user_choice' | 'ask_user_question',
+  finished = false,
+  trailingControl?: string,
+  scenario?: 'different-file' | 'missing-file' | 'ambiguous',
+) {
+  const owner = { cwd: '/repo', sessionId: 'restored', sessionFile: '/repo/restored.jsonl' };
+  const requestOwner = scenario === 'different-file' ? { ...owner, sessionFile: '/repo/other.jsonl' } : owner;
+  const router = new ScopedExtensionUiDialogs();
+  const responses: ExtensionUiResponsePayload[] = [];
+  const controller = new SessionEventController({
+    getCurrentConfig: () => ({ nodePath: 'node', piEntrypoint: 'pi.js', workingDirectory: owner.cwd }),
+    getCurrentSessionId: () => null,
+    dispatch: () => {},
+    dialogAdapter: router.asAdapter(),
+    sendExtensionUiResponseFn: async payload => {
+      responses.push(payload);
+      return { id: payload.id, success: true };
+    },
+  });
+  const labels = restoredQuestion.options.map(option => option.label);
+  if (trailingControl !== undefined) labels.push(trailingControl);
+  const toolCallId = 'snapshot-call';
+  const args = toolName === 'ask_user_question' ? { questions: [restoredQuestion] } : restoredQuestion;
+  controller.handleEvent({
+    type: 'runtime_snapshot', ...owner, activity: 'waiting',
+    sessionFile: scenario === 'missing-file' ? undefined : owner.sessionFile,
+    messages: [
+      { role: 'assistant', content: [{ type: 'toolCall', id: toolCallId, name: toolName, arguments: args }] },
+      ...(scenario === 'ambiguous' ? [{ role: 'assistant', content: [{ type: 'toolCall', id: 'another-call', name: toolName, arguments: args }] }] : []),
+      ...(finished ? [{ role: 'toolResult', toolCallId, toolName, content: [{ type: 'text', text: 'Finished' }], isError: false }] : []),
+    ],
+    pendingExtensionPrompts: [{
+      type: 'extension_ui_request', id: 'snapshot-prompt', method: 'select',
+      title: restoredQuestion.question, options: labels,
+      sessionFile: scenario === 'different-file' || scenario === 'missing-file' ? requestOwner.sessionFile : undefined,
+      optionDescriptions: ['Untrusted first description', 'Untrusted second description'],
+    }],
+  });
+
+  const queue = router.forOwner(requestOwner);
+  const dialog = queue.getActiveDialog();
+  assert.ok(dialog, 'the snapshot should restore a dialog for its session');
+  const markup = renderToStaticMarkup(React.createElement(ExtensionUiPromptBar, {
+    dialog, onSelect: () => {}, onMultiSelectSubmit: () => {}, onInput: () => {}, onConfirm: () => {}, onCancel: () => {},
+  }));
+  assert.deepStrictEqual(responses, []);
+  assert.strictEqual(queue.resolveByItemKey(dialog.itemKey, dialog.request.options![1]), true);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.deepStrictEqual(responses, [{
+    id: 'snapshot-prompt', method: 'select', value: labels[1], cwd: requestOwner.cwd, sessionFile: requestOwner.sessionFile,
+  }]);
+  assert.strictEqual(queue.getActiveDialog(), null);
+  assert.doesNotMatch(markup, /Untrusted (first|second) description/);
+
+  const renderedChoices = [...markup.matchAll(/<span class="extension-prompt-choice-label">([^<]*)<\/span><\/button>(?:<span[^>]*class="extension-prompt-choice-description">([^<]*)<\/span>)?/g)];
+  assert.deepStrictEqual(renderedChoices.map(choice => choice[1]), labels);
+  return renderedChoices.map(choice => choice[2]);
+}
+
+for (const [spec, toolName, marker] of [
+  ['S1.1', 'ask_user_choice', 'Type your answer'],
+  ['S1.2', 'ask_user_question', 'Type something.'],
+] as const) {
+  test(`${spec}: snapshot question descriptions render below labels for ${toolName}`, async () => {
+    assert.deepStrictEqual(
+      await restoreSnapshotQuestion(toolName),
+      restoredQuestion.options.map(option => option.description),
+      'the two restored options should show their corresponding tool-call descriptions',
+    );
+  });
+
+  test(`${spec}: snapshot ${toolName} retains descriptions before its trailing marker`, async () => {
+    assert.deepStrictEqual(await restoreSnapshotQuestion(toolName, false, marker), [
+      ...restoredQuestion.options.map(option => option.description), undefined,
+    ]);
+  });
+}
+
+test('S3.1: snapshot question descriptions exclude a call that already has a result', async () => {
+  assert.deepStrictEqual(await restoreSnapshotQuestion('ask_user_question', true), [undefined, undefined]);
+});
+
+for (const scenario of ['different-file', 'missing-file', 'ambiguous'] as const) {
+  test(`snapshot question descriptions fail closed for ${scenario} history`, async () => {
+    assert.deepStrictEqual(await restoreSnapshotQuestion('ask_user_question', false, undefined, scenario), [undefined, undefined]);
+  });
+}
+
 const questionnaire = { questions: [{
   header: 'Tipo de Prueba',
   options: [
@@ -335,6 +432,74 @@ test('S3.1: explicit step and checkbox labels recover descriptions without alter
   assert.ok(markup.includes('Other description'));
   assert.ok(!markup.includes('Wrong step description'));
 });
+
+async function renderLiveQuestion(
+  toolName: 'ask_user_choice' | 'ask_user_question',
+  configuredOptions: ReadonlyArray<{ label: string; description: string }>,
+  requestLabels: string[],
+  answer: string,
+) {
+  const owner = { cwd: '/repo', sessionId: 'live', sessionFile: '/repo/live.jsonl' };
+  const router = new ScopedExtensionUiDialogs();
+  const responses: ExtensionUiResponsePayload[] = [];
+  const controller = new SessionEventController({
+    getCurrentConfig: () => ({ nodePath: 'node', piEntrypoint: 'pi.js', workingDirectory: owner.cwd }),
+    getCurrentSessionId: () => owner.sessionId, dispatch: () => {}, dialogAdapter: router.asAdapter(),
+    sendExtensionUiResponseFn: async payload => { responses.push(payload); return { id: payload.id, success: true }; },
+  });
+  const question = { question: restoredQuestion.question, options: configuredOptions };
+  const header = 'Delivery';
+  const isQuestionnaire = toolName === 'ask_user_question';
+  const title = isQuestionnaire ? `${header}: ${question.question}` : question.question;
+  const args = isQuestionnaire ? { questions: [{ header, ...question }] } : question;
+  controller.handleEvent({ type: 'tool_execution_start', ...owner, toolCallId: 'live-call', toolName, args });
+
+  const id = 'live-prompt';
+  const pending = controller.handleExtensionUiRequest({
+    type: 'extension_ui_request', ...owner, id, method: 'select', title, options: requestLabels,
+  });
+  const queue = router.forOwner(owner);
+  const dialog = queue.getActiveDialog();
+  assert.ok(dialog);
+  const markup = renderToStaticMarkup(React.createElement(ExtensionUiPromptBar, {
+    dialog, onSelect: () => {}, onMultiSelectSubmit: () => {}, onInput: () => {}, onConfirm: () => {}, onCancel: () => {},
+  }));
+  assert.deepStrictEqual(responses, []);
+  assert.strictEqual(queue.resolveByItemKey(dialog.itemKey, answer), true);
+  await pending;
+  assert.deepStrictEqual(responses, [{ id, method: 'select', value: answer, cwd: owner.cwd, sessionFile: owner.sessionFile }]);
+  assert.strictEqual(queue.getActiveDialog(), null);
+
+  const renderedChoices = [...markup.matchAll(/<button[^>]*role="option"[^>]*>.*?<span class="extension-prompt-choice-label">([^<]*)<\/span><\/button>(?:<span[^>]*class="extension-prompt-choice-description">([^<]*)<\/span>)?/g)];
+  assert.deepStrictEqual(renderedChoices.map(choice => choice[1]), requestLabels);
+  return renderedChoices.map(choice => choice[2]);
+}
+
+for (const [spec, toolName, marker, unexpectedMarker] of [
+  ['S1.1', 'ask_user_choice', 'Type your answer', 'Type something.'],
+  ['S1.2', 'ask_user_question', 'Type something.', 'Type your answer'],
+] as const) {
+  const options = restoredQuestion.options;
+  const labels = options.map(option => option.label);
+  const descriptions = options.map(option => option.description);
+
+  test(`live custom response ${spec}: ${toolName} renders descriptions before its trailing marker`, async () => {
+    const renderedDescriptions = await renderLiveQuestion(toolName, options, [...labels, marker], labels[1]);
+    assert.strictEqual(renderedDescriptions[labels.length], undefined, 'the free-text row has no description');
+    assert.deepStrictEqual(renderedDescriptions.slice(0, labels.length), descriptions, 'descriptions stay with the configured choices');
+  });
+
+  test(`live custom response S2.1: ${toolName} preserves the description of a literal marker option`, async () => {
+    const markerOption = { label: marker, description: 'Use the configured response.' };
+    const renderedDescriptions = await renderLiveQuestion(toolName, [...options, markerOption], [...labels, marker], marker);
+    assert.deepStrictEqual(renderedDescriptions, [...descriptions, markerOption.description]);
+  });
+
+  test(`live custom response S2.2: ${toolName} does not borrow descriptions for another tool's marker`, async () => {
+    const renderedDescriptions = await renderLiveQuestion(toolName, options, [...labels, unexpectedMarker], unexpectedMarker);
+    assert.deepStrictEqual(renderedDescriptions, [undefined, undefined, undefined]);
+  });
+}
 
 test('shouldRefreshWorkspaceOnEvent: true for a completed tool execution', () => {
   const action = { type: 'EVENT_TOOL_EXECUTION_END' } as unknown as ChatAction;
