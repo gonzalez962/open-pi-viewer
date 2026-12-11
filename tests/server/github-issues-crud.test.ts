@@ -516,7 +516,7 @@ function assertMutation({ query, variables }: GraphqlCall, field: string, input:
   const argument = query.match(new RegExp(`\\b${field}\\s*\\(\\s*input\\s*:\\s*\\$(\\w+)\\s*\\)`))?.[1];
   assert.ok(argument, `${field} input must be bound as a GraphQL variable`);
   assert.deepEqual(variables, { [argument]: input });
-  assert.deepEqual(Array.from(query.matchAll(/\b(createIssue|addComment|updateIssue|closeIssue|reopenIssue)\s*\(/g),
+  assert.deepEqual(Array.from(query.matchAll(/\b(createIssue|addComment|updateIssue|closeIssue|reopenIssue|addLabelsToLabelable|removeLabelsFromLabelable)\s*\(/g),
     match => match[1]), [field]);
 }
 
@@ -622,4 +622,82 @@ test('S1.3b existing detail retains the PAT public path and the session-bound st
   assert.deepEqual(f.authorizations, [`Bearer ${pat}`, `Bearer ${pat}`, `Bearer ${cliToken}`]);
   assert.deepEqual(f.ghCalls, [storedAuth]);
   assertNoMutation(f);
+});
+
+const bug = { id: 'label-bug', name: 'bug' };
+const docs = { id: 'label-docs', name: 'documentation' };
+const external = { id: 'label-external', name: 'external' };
+const labelWrite = { ...payload, operation: 'labels' };
+const labelConnection = (nodes: object[], endCursor: string | null = null) => ({
+  nodes, pageInfo: { hasNextPage: endCursor !== null, endCursor },
+});
+
+function labelTarget(assigned: object[], catalog = labelConnection([bug, docs, external]), viewerCanLabel = true) {
+  return target({ visibility: 'PUBLIC', labels: catalog }, {
+    viewerCanLabel, body: markdown, labels: labelConnection(assigned),
+  });
+}
+
+test('Labels S1.1 opt-in detail pages the catalog and adds an unused repo label with the write identity', async t => {
+  const f = await fixture(t, { storedGh: true });
+  const before = await f.ipc('get_viewer_storage');
+  const firstPage = labelTarget([bug], labelConnection([bug], 'next-label-page'));
+  const secondPage = labelTarget([bug], labelConnection([docs, external]));
+  const complete = labelTarget([bug]);
+  f.responses.push(firstPage, secondPage);
+  const editorReply = await f.ipc(detailCommand, { ...payload, includeLabelCatalog: true });
+  assertResult(editorReply, { number, body: markdown, labelEditor: { assigned: [bug], catalog: [bug, docs, external] } });
+  assert.equal(editorReply.cacheControl, 'no-store');
+  assert.equal(f.upstreamCount(), 2);
+  for (const call of f.calls) {
+    assert.match(call.query, /^\s*query\b/);
+    assert.match(call.query, /\blabels\s*\(/);
+    assert.deepEqual({ owner: call.variables.owner, name: call.variables.name }, { owner: 'fixture-owner', name: 'origin-repo' });
+  }
+  assert.match(f.calls[0]!.query, /\bviewerCanLabel\b/);
+  assert.equal(f.calls[1]!.variables.after, 'next-label-page');
+
+  f.responses.push(complete, { data: { addLabelsToLabelable: { labelable: { id: issueId } } } }, labelTarget([bug, docs]));
+  const writeReply = await f.ipc(mutate, { ...labelWrite, addLabelIds: [docs.id], removeLabelIds: [] });
+  assertResult(writeReply, { operation: 'labels', ...issueResult, labels: ['bug', 'documentation'] });
+  assert.equal(writeReply.cacheControl, 'no-store');
+  assert.equal(f.upstreamCount(), 5);
+  assertMutation(f.calls[3]!, 'addLabelsToLabelable', { labelableId: issueId, labelIds: [docs.id] });
+  assert.match(f.calls[4]!.query, /^\s*query\b/);
+  assert.deepEqual(f.authorizations, Array(5).fill(`Bearer ${cliToken}`));
+  assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
+});
+
+test('Labels S1.2 removes all selected assignments without replacing concurrent labels or writing issue fields', async t => {
+  const f = await fixture(t, { storedGh: true });
+  const before = await f.ipc('get_viewer_storage');
+  // A different GitHub user added external after this editor's snapshot.
+  f.responses.push(labelTarget([bug, docs, external]),
+    { data: { removeLabelsFromLabelable: { labelable: { id: issueId } } } }, labelTarget([external]));
+  const reply = await f.ipc(mutate, { ...labelWrite, addLabelIds: [], removeLabelIds: [bug.id, docs.id] });
+  assertResult(reply, { operation: 'labels', ...issueResult, labels: ['external'] });
+  assert.equal(reply.cacheControl, 'no-store');
+  assert.equal(f.upstreamCount(), 3);
+  assert.match(f.calls[0]!.query, /\bviewerCanLabel\b/);
+  assertMutation(f.calls[1]!, 'removeLabelsFromLabelable', { labelableId: issueId, labelIds: [bug.id, docs.id] });
+  assert.match(f.calls[2]!.query, /^\s*query\b/);
+  assert.deepEqual(f.authorizations, Array(3).fill(`Bearer ${cliToken}`));
+  assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
+});
+
+test('Labels S1.3 checks viewerCanLabel on the write identity and denies a direct label write without side effects', async t => {
+  const f = await fixture(t, { storedGh: true });
+  const before = await f.ipc('get_viewer_storage');
+  const noLabelPermission = labelTarget([bug], labelConnection([bug, docs]), false);
+  f.responses.push(noLabelPermission, noLabelPermission);
+  const caps = await f.ipc(capabilities, payload);
+  const deniedWrite = await f.ipc(mutate, { ...labelWrite, addLabelIds: [docs.id], removeLabelIds: [] });
+  assertNoMutation(f);
+  assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
+  assertError(deniedWrite, 200, errors.denied);
+  assertResult(caps, { ...allowed, canLabel: false });
+  for (const reply of [caps, deniedWrite]) assert.equal(reply.cacheControl, 'no-store');
+  assert.equal(f.upstreamCount(), 2);
+  assert.deepEqual(f.authorizations, Array(2).fill(`Bearer ${cliToken}`));
+  for (const call of f.calls) assert.match(call.query, /\bviewerCanLabel\b/);
 });

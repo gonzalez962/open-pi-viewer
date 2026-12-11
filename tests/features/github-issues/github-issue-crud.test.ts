@@ -332,3 +332,77 @@ for (const scope of ['selection', 'project'] as const) {
     if (scope === 'project') assert.deepEqual(await requests(page, 'list'), [initial, { ...initial, projectId }].map(payload => ({ payload })));
   }));
 }
+
+const labelTarget = { projectId: initial.projectId, number: selected.number };
+const assignedLabel = { id: 'label-bug', name: 'bug' };
+const unusedLabel = { id: 'label-docs', name: 'documentation' };
+const editLabels = (page: Page) => button(page, 'Edit labels');
+const saveLabels = (page: Page) => button(page, 'Save labels');
+const labelChoice = (page: Page, name: string) => dialog(page).getByRole('checkbox', { name, exact: true });
+const detailHeader = (page: Page) => dialog(page).locator('.github-issues-detail-header');
+const detailLabel = (page: Page, name: string | RegExp) => detailHeader(page).getByText(name, { exact: true });
+const description = 'Original fixture description';
+
+async function showLabelDetail(page: Page, canLabel: boolean) {
+  await openIssues(page);
+  await showList(page, 0, initial);
+  await expectRequest(page, 'capabilities', 0, { projectId: initial.projectId });
+  await deliver(page, 'capabilities', 0, { result: blocked });
+  await showDetail(page);
+  await expectRequest(page, 'capabilities', 1, labelTarget);
+  await deliver(page, 'capabilities', 1, { result: { ...blocked, canEdit: !canLabel, canLabel } });
+}
+
+async function openLabelEditor(page: Page) {
+  await editLabels(page).click();
+  await expectRequest(page, 'detail', 1, { ...labelTarget, includeLabelCatalog: true });
+  await deliver(page, 'detail', 1, { result: { number: selected.number, body: description,
+    labelEditor: { assigned: [assignedLabel], catalog: [assignedLabel, unusedLabel] } } });
+  await labelChoice(page, assignedLabel.name).waitFor();
+}
+
+function deliverLabels(page: Page, labels: string[]) {
+  return deliver(page, 'mutate', 0, { result: { operation: 'labels', number: selected.number, url: selected.url, labels } });
+}
+
+test('Labels S1.1 preselects assignments, offers unused labels and updates the open detail on save', async () => withViewer(async page => {
+  await showLabelDetail(page, true);
+  await editLabels(page).waitFor();
+  assert.deepEqual(await requests(page, 'detail'), [{ payload: labelTarget }], 'do not load the catalog until the editor opens');
+  await openLabelEditor(page);
+  assert.equal(await labelChoice(page, assignedLabel.name).isChecked(), true);
+  assert.equal(await labelChoice(page, unusedLabel.name).isChecked(), false);
+  await labelChoice(page, unusedLabel.name).check();
+  await saveLabels(page).click();
+  await expectRequest(page, 'mutate', 0, { ...labelTarget, operation: 'labels', addLabelIds: [unusedLabel.id], removeLabelIds: [] });
+  await deliverLabels(page, [assignedLabel.name, unusedLabel.name]);
+  await saveLabels(page).waitFor({ state: 'hidden' });
+  await detailLabel(page, unusedLabel.name).waitFor();
+  assert.equal(await detailLabel(page, assignedLabel.name).isVisible(), true);
+  assert.equal(await dialog(page).getByRole('heading', { name: `#${selected.number} ${selected.title}` }).isVisible(), true);
+  assert.equal((await requests(page, 'mutate')).length, 1);
+}));
+
+test('Labels S1.2 saves an empty selection without editing the title, description or state', async () => withViewer(async page => {
+  await showLabelDetail(page, true);
+  await openLabelEditor(page);
+  await labelChoice(page, assignedLabel.name).uncheck();
+  await saveLabels(page).click();
+  await expectRequest(page, 'mutate', 0, { ...labelTarget, operation: 'labels', addLabelIds: [], removeLabelIds: [assignedLabel.id] });
+  await deliverLabels(page, []);
+  await saveLabels(page).waitFor({ state: 'hidden' });
+  assert.equal(await detailLabel(page, assignedLabel.name).count(), 0);
+  assert.equal(await dialog(page).getByRole('heading', { name: `#${selected.number} ${selected.title}` }).isVisible(), true);
+  assert.equal(await dialog(page).getByText(description, { exact: true }).isVisible(), true);
+  assert.equal(await detailLabel(page, /^open$/i).isVisible(), true);
+  assert.equal((await requests(page, 'mutate')).length, 1);
+}));
+
+test('Labels S1.3 shows no label editor when the active identity can edit text but cannot label', async () => withViewer(async page => {
+  await showLabelDetail(page, false);
+  await action(page, 'edit').waitFor(); // The issue's capability response has settled.
+  assert.equal(await editLabels(page).count(), 0);
+  assert.equal(await detailLabel(page, assignedLabel.name).isVisible(), true);
+  assert.deepEqual(await requests(page, 'detail'), [{ payload: labelTarget }]);
+  assert.deepEqual(await requests(page, 'mutate'), []);
+}));
