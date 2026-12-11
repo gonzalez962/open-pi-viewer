@@ -3,6 +3,24 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { stripVTControlCharacters } from 'node:util';
+import type { createTerminalManager } from '@server/terminal/terminal-manager';
+import { resolveDefaultShell } from '@server/terminal/types';
+
+test('Windows terminals prefer system PowerShell and fall back to system cmd', { skip: process.platform !== 'win32' }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-term-shell-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const powershell = path.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const cmd = path.join(root, 'System32', 'cmd.exe');
+  fs.mkdirSync(path.dirname(powershell), { recursive: true });
+  fs.writeFileSync(cmd, '');
+  assert.equal(resolveDefaultShell(root), cmd);
+  fs.mkdirSync(powershell);
+  assert.equal(resolveDefaultShell(root), cmd, 'a directory is not a shell executable');
+  fs.rmdirSync(powershell);
+  fs.writeFileSync(powershell, '');
+  assert.equal(resolveDefaultShell(root), powershell);
+});
 
 async function waitFor(condition: () => boolean, timeoutMs = 5000, intervalMs = 50): Promise<void> {
   const start = Date.now();
@@ -28,6 +46,18 @@ async function safeRmDir(dir: string, retries = 15, delayMs = 100): Promise<void
   }
 }
 
+async function runCommand(manager: ReturnType<typeof createTerminalManager>, id: string, command: string) {
+  if (process.platform === 'win32') {
+    await waitFor(() => /> ?$/.test(stripVTControlCharacters(manager.getSession(id)?.replay ?? '')));
+  }
+  manager.writeSession({ id, data: command + '\r' });
+}
+
+function markerCommand(marker: string): string {
+  // Distinguish evaluated output from PowerShell's echoed input and redraws.
+  return `node -p "'${marker.slice(0, 4)}'+'${marker.slice(4)}'"`;
+}
+
 test('TerminalTabs S1.1 S1.3: explicit new session isolates output and closing it leaves its sibling usable', async (t) => {
   const { createTerminalManager } = await import('@server/terminal/terminal-manager');
   const manager = createTerminalManager();
@@ -38,14 +68,14 @@ test('TerminalTabs S1.1 S1.3: explicit new session isolates output and closing i
   assert.notEqual(second.id, first.id);
   assert.notEqual(second.pid, first.pid);
   const marker = `TAB_FIRST_${Date.now()}`;
-  manager.writeSession({ id: first.id, data: `echo ${marker}\r\n` });
+  await runCommand(manager, first.id, markerCommand(marker));
   await waitFor(() => manager.getSession(first.id)?.replay?.includes(marker) ?? false);
   assert.ok(!manager.getSession(second.id)?.replay?.includes(marker));
   await manager.closeSession({ id: first.id });
   assert.equal(manager.getSession(first.id), null);
   assert.equal(manager.getSession(second.id)?.running, true);
   const survivor = `TAB_SURVIVOR_${Date.now()}`;
-  manager.writeSession({ id: second.id, data: `echo ${survivor}\r\n` });
+  await runCommand(manager, second.id, markerCommand(survivor));
   await waitFor(() => manager.getSession(second.id)?.replay?.includes(survivor) ?? false);
 });
 
@@ -68,20 +98,19 @@ test('S1.1: Given project A, when its terminal opens and executes a cwd command,
     output += data;
   });
 
-  const cwdCmd = process.platform === 'win32' ? 'cd\r\n' : 'pwd\r\n';
-  manager.writeSession({ id: session.id, data: cwdCmd });
+  await runCommand(manager, session.id, `node -p "'CWD_' + process.cwd()"`);
 
   const canonical = fs.realpathSync.native(fixtureDir);
   await waitFor(
     () =>
-      output.toLowerCase().includes(canonical.toLowerCase()) ||
-      output.toLowerCase().includes(fixtureDir.toLowerCase()),
+      stripVTControlCharacters(output).toLowerCase().includes(('CWD_' + canonical).toLowerCase()) ||
+      stripVTControlCharacters(output).toLowerCase().includes(('CWD_' + fixtureDir).toLowerCase()),
     5000
   );
 
   assert.ok(
-    output.toLowerCase().includes(canonical.toLowerCase()) ||
-      output.toLowerCase().includes(fixtureDir.toLowerCase()),
+    stripVTControlCharacters(output).toLowerCase().includes(('CWD_' + canonical).toLowerCase()) ||
+      stripVTControlCharacters(output).toLowerCase().includes(('CWD_' + fixtureDir).toLowerCase()),
     `Output must identify working directory. Got: ${output}`
   );
 });
@@ -113,7 +142,7 @@ test('S1.2: Given running terminals for projects A and B, when input is sent to 
   });
 
   const markerA = 'MARKER_AAA_' + Date.now();
-  manager.writeSession({ id: sessionA.id, data: `echo ${markerA}\r\n` });
+  await runCommand(manager, sessionA.id, markerCommand(markerA));
 
   await waitFor(() => outputA.includes(markerA), 5000);
   assert.ok(outputA.includes(markerA), 'Terminal A must receive command');
@@ -133,7 +162,7 @@ test('S3.1: Given a running terminal, when minimized and reopened, then the same
 
   const session1 = await manager.openSession({ cwd: dir });
   const marker = 'PERSIST_SESSION_' + Date.now();
-  manager.writeSession({ id: session1.id, data: `echo ${marker}\r\n` });
+  await runCommand(manager, session1.id, markerCommand(marker));
 
   // Await updated buffer from manager instead of checking stale initial DTO
   await waitFor(() => manager.getSession(session1.id)?.replay?.includes(marker) ?? false, 5000);
@@ -163,8 +192,8 @@ test('S3.2: Given terminals A and B, when switching projects or disconnecting an
 
   const markerA = 'DATA_A_' + Date.now();
   const markerB = 'DATA_B_' + Date.now();
-  manager.writeSession({ id: sessionA.id, data: `echo ${markerA}\r\n` });
-  manager.writeSession({ id: sessionB.id, data: `echo ${markerB}\r\n` });
+  await runCommand(manager, sessionA.id, markerCommand(markerA));
+  await runCommand(manager, sessionB.id, markerCommand(markerB));
 
   await waitFor(
     () =>
@@ -211,7 +240,7 @@ test('S3.3: Given terminals A and B, when the user confirms closing A, then A te
   assert.strictEqual(activeB.running, true);
 
   const markerB = 'ALIVE_B_' + Date.now();
-  manager.writeSession({ id: sessionB.id, data: `echo ${markerB}\r\n` });
+  await runCommand(manager, sessionB.id, markerCommand(markerB));
   await waitFor(() => manager.getSession(sessionB.id)?.replay?.includes(markerB) ?? false, 5000);
 
   // Reopening A creates a brand new session
@@ -232,7 +261,7 @@ test('S4.1: Dedicated authorized poll transport returns incremental data and tra
 
   const session = await manager.openSession({ cwd: dir });
   const marker = 'POLL_TEST_' + Date.now();
-  manager.writeSession({ id: session.id, data: `echo ${marker}\r\n` });
+  await runCommand(manager, session.id, markerCommand(marker));
 
   // Initial poll with cursor 0
   await waitFor(() => manager.getSession(session.id)?.replay?.includes(marker) ?? false, 5000);
@@ -267,7 +296,8 @@ test('S4.1: Dedicated authorized poll transport returns incremental data and tra
 
   // New write must be captured incrementally from previous cursor
   const marker2 = 'POLL_INCREMENTAL_' + Date.now();
-  manager.writeSession({ id: session.id, data: `echo ${marker2}\r\n` });
+  await runCommand(manager, session.id, markerCommand(marker2));
+  await waitFor(() => manager.getSession(session.id)?.replay?.includes(marker2) ?? false);
   const poll3 = await manager.pollSession({ id: session.id, cursor: poll2.cursor, timeoutMs: 4000 });
   const transcriptAfterPoll3 = manager.getSession(session.id)?.replay ?? '';
   assert.ok(poll3.data.includes(marker2), 'Incremental poll must contain new data');
@@ -304,7 +334,7 @@ test('S4.1: Initial open returns absolute buffer cursor to avoid duplicated repl
 
   const session1 = await manager.openSession({ cwd: dir });
   const marker = 'CURSOR_DEDUP_' + Date.now();
-  manager.writeSession({ id: session1.id, data: `echo ${marker}\r\n` });
+  await runCommand(manager, session1.id, markerCommand(marker));
   await waitFor(() => manager.getSession(session1.id)?.replay?.includes(marker) ?? false, 5000);
 
   // Reopening existing session returns updated cursor matching replay

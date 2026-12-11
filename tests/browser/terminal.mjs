@@ -439,6 +439,13 @@ export async function runTerminalBrowserTests(options = {}) {
     const desktopRows = backendSessionA.rows;
     console.log(`[Browser Test S2.1] PASS: Desktop bounds (${overlayBox.width}x${overlayBox.height}), controls, and Session A established (ID: ${sessionIdA}, PID: ${pidA}).`);
 
+    if (options.mobileKeys) {
+      await verifyMobileExtraKeys(page, overlay, baseURL, backendSessionA, activeSessionIds);
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await overlay.getByRole('group', { name: 'Terminal keys' }).waitFor({ state: 'detached', timeout: 5000 });
+      return { success: true };
+    }
+
     // TerminalTabs S2.1: exercise the real focused xterm and shell, without Enter.
     // Completion depends on the configured interactive shell; failures identify that limitation.
     const completionPrefix = 'terminaltabs_unique_';
@@ -572,8 +579,11 @@ export async function runTerminalBrowserTests(options = {}) {
     }
     console.log(`[Browser Test S2.2] PASS: Mobile viewport adaptation and PTY resize verified (cols: ${desktopCols} -> ${resizedSession.cols}).`);
 
+    await verifyMobileExtraKeys(page, overlay, baseURL, backendSessionA, activeSessionIds);
+
     // Restore desktop viewport
     await page.setViewportSize({ width: 1280, height: 800 });
+    await overlay.getByRole('group', { name: 'Terminal keys' }).waitFor({ state: 'detached', timeout: 5000 });
     await page.waitForTimeout(500);
 
     // =========================================================================
@@ -948,9 +958,128 @@ export async function runTerminalBrowserTests(options = {}) {
   }
 }
 
+async function verifyMobileExtraKeys(page, overlay, baseURL, backendSessionA, activeSessionIds) {
+  const sessionIdA = backendSessionA.id;
+  const termScreen = overlay.locator('.terminal-screen-container');
+  const xtermTextarea = overlay.locator('.xterm-helper-textarea');
+  const tabs = overlay.getByRole('tab');
+  const newTabButton = overlay.getByRole('button', { name: /new (terminal )?tab/i });
+  // Mobile extra keys go to the focused PTY, not the page's keyboard shortcuts.
+  const keyBar = overlay.getByRole('group', { name: 'Terminal keys' });
+  await page.setViewportSize({ width: 375, height: 365 });
+  await keyBar.waitFor({ state: 'visible', timeout: 5000 });
+  const keyBarBox = await keyBar.boundingBox();
+  const screenBox = await termScreen.boundingBox();
+  if (!keyBarBox || !screenBox || screenBox.y + screenBox.height > keyBarBox.y + 1 ||
+      keyBarBox.y + keyBarBox.height > 366) {
+    throw new Error('Mobile extra keys overlap xterm or are outside the shortened viewport');
+  }
+  const extra = (name) => keyBar.getByRole('button', { name, exact: true });
+  const expectWrite = (data, id = sessionIdA) => page.waitForRequest(request => {
+    if (!request.url().includes('/api/ipc') || request.method() !== 'POST') return false;
+    const body = request.postDataJSON();
+    return body?.cmd === 'terminal_write' && (body.args?.id ?? body.args?.payload?.id) === id &&
+      (body.args?.data ?? body.args?.payload?.data) === data;
+  }, { timeout: 5000 });
+  const tapKey = (name, expected, id) => Promise.all([expectWrite(expected, id), extra(name).tap()]);
+  await xtermTextarea.focus();
+  await tapKey('Esc', '\x1b');
+  if (!(await overlay.isVisible()) || !(await xtermTextarea.evaluate(el => el === document.activeElement))) {
+    throw new Error('Mobile Esc stole typing focus or closed the terminal');
+  }
+  await tapKey('Tab', '\t');
+  await tapKey('Shift+Tab', '\x1b[Z');
+  await extra('Shift').tap();
+  await tapKey('Tab', '\x1b[Z');
+  await extra('Alt').tap();
+  await tapKey('Esc', '\x1b\x1b');
+  await extra('Shift').tap();
+  await extra('Alt').tap();
+  if (await extra('Shift').getAttribute('aria-pressed') !== 'true' ||
+      await extra('Alt').getAttribute('aria-pressed') !== 'true') throw new Error('Modifiers did not latch');
+  await tapKey('Arrow up', '\x1b[1;4A');
+  if (await extra('Shift').getAttribute('aria-pressed') !== 'false' ||
+      await extra('Alt').getAttribute('aria-pressed') !== 'false') throw new Error('Modifiers remained latched');
+  await termScreen.evaluate(el => new Promise(resolve => el.__xterm.write('\x1b[?1h', resolve)));
+  await tapKey('Arrow left', '\x1bOD');
+  await termScreen.evaluate(el => new Promise(resolve => el.__xterm.write('\x1b[?1l', resolve)));
+  await tapKey('Arrow right', '\x1b[C');
+  await tapKey('Ctrl+C', '\x03');
+  const letterInput = keyBar.getByRole('textbox', { name: 'Shortcut letter' });
+  const send = extra('Send shortcut');
+  const writes = [];
+  const recordWrite = request => {
+    if (!request.url().includes('/api/ipc') || request.method() !== 'POST') return;
+    const body = request.postDataJSON();
+    if (body?.cmd === 'terminal_write') {
+      const args = body.args?.payload ?? body.args;
+      writes.push({ id: args.id, data: args.data });
+    }
+  };
+  page.on('request', recordWrite);
+  try {
+    for (const [mods, letter, expected] of [
+      [['Ctrl'], 'a', '\x01'], [['Alt'], 'x', '\x1bx'], [['Shift'], 'a', 'A'],
+      [['Ctrl', 'Alt', 'Shift'], 'x', '\x1b\x18'],
+    ]) {
+      const start = writes.length;
+      for (const mod of mods) await extra(mod).tap();
+      await letterInput.waitFor({ state: 'visible', timeout: 5000 });
+      if (!(await letterInput.evaluate(el => el === document.activeElement))) throw new Error('Shortcut field was not focused');
+      await page.keyboard.insertText(letter);
+      if (writes.length !== start) throw new Error('Shortcut letter leaked to the shell before sending');
+      await Promise.all([expectWrite(expected), send.tap()]);
+      await letterInput.waitFor({ state: 'hidden' });
+      if (!(await xtermTextarea.evaluate(el => el === document.activeElement))) throw new Error('Shortcut did not restore terminal focus');
+      if (JSON.stringify(writes.slice(start)) !== JSON.stringify([{ id: sessionIdA, data: expected }])) {
+        throw new Error('Shortcut did not produce exactly one terminal write');
+      }
+    }
+    const beforeCancel = writes.length;
+    await extra('Ctrl').tap();
+    await letterInput.fill('7');
+    if (await send.isEnabled()) throw new Error('Invalid shortcut letter can be sent');
+    await extra('Cancel shortcut').tap();
+    await letterInput.waitFor({ state: 'hidden' });
+    if (writes.length !== beforeCancel) throw new Error('Invalid or canceled shortcut wrote to the terminal');
+  } finally {
+    page.off('request', recordWrite);
+  }
+  await Promise.all([expectWrite('z'), page.keyboard.insertText('z')]);
+  await extra('Ctrl').tap();
+  await tapKey('Arrow left', '\x1b[1;5D');
+  // Ctrl+D on an empty prompt can close the shell. The line has a pending z.
+  await tapKey('Ctrl+D', '\x04');
+  await tapKey('Ctrl+C', '\x03');
+  await extra('Ctrl').tap();
+  await letterInput.fill('v');
+  await newTabButton.tap();
+  await tabs.nth(1).waitFor({ state: 'visible', timeout: 5000 });
+  const mobileSession = (await ipcInvoke(baseURL, 'terminal_list'))
+    .find(s => s.cwd === backendSessionA.cwd && s.id !== sessionIdA);
+  if (!mobileSession) throw new Error('Mobile extra keys: second session missing');
+  activeSessionIds.add(mobileSession.id);
+  if (await extra('Ctrl').getAttribute('aria-pressed') !== 'false' || await letterInput.isVisible()) {
+    throw new Error('Shortcut state leaked to another tab');
+  }
+  await tapKey('Arrow down', '\x1b[B', mobileSession.id);
+  await tapKey('Ctrl+C', '\x03', mobileSession.id);
+  await xtermTextarea.focus();
+  await page.keyboard.type(`node -e "process.stdin.setRawMode(true);process.stdin.once('data',b=>{console.log('RAW_'+b.toString('hex'));process.exit()});console.log('RAW_'+(40+2))"`);
+  await page.keyboard.press('Enter');
+  await waitForBackendReplay(baseURL, mobileSession.id, 'RAW_42');
+  await tapKey('Ctrl+L', '\x0c', mobileSession.id);
+  await waitForBackendReplay(baseURL, mobileSession.id, 'RAW_0c');
+  await overlay.getByRole('button', { name: 'Close terminal 2' }).click();
+  await page.locator('[role="alertdialog"] .btn-terminate-confirm').click();
+  await tabs.nth(1).waitFor({ state: 'detached', timeout: 5000 });
+  activeSessionIds.delete(mobileSession.id);
+  console.log('[Mobile extra keys] PASS: PTY bytes, modifiers, focus, viewport, and tab isolation.');
+}
+
 // Direct execution guard
 if (process.argv[1] && process.argv[1].endsWith('terminal.mjs')) {
-  runTerminalBrowserTests({ s4: process.argv.includes('--s4') })
+  runTerminalBrowserTests({ s4: process.argv.includes('--s4'), mobileKeys: process.argv.includes('--mobile-keys') })
     .then(() => process.exit(0))
     .catch((err) => {
       console.error('\n[Browser Test Execution ERROR]', err.message);

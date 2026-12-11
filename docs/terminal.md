@@ -29,6 +29,14 @@ The Persistent Project Terminal feature provides an interactive terminal session
 - **App Composition (`src/app/App.tsx`)**: Exposes terminal toggle in header controls across desktop and mobile headers, coordinating active project canonical paths.
 - **Browser Automation (`tests/browser/terminal.mjs`)**: Durable Playwright test script validating desktop/mobile viewport bounds, shell input/output, minimize/reopen PID continuity, project A/B isolation, and confirmed terminate.
 
+## Mobile extra keys
+
+When the mobile terminal connects, two rows of extra keys appear below the terminal screen, alongside the phone’s normal keyboard. The bar includes `Esc`, `Tab`, `Shift+Tab`, arrows, and shortcuts for `Ctrl+C`, `Ctrl+D`, and `Ctrl+L`. Swipe a row horizontally if needed.
+
+Tap `Ctrl`, `Alt`, or `Shift` to open the shortcut field. You can arm more than one modifier. Type one letter (`A`–`Z`) and tap **Send** or press Enter. For example, `Ctrl` then `l` sends the same control character as the `Ctrl+L` button. The field keeps the letter out of the shell until submission. **Cancel** discards it; sending a shortcut, using a bar key, or switching terminal tabs resets the field and modifiers.
+
+The arrows still accept all three modifiers; `Shift` also works with `Tab`, and `Alt` with `Esc`. The bar’s `Esc` goes to the terminal application instead of minimizing the overlay. `Ctrl+L` is sent to the foreground program as-is; whether it redraws or clears the screen depends on that program or shell.
+
 ## Automated Browser Acceptance Harness (`tests/browser/terminal.mjs`)
 
 The end-to-end browser acceptance suite validates real user interface behavior against running PTY backend sessions under Web IPC.
@@ -55,10 +63,12 @@ The end-to-end browser acceptance suite validates real user interface behavior a
 npm install
 npx playwright install chromium
 
-# 2. Run automated browser suite
+# 2. Build and run the automated browser suite
+npm run build
 npm run test:browser:terminal
-# Or directly:
-node tests/browser/terminal.mjs
+
+# Run just the mobile extra-key scenario against the production build
+node tests/browser/terminal.mjs --mobile-keys
 ```
 
 ## Security & Transport Model (S4.1)
@@ -179,7 +189,7 @@ Lists all running terminal sessions belonging to the authenticated caller.
 ## Process Termination & Cleanup
 
 - **Windows ConPTY**:
-  - `resolveDefaultShell()` resolves `%COMSPEC%` (`cmd.exe`) or `powershell.exe` rather than POSIX `SHELL` environment variables (e.g., MSYS, Git Bash, or Cygwin bash), preventing broken console signal handlers.
+  - New terminals prefer Windows PowerShell (`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`) when that executable is present; otherwise they use the system `cmd.exe`. This resolves the shell on the host, not in xterm, and does not change existing sessions. An explicit web manager shell override still takes precedence. Neither the POSIX `SHELL` variable nor a project-local executable affects the Windows default.
   - Process cleanup escalates to tree termination (`taskkill.exe /F /T /PID`) to release open directory handles immediately and prevent `EBUSY` errors when temporary project directories are removed.
 - **POSIX**:
   - Process termination signals the session process group (`process.kill(-pid, signal)`) ensuring child processes spawned under the shell are cleaned up rather than orphaned.

@@ -1369,5 +1369,14 @@
   "terminal.connecting": "Conectando terminal...",
   "terminal.error": "Error de conexión de terminal",
   "terminal.process_exited": "El proceso finalizó con código {code}",
-  "terminal.scroll_to_bottom": "Ir al final"
+  "terminal.scroll_to_bottom": "Ir al final",
+  "terminal.extra_keys": "Teclas de terminal",
+  "terminal.key_left": "Flecha izquierda",
+  "terminal.key_up": "Flecha arriba",
+  "terminal.key_down": "Flecha abajo",
+  "terminal.key_right": "Flecha derecha",
+  "terminal.shortcut_letter": "Letra del atajo",
+  "terminal.shortcut_send": "Enviar atajo",
+  "terminal.shortcut_send_short": "Enviar",
+  "terminal.shortcut_cancel": "Cancelar atajo"
 }

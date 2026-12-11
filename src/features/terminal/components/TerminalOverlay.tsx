@@ -6,6 +6,7 @@ import { translate, type SupportedLocale } from '@shared/i18n';
 import type { TerminalSessionDto } from '@core/terminal';
 import type { TerminalStatus } from '../types';
 import { setupTerminalTouchScroll } from '../terminal-touch';
+import { TerminalExtraKeys } from './TerminalExtraKeys';
 
 // Resolve CJS/ESM interop safely for Node tests and browser bundling
 const XTermConstructor =
@@ -382,6 +383,19 @@ export function TerminalOverlay({
           </button>
         )}
       </main>
+      {isMobile && session?.running && status === 'connected' && onInput && (
+        <TerminalExtraKeys
+          key={session.id}
+          locale={locale}
+          applicationCursorKeys={() => activeTermRef.current?.modes.applicationCursorKeysMode ?? false}
+          onInput={(data, refocus) => {
+            const terminal = activeTermRef.current;
+            if (refocus) terminal?.focus();
+            terminal?.input(data, true);
+          }}
+          onRefocus={() => activeTermRef.current?.focus()}
+        />
+      )}
     </div>
   );
 }

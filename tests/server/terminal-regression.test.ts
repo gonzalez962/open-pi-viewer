@@ -207,8 +207,11 @@ test('Regression: Terminal manager closeSession terminates descendant process tr
     'const { spawn } = require("child_process"); const sub = spawn(process.execPath, ["-e", "setInterval(()=>{}, 1000)"], { detached: true, stdio: "ignore" }); sub.unref(); setInterval(()=>{}, 1000);'
   );
 
-  const launchCmd = process.platform === 'win32' ? 'node worker.js\r\n' : 'node worker.js\n';
-  manager.writeSession({ id: session.id, data: launchCmd });
+  if (process.platform === 'win32') {
+    const { stripVTControlCharacters } = await import('node:util');
+    await waitFor(() => /> ?$/.test(stripVTControlCharacters(manager.getSession(session.id)?.replay ?? '')), 5000);
+  }
+  manager.writeSession({ id: session.id, data: 'node worker.js\r' });
 
   // Wait for descendants to appear and assert they are nonempty
   let descendants: number[] = [];
@@ -262,7 +265,9 @@ test('Regression: Web API terminal poll stays pending without data, cancels on d
   const addr = server.address() as { port: number };
   const port = addr.port;
 
+  let openedSessionId: string | undefined;
   t.after(async () => {
+    if (openedSessionId) await sendIpc(TERMINAL_COMMANDS.CLOSE, { id: openedSessionId });
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await safeRmDir(fixtureDir);
   });
@@ -308,12 +313,23 @@ test('Regression: Web API terminal poll stays pending without data, cancels on d
   assert.strictEqual(openRes.status, 200);
   assert.ok(openRes.body.result?.id, 'Session must have an ID');
   const sessionId = openRes.body.result.id;
-  const initialCursor = openRes.body.result.cursor || 0;
-
-  // Drain any initial shell banner output
-  await new Promise((r) => setTimeout(r, 300));
-  const drainRes = await sendIpc(TERMINAL_COMMANDS.POLL, { id: sessionId, cursor: initialCursor, timeoutMs: 0 });
-  const activeCursor = drainRes.body.result?.cursor ?? initialCursor;
+  openedSessionId = sessionId;
+  let activeCursor = openRes.body.result.cursor || 0;
+  if (process.platform === 'win32') {
+    const { stripVTControlCharacters } = await import('node:util');
+    let startup = openRes.body.result.replay ?? '';
+    const deadline = Date.now() + 5000;
+    while (!/> ?$/.test(stripVTControlCharacters(startup)) && Date.now() < deadline) {
+      const poll = await sendIpc(TERMINAL_COMMANDS.POLL, { id: sessionId, cursor: activeCursor, timeoutMs: 200 });
+      assert.equal(poll.status, 200);
+      startup += poll.body.result?.data ?? '';
+      activeCursor = poll.body.result?.cursor ?? activeCursor;
+    }
+    assert.match(stripVTControlCharacters(startup), /> ?$/, 'Windows shell must finish starting');
+  }
+  // Read from the current head after draining any remaining startup data.
+  const drainRes = await sendIpc(TERMINAL_COMMANDS.POLL, { id: sessionId, cursor: activeCursor, timeoutMs: 0 });
+  activeCursor = drainRes.body.result?.cursor ?? activeCursor;
 
   // 2. Poll without new data: MUST stay pending, NOT return in <100ms
   const startPollTime = Date.now();
@@ -376,6 +392,4 @@ test('Regression: Web API terminal poll stays pending without data, cancels on d
   assert.strictEqual(afterDisconnectPoll.body.result?.id, sessionId);
   assert.strictEqual(typeof afterDisconnectPoll.body.error, 'undefined', 'Subsequent poll must not error');
 
-  // Clean up terminal session
-  await sendIpc(TERMINAL_COMMANDS.CLOSE, { id: sessionId });
 });
