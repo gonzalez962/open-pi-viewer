@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test, { type TestContext } from 'node:test';
 import { build } from 'esbuild';
 import { chromium } from 'playwright';
@@ -248,6 +249,7 @@ test('S1–S2 the web viewer displays literal notices and only the active known 
       localStorage.setItem('pi_viewer_connect_config', JSON.stringify({ nodePath: '/node', piEntrypoint: '/pi.js', workingDirectory: owner.cwd }));
     })()` });
     await page.goto(url);
+    await page.addStyleTag({ content: readFileSync('src/features/chat/chat.css', 'utf8') });
     await page.addScriptTag({ content: bundle.outputFiles[0].text });
     await page.locator('.prompt-textarea').filter({ visible: true }).waitFor();
     await page.waitForFunction(() => !document.querySelector<HTMLTextAreaElement>('.prompt-textarea')?.disabled);
@@ -258,17 +260,51 @@ test('S1–S2 the web viewer displays literal notices and only the active known 
     const message = '**Example** <literal>\n  indented';
     await emit(notification(message));
     const toolbar = page.locator('.prompt-controls-bar');
-    for (const [gentleMode, fire] of [
-      ['Permissions: SUPER-YOLO', true], ['Permissions: YOLO', true], ['Permissions: NORMAL', false],
-      ['SUPER YOLO', true], [' yolo ', true], ['super-yolo', true],
-      ['Plan', false], ['Default', false], ['YOLO unavailable', false],
+    const tooltip = mode.locator('[role="tooltip"]');
+    const prompt = page.locator('.prompt-textarea');
+    for (const [gentleMode, label] of [
+      ['Permissions: SUPER-YOLO', 'SUPER-YOLO'], ['Permissions: NORMAL', null],
+      ['Permissions: YOLO', 'YOLO'], ['Plan', null],
+      ['SUPER YOLO', 'SUPER YOLO'], ['Default', null],
+      [' yolo ', 'yolo'], ['YOLO unavailable', null], ['super-yolo', 'super-yolo'],
     ] as const) {
       await emit({ type: 'web_gentle_mode', ...origin, gentleMode });
+      if (label === null) {
+        await toolbar.locator('.prompt-gentle-mode').waitFor({ state: 'detached' });
+        continue;
+      }
       await mode.waitFor();
-      await page.waitForFunction((label) => document.querySelector('.prompt-gentle-mode')?.textContent === label, `${fire ? '🔥' : ''}${gentleMode.trim().replace(/^Permissions:\s*/i, '')}`, { timeout: 2000 });
       assert.equal(await toolbar.locator(':scope > .prompt-gentle-mode:last-child').count(), 1);
-      assert.equal(await mode.getAttribute('title'), 'Permissions');
-      assert.deepEqual(await mode.locator('[aria-hidden="true"]').allTextContents(), fire ? ['🔥'] : []);
+      assert.equal(await mode.innerText(), '🔥');
+      assert.equal(await mode.evaluate(el => getComputedStyle(el).borderTopWidth), '0px');
+      assert.equal(await mode.getAttribute('aria-describedby'), await tooltip.getAttribute('id'));
+      assert.equal(await tooltip.isVisible(), false);
+      await mode.hover();
+      assert.equal(await mode.getByRole('tooltip').innerText(), label);
+      await prompt.hover();
+      assert.equal(await tooltip.isVisible(), false);
+      await mode.focus();
+      await page.keyboard.press('Shift+Tab');
+      await page.keyboard.press('Tab');
+      assert.equal(await mode.evaluate(el => el === document.activeElement), true);
+      assert.equal(await mode.getByRole('tooltip').innerText(), label);
+      await prompt.focus();
+      assert.equal(await tooltip.isVisible(), false);
+    }
+
+    for (const width of [1280, 390]) {
+      await page.setViewportSize({ width, height: 720 });
+      const context = toolbar.locator('.stats-btn');
+      assert.doesNotMatch(await context.textContent() ?? '', /%/);
+      assert.equal(await context.locator('.context-mini-bar').isVisible(), true);
+      await context.click();
+      const details = page.getByRole('dialog', { name: 'Session Token Statistics' });
+      await details.waitFor();
+      assert.equal(await details.locator('.stats-title').innerText(), 'Context Window Usage');
+      assert.equal(await details.locator('.stats-badge').innerText(), '0.00%');
+      assert.equal(await details.locator('.stats-meter-large').isVisible(), true);
+      await page.keyboard.press('Escape');
+      await details.waitFor({ state: 'detached' });
     }
     const notice = page.locator('.message-system .message-literal');
     assert.equal(await notice.textContent(), message);

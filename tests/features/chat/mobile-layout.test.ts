@@ -145,6 +145,20 @@ test('mobile-layout: desktop renders one toolbar with all controls and no disclo
   assert.ok(html.includes('engram-project-btn'), 'Engram project button must be present');
 });
 
+test('S4: the six dropdown triggers have no decorative chevron and keep popup semantics', () => {
+  const html = renderToStaticMarkup(React.createElement(PromptControls, createDefaultProps()));
+  for (const [control, popup] of [
+    ['file-attach-btn', 'menu'], ['profile-btn', 'listbox'], ['model-btn', 'listbox'],
+    ['thinking-btn', 'listbox'], ['mcp-btn', 'dialog'], ['ext-btn', 'dialog'],
+  ]) {
+    const trigger = html.match(new RegExp(`<button[^>]*class="[^"]*${control}[^"]*"[^>]*>(.*?)<\/button>`))?.[0];
+    assert.ok(trigger, control);
+    assert.ok(trigger.includes(`aria-haspopup="${popup}"`), control);
+    assert.ok(trigger.includes('aria-expanded="false"'), control);
+  }
+  assert.deepEqual(html.match(/class="chevron-icon"|▾/g) ?? [], []);
+});
+
 test('mobile-layout: collapsed options hide selectors and Stop but leave Send, Queue and the attachment count visible', () => {
   const mobileOptions = { open: false, onToggle: () => {}, relatedIds: ['pending-files'] };
   const attachedFiles: AttachedFile[] = [{ id: 'file', name: 'notes.txt', type: 'text', size: 4, mimeType: 'text/plain', content: 'text' }];
@@ -209,19 +223,20 @@ test('mobile-layout: only the prompt status hint is visually hidden at the mobil
   const app = readFileSync('src/app/App.tsx', 'utf8');
   const css = readFileSync('src/features/chat/chat.css', 'utf8');
   assert.match(app, /<span id="prompt-status-hint"/);
-  assert.match(app, /aria-describedby="prompt-status-hint"/);
+  assert.match(app, /aria-describedby={[^}]*"prompt-status-hint"[^}]*}|aria-describedby="prompt-status-hint"/);
   assert.equal(css.match(/#prompt-status-hint\b/g)?.length, 1);
   assert.match(css, /@media \(max-width: 768px\)\s*\{(?:(?!@media)[\s\S])*?#prompt-status-hint\s*\{\s*display:\s*none;\s*\}/);
 });
 
-test('mobile-layout: the inline context percentage is hidden only at the mobile breakpoint', () => {
-  const html = renderToStaticMarkup(React.createElement(PromptControls, createDefaultProps()));
-  const css = readFileSync('src/features/chat/chat.css', 'utf8');
-  assert.match(html, /<span class="stats-percent">\(7\.10%\)<\/span>/);
-  const mobileCss = css.match(/^@media \(max-width: 768px\) \{([\s\S]*?)^\}/m)?.[1] ?? '';
-  assert.ok(/\.stats-btn \.stats-percent\s*\{\s*display:\s*none;\s*\}/.test(mobileCss),
-    'only the inline percentage should be hidden inside the mobile media block');
-  assert.equal(css.match(/\.stats-btn \.stats-percent\b/g)?.length, 1);
+test('mobile-layout: the context trigger retains its meter and token counts without an inline percentage on either viewport', () => {
+  for (const mobileOptions of [undefined, { open: false, onToggle: () => {}, relatedIds: [] }]) {
+    const html = renderToStaticMarkup(React.createElement(PromptControls, createDefaultProps({ mobileOptions })));
+    const trigger = html.match(/<button[^>]*\bstats-btn\b[^>]*>(.*?)<\/button>/);
+    assert.ok(trigger);
+    assert.match(trigger[0], /aria-expanded="false" aria-haspopup="dialog" title="Session context and token usage"/);
+    assert.match(trigger[1], /class="context-mini-fill" style="width:7\.1%"/);
+    assert.equal(trigger[1].replace(/<[^>]+>/g, ''), '14.2k/200k');
+  }
 });
 
 test('mobile-layout: tool headers hide the argument only at the mobile breakpoint', () => {
@@ -256,13 +271,13 @@ test('mobile-layout: expanded options expose secondary controls and retain deskt
 test('mobile-layout: recording can keep the disclosure expanded without disabling Queue', () => {
   const html = renderToStaticMarkup(React.createElement(PromptControls, createDefaultProps({
     isBusy: true,
-    mobileOptions: { open: true, lockedOpen: true, onToggle: () => {}, relatedIds: ['prompt-mic-options'] },
+    mobileOptions: { open: true, lockedOpen: true, onToggle: () => {}, relatedIds: ['prompt-pending-attachments'] },
   })));
   const toggle = html.match(/<button[^>]*prompt-options-toggle[^>]*>/)?.[0];
   assert.ok(toggle);
   assert.match(toggle, /aria-expanded="true"/);
   assert.match(toggle, /aria-disabled="true"/);
-  assert.match(toggle, /aria-controls="[^"]*prompt-mic-options"/);
+  assert.match(toggle, /aria-controls="[^"]*prompt-pending-attachments"/);
   assert.match(html, /<button type="submit" class="prompt-action-btn btn-send" title="[^"]+">Queue<\/button>/);
 });
 

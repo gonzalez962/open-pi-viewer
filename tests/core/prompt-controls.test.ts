@@ -658,7 +658,7 @@ test('PopoverSearchBar: uses default clearAriaLabel when omitted', () => {
   assert.strictEqual(clearBtn.props['aria-label'], 'Clear search');
 });
 
-test('PromptControls: renders file attachment button when model supports files', () => {
+test('PromptControls: renders an icon-only Attach button with the same name and menu when supported', () => {
   const modelWithFiles: ModelInfo = {
     id: 'claude-3-5-sonnet',
     provider: 'anthropic',
@@ -685,7 +685,13 @@ test('PromptControls: renders file attachment button when model supports files',
     })
   );
 
-  assert.ok(markup.includes('file-attach-btn'));
+  const trigger = markup.match(/<button[^>]*file-attach-btn[^>]*>(.*?)<\/button>/);
+  assert.ok(trigger);
+  assert.match(trigger[0], /aria-label="prompt_controls\.attach_file"/);
+  assert.match(trigger[0], /aria-haspopup="menu"/);
+  assert.match(trigger[0], /title="prompt_controls\.attach_file_title"/);
+  assert.match(trigger[1], /<svg[^>]*aria-hidden="true"/);
+  assert.equal(trigger[1].replace(/<[^>]+>/g, ''), '');
   assert.ok(markup.includes('file-attach-wrapper'));
 });
 
@@ -1063,7 +1069,7 @@ test('PromptControls: renders with ProfileSummary objects and respects profile p
   assert.strictEqual(selectedResult, profile);
 });
 
-test('PromptControls: renders brain emote and project name when engramProject is provided', () => {
+test('PromptControls: renders only the brain in the unconfigured Engram trigger and keeps the project in the name and panel', () => {
   const html = renderToStaticMarkup(
     React.createElement(PromptControls, {
       modelInfo: null,
@@ -1077,15 +1083,19 @@ test('PromptControls: renders brain emote and project name when engramProject is
       onSelectModel: async () => {},
       onSelectThinkingLevel: async () => {},
       engramProject: 'my-engram-app',
+      defaultCloudPopoverOpen: true,
       t: (k: string) => (enJson as Record<string, string>)[k] || k,
     })
   );
 
-  assert.ok(html.includes('engram-project-badge'), 'Expected badge class in markup');
-  assert.ok(html.includes('🧠'), 'Expected brain emote in markup');
-  assert.ok(html.includes('my-engram-app'), 'Expected project name in markup');
-  assert.ok(html.includes('title="Engram: my-engram-app"'), 'Expected title attribute');
-  assert.ok(html.includes('aria-label="Engram: my-engram-app"'), 'Expected aria-label');
+  const trigger = html.match(/<button[^>]*engram-project-btn[^>]*>(.*?)<\/button>/);
+  assert.ok(trigger);
+  assert.match(trigger[0], /title="Engram: my-engram-app"/);
+  assert.match(trigger[0], /aria-label="Engram: my-engram-app"/);
+  assert.match(trigger[0], /aria-expanded="true" aria-haspopup="dialog"/);
+  assert.equal(trigger[1].replace(/<[^>]+>/g, ''), '🧠');
+  assert.doesNotMatch(trigger[1], /engram-cloud-dot/);
+  assert.match(html, /role="dialog" aria-label="Engram Cloud Sync".*?>Proyecto:<\/span><span[^>]*>my-engram-app<\/span>/);
 });
 
 test('PromptControls: does NOT render engram-project-badge when engramProject is null or omitted', () => {
@@ -1269,11 +1279,10 @@ test('PromptControls: renders engram cloud indicator dot with enrolled class whe
     })
   );
 
-  // Badge button
-  assert.ok(html.includes('engram-project-badge'), 'Expected engram-project-badge in markup');
-  assert.ok(html.includes('engram-cloud-dot'), 'Expected dot indicator when configured');
-  assert.ok(html.includes('enrolled'), 'Expected enrolled class on dot indicator');
-  assert.ok(html.includes('🧠'), 'Expected brain emoji for engram project');
+  const trigger = html.match(/<button[^>]*engram-project-btn[^>]*>(.*?)<\/button>/);
+  assert.ok(trigger);
+  assert.match(trigger[1], /class="engram-cloud-dot enrolled" aria-hidden="true"/);
+  assert.equal(trigger[1].replace(/<[^>]+>/g, ''), '🧠');
 });
 
 test('PromptControls: renders engram cloud indicator dot with configured class when not enrolled', () => {
@@ -1848,7 +1857,7 @@ test('prompt-controls-utils: calculateContextMetrics calculates metrics with tok
   assert.strictEqual(metricsExplicitLow.isHighContext, false);
 });
 
-test('PromptControls: the context percent uses the same window as the displayed token counts', () => {
+test('PromptControls: the context meter fill uses the same window as the displayed token counts', () => {
   const model: ModelInfo = {
     id: 'large-context',
     provider: 'openai',
@@ -1872,8 +1881,42 @@ test('PromptControls: the context percent uses the same window as the displayed 
       t: (k: string) => k,
     })
   );
-  assert.match(html, /stats-tokens">35k<.*stats-limit">1\.05M<.*stats-percent">\(3\.33%\)/);
+  assert.match(html, /stats-tokens">35k<.*stats-limit">1\.05M</);
   assert.match(html, /context-mini-fill" style="width:3\.33%"/);
+});
+
+test('PromptControls: caps the selected model label at 15 characters without shortening its name or changing the menu', () => {
+  for (const [name, compactName] of [
+    ['Short Model', 'Short Model'],
+    ['123456789012345', '123456789012345'],
+    ['1234567890123456', '12345678901234…'],
+    ['A very long model name with suffix', 'A very long mo…'],
+  ]) {
+    const model: ModelInfo = { id: 'example', provider: 'openai', name };
+    const html = renderToStaticMarkup(React.createElement(PromptControls, {
+      modelInfo: model,
+      availableModels: [model],
+      isChangingModel: false,
+      thinkingLevel: null,
+      availableThinkingLevels: [],
+      sessionStats: null,
+      isConnected: true,
+      isBusy: false,
+      onSelectModel: async () => {},
+      onSelectThinkingLevel: async () => {},
+      defaultModelPopoverOpen: true,
+      t: key => key,
+    }));
+    const trigger = html.match(/<button[^>]*model-btn[^>]*>(.*?)<\/button>/);
+    assert.ok(trigger);
+    assert.ok(trigger[0].includes('aria-label="' + name + '"'));
+    assert.ok(trigger[0].includes('title="' + name + '"'));
+    assert.ok(trigger[1].includes('class="control-text model-name">' + compactName + '</span>'));
+    const option = html.match(/role="option"[^>]*>(.*?)<\/button>/);
+    assert.ok(option);
+    const menuLabel = name.length > 20 ? name.slice(0, 20) + '...' : name;
+    assert.ok(option[0].includes('title="' + name + '">' + menuLabel + '</span>'));
+  }
 });
 
 test('PromptControls: stats-btn includes context-pulse-red when context is >= 70% and omits it when < 70%', () => {

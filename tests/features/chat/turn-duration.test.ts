@@ -5,7 +5,7 @@ import { chromium, type Browser, type Page } from 'playwright';
 
 const origin = 'http://turn-duration.test';
 const owner = { cwd: '/fixture', sessionId: 'one', sessionFile: '/fixture/one.jsonl' };
-const model = { provider: 'openai', id: 'fixture-model', name: 'fixture-model' };
+const model = { provider: 'openai', id: 'fixture-model', name: 'fixture-model', reasoning: true, input: ['text', 'image'] };
 const prompt = 'Inspect the fixture';
 const answer = 'Inspection complete';
 const timestamp = 1704067200000;
@@ -46,15 +46,16 @@ type Owner = typeof owner;
 type Model = typeof model;
 type InitialConnect = Pick<import('../../../src/core/types/connection').ConnectResult, 'activity' | 'pendingExtensionPrompts'> & { messages: object[] };
 type UiResponse = import('../../../src/core/types/events').ExtensionUiResponsePayload;
+type ViewerOptions = { initialConnect?: InitialConnect; language?: string; sttEnabled?: boolean };
 
-async function withViewer(run: (page: Page) => Promise<void>, initialConnect?: InitialConnect) {
+async function withViewer(run: (page: Page) => Promise<void>, { initialConnect, language = 'en', sttEnabled = false }: ViewerOptions = {}) {
   const page = await browser.newPage();
   try {
     page.setDefaultTimeout(5000);
     await page.route('**/*', route => route.request().url() === `${origin}/`
       ? route.fulfill({ contentType: 'text/html', body: '<div id="root"></div>' })
       : route.abort());
-    const init = (defaults: { owner: Owner; model: Model; initialConnect?: InitialConnect }) => {
+    const init = (defaults: { owner: Owner; model: Model; initialConnect?: InitialConnect; language: string; sttEnabled: boolean }) => {
       const { owner, messages = [] } = JSON.parse(sessionStorage.getItem('fixture-reopen') ?? 'null') ?? defaults;
       const fixtureUiResponses: UiResponse[] = [];
       const callbacks = new Map<number, (event: object) => void>();
@@ -95,6 +96,7 @@ async function withViewer(run: (page: Page) => Promise<void>, initialConnect?: I
             }
             if (command === 'get_custom_providers') return { providers: {} };
             if (command === 'get_mcp_servers') return { servers: [] };
+            if (command === 'get_engram_project') return 'fixture';
             if (command === 'get_sdd_profiles') return { profiles: [] };
             return null;
           },
@@ -111,10 +113,11 @@ async function withViewer(run: (page: Page) => Promise<void>, initialConnect?: I
         projects: [{ id: 'p1', path: owner.cwd, createdAt: new Date(0).toISOString() }], activeProjectId: 'p1',
       }));
       localStorage.setItem('pi_viewer_connect_config', JSON.stringify({ nodePath: '/node', piEntrypoint: '/pi.js', workingDirectory: owner.cwd }));
+      localStorage.setItem('pi_viewer_ui_preferences', JSON.stringify({ language: defaults.language, theme: 'dark', speech: { sttEnabled: defaults.sttEnabled } }));
     };
     await page.addInitScript({ content: `(() => {
       const __name = value => value;
-      (${init.toString()})(${JSON.stringify({ owner, model, initialConnect })});
+      (${init.toString()})(${JSON.stringify({ owner, model, initialConnect, language, sttEnabled })});
     })()` });
     await page.goto(origin);
     await mount(page, initialConnect?.pendingExtensionPrompts?.[0]?.title);
@@ -168,7 +171,7 @@ for (const name of ['ask_user_choice', 'ask_user_question']) {
       }]);
       assert.deepEqual(descriptions, question.options.map(option => option.description),
         'initial connect should restore both tool-call descriptions below their labels');
-    }, initialConnect);
+    }, { initialConnect });
   });
 }
 
@@ -343,6 +346,123 @@ test('S3.3 cancelled after the final response is not completed, even after reope
   assert.doesNotMatch(await metadata(page), duration);
 }));
 
+for (const [language, label, hint] of [
+  ['en', 'Prompt', 'Enter to send, Shift+Enter for newline'],
+  ['es', 'Mensaje', 'Enter para enviar, Shift+Enter para nueva línea'],
+]) {
+  test(`S4: ready composer shows the shortcut only in the ${language} placeholder`, () => withViewer(async page => {
+    const input = page.getByRole('combobox', { name: label, exact: true });
+    await input.waitFor();
+    assert.equal(await input.getAttribute('placeholder'), hint);
+    assert.equal(await input.getAttribute('aria-describedby'), null);
+    assert.equal(await page.getByText(hint, { exact: true }).count(), 0);
+  }, { language }));
+}
+
+test('Enabled prompt microphone stays visible when mobile options are closed', () => withViewer(async page => {
+  const mic = page.locator('.prompt-mic-btn');
+  await mic.waitFor();
+  assert.equal(await mic.count(), 1);
+  await page.setViewportSize({ width: 390, height: 800 });
+  const options = page.locator('.prompt-options-toggle');
+  await options.waitFor();
+  assert.equal(await options.getAttribute('aria-expanded'), 'false');
+  assert.equal(await mic.isVisible(), true);
+  await options.click();
+  assert.equal(await options.getAttribute('aria-expanded'), 'true');
+  assert.equal(await mic.count(), 1);
+  assert.equal(await mic.isVisible(), true);
+  await options.click();
+  assert.equal(await mic.isVisible(), true);
+}, { sttEnabled: true }));
+
+test('Disabled audio recording keeps the mobile prompt microphone absent', () => withViewer(async page => {
+  await page.setViewportSize({ width: 390, height: 800 });
+  const options = page.locator('.prompt-options-toggle');
+  await options.waitFor();
+  const mic = page.locator('.prompt-mic-btn');
+  assert.equal(await mic.count(), 0);
+  await options.click();
+  assert.equal(await mic.count(), 0);
+}));
+
+test('Attach is square with no side padding on desktop and mobile', () => withViewer(async page => {
+  await page.addStyleTag({ path: 'src/features/chat/chat.css' });
+  const attach = page.locator('.file-attach-btn');
+  for (const width of [1200, 768, 480]) {
+    await page.setViewportSize({ width, height: 800 });
+    if (width <= 768) await page.locator('.prompt-options-toggle').click();
+    await attach.waitFor();
+    const layout = await attach.evaluate(button => {
+      const { width, height } = button.getBoundingClientRect();
+      const { paddingLeft, paddingRight } = getComputedStyle(button);
+      return { width, height, paddingLeft, paddingRight };
+    });
+    assert.ok(layout.width > 0);
+    assert.equal(layout.width, layout.height);
+    assert.deepEqual([layout.paddingLeft, layout.paddingRight], ['0px', '0px']);
+    if (width <= 768) await page.locator('.prompt-options-toggle').click();
+  }
+  await page.locator('.prompt-options-toggle').click();
+  await attach.click();
+  assert.equal(await attach.getAttribute('aria-expanded'), 'true');
+}));
+
+test('S4: effort matches Engram spacing on desktop and retains mobile spacing', () => withViewer(async page => {
+  await page.addStyleTag({ path: 'src/features/chat/chat.css' });
+  const effort = page.locator('.thinking-btn');
+  const engram = page.locator('.engram-project-btn');
+  const spacing = (trigger: typeof effort) => trigger.evaluate(el => {
+    const style = getComputedStyle(el);
+    return [style.gap, style.padding];
+  });
+  await engram.waitFor();
+  const bolt = effort.locator('.control-icon-emoji');
+  const readBoltLayout = () => bolt.evaluate(el => {
+    const label = el.nextElementSibling!.getBoundingClientRect();
+    const box = el.getBoundingClientRect();
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const glyph = range.getBoundingClientRect();
+    return { width: box.width, overlapsLabel: glyph.right > label.left };
+  });
+  assert.equal(await bolt.textContent(), '⚡');
+  assert.deepEqual(await spacing(effort), await spacing(engram));
+  assert.deepEqual(await readBoltLayout(), { width: 14, overlapsLabel: false });
+  for (const [width, gap, padding] of [[768, '5px', '4px 8px'], [480, '4px', '3px 6px']] as const) {
+    await page.setViewportSize({ width, height: 800 });
+    const options = page.locator('.prompt-options-toggle');
+    await options.click();
+    assert.equal(await effort.isVisible(), true);
+    assert.deepEqual(await spacing(effort), [gap, padding]);
+    assert.deepEqual(await readBoltLayout(), { width: 14, overlapsLabel: false });
+    await options.click();
+  }
+}));
+
+test('S4: the composer retains its shortcuts and gives the palette first chance at Enter', () => withViewer(async page => {
+  const input = page.getByRole('combobox', { name: 'Prompt', exact: true });
+  const commandCount = () => page.evaluate(() => {
+    if (!('fixturePromptCommands' in window) || typeof window.fixturePromptCommands !== 'function') throw new Error('missing fixture prompt recorder');
+    return window.fixturePromptCommands().length;
+  });
+  await input.fill('/expo');
+  await page.locator('#command-palette-listbox').waitFor();
+  await input.press('Enter');
+  assert.equal(await input.inputValue(), '/export ');
+  assert.equal(await commandCount(), 0);
+
+  await input.fill('first line');
+  await input.press('End');
+  await input.press('Shift+Enter');
+  assert.equal(await input.inputValue(), 'first line\n');
+  assert.equal(await commandCount(), 0);
+  await input.press('Control+Enter');
+  await page.locator('.message-user').getByText('first line', { exact: true }).waitFor();
+  assert.equal(await input.inputValue(), '');
+  assert.equal(await commandCount(), 1);
+}));
+
 test('composer Enter steers an active run and keeps its message queued until the user echo', () => withViewer(async page => {
   const input = page.locator('#prompt-input');
   const readCommands = () => page.evaluate(() => {
@@ -366,6 +486,10 @@ test('composer Enter steers an active run and keeps its message queued until the
   await emit(page, 1400, 'message_start', { message: live });
   const active = page.locator('.message-assistant').filter({ hasText: 'Still working' });
   await active.waitFor();
+
+  assert.equal(await input.getAttribute('placeholder'), 'Pi is generating response...');
+  assert.equal(await input.getAttribute('aria-describedby'), 'prompt-status-hint');
+  assert.equal(await page.locator('#prompt-status-hint').textContent(), 'Agent generating response (Stop available)');
 
   const steering = 'Use the other fixture';
   await input.fill(steering);
