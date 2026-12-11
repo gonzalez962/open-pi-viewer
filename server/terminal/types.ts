@@ -6,10 +6,15 @@ export const DEFAULT_MAX_REPLAY_BYTES = 256 * 1024; // 256 KB bounded history
 export const DEFAULT_COLS = 80;
 export const DEFAULT_ROWS = 24;
 
-export function resolveDefaultShell(): string {
+export function resolveDefaultShell(systemRoot = process.env.SystemRoot || process.env.windir): string {
   if (process.platform === 'win32') {
-    // Windows default shell must not prefer POSIX SHELL (e.g. MSYS/Git Bash/Cygwin)
-    return process.env.COMSPEC || 'powershell.exe';
+    // Use absolute OS paths, never executables from the project or PATH.
+    const root = systemRoot && path.isAbsolute(systemRoot) ? systemRoot : 'C:\\Windows';
+    const system32 = path.join(root, 'System32');
+    const powershell = path.join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    return fs.statSync(powershell, { throwIfNoEntry: false })?.isFile()
+      ? powershell
+      : path.join(system32, 'cmd.exe');
   }
   return process.env.SHELL || '/bin/bash';
 }

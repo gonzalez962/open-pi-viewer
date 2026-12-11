@@ -1369,5 +1369,14 @@
   "terminal.connecting": "Connecting terminal...",
   "terminal.error": "Terminal connection error",
   "terminal.process_exited": "Process exited with code {code}",
-  "terminal.scroll_to_bottom": "Scroll to bottom"
+  "terminal.scroll_to_bottom": "Scroll to bottom",
+  "terminal.extra_keys": "Terminal keys",
+  "terminal.key_left": "Arrow left",
+  "terminal.key_up": "Arrow up",
+  "terminal.key_down": "Arrow down",
+  "terminal.key_right": "Arrow right",
+  "terminal.shortcut_letter": "Shortcut letter",
+  "terminal.shortcut_send": "Send shortcut",
+  "terminal.shortcut_send_short": "Send",
+  "terminal.shortcut_cancel": "Cancel shortcut"
 }

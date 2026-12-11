@@ -130,6 +130,7 @@ test('S2.1: TerminalOverlay renders full-window dialog with minimize and termina
   assert.ok(html.includes('btn-terminal-minimize'), 'must expose minimize button');
   assert.ok(html.includes('btn-terminal-terminate'), 'must expose terminate button');
   assert.ok(html.includes('terminal-screen-container'), 'must include terminal screen container for xterm');
+  assert.doesNotMatch(html, /terminal-extra-keys/, 'desktop keeps the physical keyboard only');
 });
 
 test('S2.2: TerminalOverlay renders responsive mobile layout classes and preserves controls', () => {
@@ -153,6 +154,7 @@ test('S2.2: TerminalOverlay renders responsive mobile layout classes and preserv
       locale: 'es',
       status: 'connected',
       isMobile: true,
+      onInput: () => {},
       onMinimize: () => {},
       onTerminate: () => {},
       onRetry: () => {},
@@ -162,6 +164,13 @@ test('S2.2: TerminalOverlay renders responsive mobile layout classes and preserv
   assert.ok(html.includes('is-mobile'), 'must contain mobile responsive class');
   assert.ok(html.includes('btn-terminal-minimize'), 'controls must remain present on mobile');
   assert.ok(html.includes('btn-terminal-terminate'), 'terminate must remain present on mobile');
+  assert.match(html, /role="group" aria-label="Teclas de terminal"/);
+  for (const label of ['Esc', 'Tab', 'Shift+Tab', '←', '↑', '↓', '→', 'Ctrl+C', 'Ctrl+D', 'Ctrl+L']) {
+    assert.ok(html.includes(`>${label}</button>`), `must show ${label}`);
+  }
+  for (const label of ['Ctrl', 'Alt', 'Shift']) {
+    assert.ok(html.includes(`aria-pressed="false">${label}</button>`), `must show ${label} as an inactive modifier`);
+  }
 });
 
 test('S3.1: Minimize updates state to hidden without clearing session identity or process', () => {

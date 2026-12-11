@@ -145,10 +145,32 @@ impl BoundedBuffer {
     }
 }
 
+#[cfg(windows)]
+fn resolve_windows_shell(system_root: Option<&Path>) -> std::path::PathBuf {
+    let system32 = system_root
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| Path::new(r"C:\Windows"))
+        .join("System32");
+    let powershell = system32
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    if powershell.is_file() {
+        powershell
+    } else {
+        system32.join("cmd.exe")
+    }
+}
+
 pub fn resolve_default_shell() -> String {
     #[cfg(windows)]
     {
-        std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string())
+        let root = std::env::var_os("SystemRoot")
+            .filter(|root| !root.is_empty())
+            .or_else(|| std::env::var_os("windir"));
+        resolve_windows_shell(root.as_deref().map(Path::new))
+            .to_string_lossy()
+            .into_owned()
     }
     #[cfg(not(windows))]
     {
@@ -745,6 +767,27 @@ mod tests {
         let dir = std::env::temp_dir().join(unique);
         fs::create_dir_all(&dir).expect("Failed to create temp test directory");
         dir
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shell_prefers_system_powershell_then_cmd() {
+        let root = temp_test_dir("windows-shell");
+        let system32 = root.join("System32");
+        let cmd = system32.join("cmd.exe");
+        let powershell = system32.join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+        fs::create_dir_all(powershell.parent().unwrap()).unwrap();
+        fs::write(&cmd, []).unwrap();
+        let missing = resolve_windows_shell(Some(&root));
+        fs::create_dir(&powershell).unwrap();
+        let directory = resolve_windows_shell(Some(&root));
+        fs::remove_dir(&powershell).unwrap();
+        fs::write(&powershell, []).unwrap();
+        let present = resolve_windows_shell(Some(&root));
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(missing, cmd);
+        assert_eq!(directory, cmd);
+        assert_eq!(present, powershell);
     }
 
     #[cfg(windows)]
