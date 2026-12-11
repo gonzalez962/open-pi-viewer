@@ -406,3 +406,23 @@ test('Labels S1.3 shows no label editor when the active identity can edit text b
   assert.deepEqual(await requests(page, 'detail'), [{ payload: labelTarget }]);
   assert.deepEqual(await requests(page, 'mutate'), []);
 }));
+
+test('Labels S1.1/S1.2 reports a partial save and reconciles current labels without retrying', async () => withViewer(async page => {
+  await showLabelDetail(page, true);
+  await openLabelEditor(page);
+  await labelChoice(page, assignedLabel.name).uncheck();
+  await labelChoice(page, unusedLabel.name).check();
+  await saveLabels(page).click();
+  const write = { ...labelTarget, operation: 'labels', addLabelIds: [unusedLabel.id], removeLabelIds: [assignedLabel.id] };
+  await expectRequest(page, 'mutate', 0, write);
+  await deliver(page, 'mutate', 0, { error: denied });
+  await dialog(page).getByRole('alert').filter({ hasText: /denied|permission/i }).waitFor();
+  await expectRequest(page, 'detail', 2, { ...labelTarget, includeLabelCatalog: true });
+  await deliver(page, 'detail', 2, { result: { number: selected.number, body: description,
+    labelEditor: { assigned: [assignedLabel, unusedLabel], catalog: [assignedLabel, unusedLabel] } } });
+  await saveLabels(page).waitFor({ state: 'hidden' });
+  assert.equal(await detailLabel(page, assignedLabel.name).isVisible(), true);
+  assert.equal(await detailLabel(page, unusedLabel.name).isVisible(), true);
+  assert.equal(await dialog(page).getByText('Labels updated', { exact: true }).count(), 0);
+  assert.deepEqual(await requests(page, 'mutate'), [{ payload: write }]);
+}));

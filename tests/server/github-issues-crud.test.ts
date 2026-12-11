@@ -701,3 +701,44 @@ test('Labels S1.3 checks viewerCanLabel on the write identity and denies a direc
   assert.deepEqual(f.authorizations, Array(2).fill(`Bearer ${cliToken}`));
   for (const call of f.calls) assert.match(call.query, /\bviewerCanLabel\b/);
 });
+
+test('Labels S1.1/S1.2 stops after a failed second delta without replaying either write', async t => {
+  const f = await fixture(t, { storedGh: true });
+  const before = await f.ipc('get_viewer_storage');
+  f.responses.push(labelTarget([bug]),
+    { data: { addLabelsToLabelable: { labelable: { id: issueId } } } },
+    { errors: [{ message: 'Synthetic failure after add' }] });
+  const reply = await f.ipc(mutate, { ...labelWrite, addLabelIds: [docs.id], removeLabelIds: [bug.id] });
+  assertError(reply, 200, errors.denied);
+  assert.equal(reply.cacheControl, 'no-store');
+  assert.equal(f.upstreamCount(), 3);
+  assertMutation(f.calls[1]!, 'addLabelsToLabelable', { labelableId: issueId, labelIds: [docs.id] });
+  assertMutation(f.calls[2]!, 'removeLabelsFromLabelable', { labelableId: issueId, labelIds: [bug.id] });
+  assert.deepEqual(f.authorizations, Array(3).fill(`Bearer ${cliToken}`));
+  assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
+});
+
+test('Labels S1.3 enforces the write origin for catalog reads and rechecks the session between deltas', async t => {
+  const f = await fixture(t, { storedGh: true });
+  const before = await f.ipc('get_viewer_storage');
+  const catalogRequest = { ...payload, includeLabelCatalog: true };
+  const crossOrigin = 'https://cross-origin.invalid';
+  assertError(await f.ipc(detailCommand, catalogRequest, true, crossOrigin), 403, errors.origin);
+  assertError(await f.ipc(mutate, { ...labelWrite, addLabelIds: [docs.id], removeLabelIds: [bug.id] }, true, null), 403, errors.origin);
+  assert.equal(f.upstreamCount(), 0);
+  assert.equal(f.spawnCount(), 0);
+  assert.deepEqual((await f.ipc('get_viewer_storage')).body, before.body);
+
+  f.responses.push(labelTarget([bug]), async () => {
+    const logout = await f.logout();
+    assert.equal(logout.status, 200);
+    assert.deepEqual(logout.body, { ok: true });
+    return Response.json({ data: { addLabelsToLabelable: { labelable: { id: issueId } } } });
+  });
+  const reply = await f.ipc(mutate, { ...labelWrite, addLabelIds: [docs.id], removeLabelIds: [bug.id] });
+  assertError(reply, 401, errors.session);
+  assert.equal(reply.cacheControl, 'no-store');
+  assert.equal(f.upstreamCount(), 2);
+  assertMutation(f.calls[1]!, 'addLabelsToLabelable', { labelableId: issueId, labelIds: [docs.id] });
+  assertError(await f.ipc('get_viewer_storage'), 401, errors.session);
+});

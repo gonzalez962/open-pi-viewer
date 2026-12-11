@@ -17,14 +17,26 @@ export type ListProjectGitHubIssuesPayload = {
 export interface GetProjectGitHubIssueDetailPayload {
   projectId: string;
   number: number;
+  includeLabelCatalog?: boolean;
+}
+
+export interface GitHubIssueLabelChoice {
+  id: string;
+  name: string;
+}
+
+export interface GitHubIssueLabelEditor {
+  assigned: GitHubIssueLabelChoice[];
+  catalog: GitHubIssueLabelChoice[];
 }
 
 export interface GitHubIssueDetail {
   number: number;
   body: string;
+  labelEditor?: GitHubIssueLabelEditor;
 }
 
-export interface ListProjectGitHubIssueCommentsPayload extends GetProjectGitHubIssueDetailPayload {
+export interface ListProjectGitHubIssueCommentsPayload extends Pick<GetProjectGitHubIssueDetailPayload, 'projectId' | 'number'> {
   before?: string;
 }
 
@@ -42,6 +54,7 @@ export interface GitHubIssueWriteCapabilities {
   canEdit: boolean;
   canClose: boolean;
   canReopen: boolean;
+  canLabel?: boolean;
 }
 
 export type MutateProjectGitHubIssuePayload = { projectId: string } & (
@@ -49,15 +62,15 @@ export type MutateProjectGitHubIssuePayload = { projectId: string } & (
   | { operation: 'comment'; number: number; body: string }
   | { operation: 'edit'; number: number; title: string; body: string }
   | { operation: 'close' | 'reopen'; number: number }
+  | { operation: 'labels'; number: number; addLabelIds: string[]; removeLabelIds: string[] }
 );
 
 export type GitHubIssueWriteOperation = MutateProjectGitHubIssuePayload['operation'];
 
-export interface GitHubIssueWriteResult {
-  operation: GitHubIssueWriteOperation;
-  number: number;
-  url: string;
-}
+export type GitHubIssueWriteResult = { number: number; url: string } & (
+  | { operation: Exclude<GitHubIssueWriteOperation, 'labels'> }
+  | { operation: 'labels'; labels: string[] }
+);
 
 export interface GitHubIssuesPage {
   repo: string;

@@ -125,6 +125,18 @@
   font-family: var(--font-mono, monospace);
   line-height: 1.5;
 }
+.github-issues-label-editor { display: grid; gap: 8px; margin-block: 12px; }
+.github-issues-label-editor fieldset {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  max-height: 15rem;
+  overflow: auto;
+  border: 1px solid var(--border-color, #424856);
+  border-radius: 6px;
+}
+.github-issues-label-editor label { display: flex; align-items: flex-start; gap: 8px; overflow-wrap: anywhere; }
+.github-issues-label-editor input { flex: none; }
 .github-issues-write-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .github-issues-detail-actions:not(:empty) { margin-top: 10px; }
 .github-issues-write-feedback { margin: 0 0 12px; }

@@ -400,7 +400,7 @@ export async function handleIpcCommand(cmd: string, args: any = {}, context: Web
     case 'list_project_github_issues':
       return await listProjectGithubIssues(args?.payload);
     case 'get_project_github_issue_detail':
-      return await getProjectGithubIssueDetail(args?.payload, context.hasLivePrivateIssueSession);
+      return await getProjectGithubIssueDetail(args?.payload, context.hasLivePrivateIssueSession, context.hasLiveGithubIssueWriteSession);
     case 'list_project_github_issue_comments':
       return await listProjectGithubIssueComments(args?.payload, context.hasLivePrivateIssueSession);
     case 'get_project_github_issue_write_capabilities':
