@@ -25,6 +25,7 @@ before(async () => {
   const bundle = await build({
     stdin: { resolveDir: process.cwd(), loader: 'tsx', contents: `
       import './src/infra/web-ipc-client';
+      import './src/shared/styles/base.css';
       import './src/features/settings/settings.css';
       import { createRoot } from 'react-dom/client';
       import { App } from './src/app/App';
@@ -201,6 +202,26 @@ test('Issues reuses the resource modal shell and aligns the filter button with t
   const controls = await dialog.locator('input, select, button[type=submit]').evaluateAll(items => items.map(item => item.getBoundingClientRect().height));
   assert.equal(controls.length, 5);
   assert.ok(controls.every(height => height > 0 && height === controls[0]), `control heights: ${controls.join(', ')}`);
+}));
+
+test('Issue filter selects align with their row and leave room for the text', async () => withViewer(async page => {
+  await openIssues(page);
+  const controls = await issuesDialog(page).locator('.github-issues-filters :is(input, select, button)').evaluateAll(items => items.map(item => {
+    const { top, bottom, height } = item.getBoundingClientRect();
+    const style = getComputedStyle(item);
+    const blockInsets = [style.paddingTop, style.paddingBottom, style.borderTopWidth, style.borderBottomWidth]
+      .reduce((total, value) => total + parseFloat(value), 0);
+    // Native selects can report "normal"; leave room for one line at the surrounding form's typography.
+    const lineHeight = parseFloat(getComputedStyle(item.parentElement!).lineHeight);
+    return { tag: item.tagName, top, bottom, contentHeight: height - blockInsets, lineHeight };
+  }));
+  const selects = controls.filter(control => control.tag === 'SELECT');
+  assert.equal(selects.length, 2);
+  for (const { top, bottom, contentHeight, lineHeight } of selects) {
+    assert.ok(controls.every(control => Math.abs(control.top - top) <= 1 && Math.abs(control.bottom - bottom) <= 1),
+      'desktop selects share the row edges with the inputs and Apply button');
+    assert.ok(contentHeight >= lineHeight, `select text needs ${lineHeight}px but has ${contentHeight}px`);
+  }
 }));
 
 test('S3.2 changing the state filter on page two requests page one without the old cursor', async () => withViewer(async page => {
