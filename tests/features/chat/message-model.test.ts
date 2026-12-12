@@ -108,7 +108,7 @@ async function withViewer(run: (page: Page) => Promise<void>) {
     await page.waitForFunction('window.fixtureReady()');
     await emit(page, 'pi://status-change', { ...owner, state: 'connected', label: 'Connected', detail: '', model: active });
     await snapshot(page, []);
-    await page.locator('.model-name').getByText(active.id, { exact: true }).waitFor();
+    await page.getByRole('button', { name: active.name, exact: true }).waitFor();
     await run(page);
   } finally {
     await page.close();
@@ -118,6 +118,35 @@ async function withViewer(run: (page: Page) => Promise<void>) {
 function snapshot(page: Page, messages: object[]) {
   return emit(page, 'pi://event', { type: 'runtime_snapshot', ...owner, activity: 'idle', messages });
 }
+
+test('browser tab follows live agent activity', async () => withViewer(async page => {
+  const expectTitle = async (expected: string) => {
+    try {
+      await page.waitForFunction(title => document.title === title, expected, { timeout: 3000 });
+    } catch {
+      assert.equal(await page.title(), expected);
+    }
+  };
+  const event = (payload: object) => emit(page, 'pi://event', { ...owner, ...payload });
+  const child = { id: 'child', agent: 'worker', label: 'Private task', lastStep: 'Reading private-fixture.txt' };
+  const publishTasks = (tasks: object[]) => event({
+    type: 'extension_ui_request', method: 'setWidget', widgetKey: 'gentle-agents',
+    widgetLines: [JSON.stringify({ schema: 'gentle-agents.activity/v1', tasks })],
+  });
+
+  await expectTitle('Pi Viewer');
+  await event({ type: 'runtime_snapshot', activity: 'busy', messages: [] });
+  await expectTitle('(● Generating) Pi Viewer');
+  await event({ type: 'tool_execution_start', toolCallId: 'read-1', toolName: 'read', args: { path: 'private-fixture.txt' } });
+  await expectTitle('(● Exploring - Read) Pi Viewer');
+  await publishTasks([{ summary: { ...child, status: 'running' } }]);
+  await event({ type: 'agent_settled' });
+  await expectTitle('(● Working - Worker) Pi Viewer');
+  await publishTasks([{ summary: { ...child, status: 'waiting' } }]);
+  await expectTitle('(! Worker: waiting for response) Pi Viewer');
+  await publishTasks([]);
+  await expectTitle('Pi Viewer');
+}));
 
 async function live(page: Page, message: ReturnType<typeof assistant>) {
   const start = { ...message, content: [] };
