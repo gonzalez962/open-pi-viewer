@@ -174,7 +174,7 @@ import { resolveExportTitle } from '@features/chat/conversation-export';
 import { useCommandPalette } from '@features/chat/hooks/useCommandPalette';
 import { useAutoSpeech } from '@features/chat/hooks/useAutoSpeech';
 import { CommandPalettePopover } from '@features/chat/components/CommandPalettePopover';
-import { deriveAgentWorkingStatus, getSelectedSessionJobCount } from '@features/chat/agent-working-status';
+import { deriveAgentWorkingStatus, getSelectedSessionJobCount, KNOWN_ODD_PHASES } from '@features/chat/agent-working-status';
 import { useModels } from '@features/providers/hooks/useModels';
 import { useMcpServers } from '@features/mcp/hooks/useMcpServers';
 import { usePiResources } from '@features/extensions/hooks/usePiResources';
@@ -1023,7 +1023,7 @@ export const App: React.FC = () => {
     preferences: preferences.speech,
   });
 
-  // Dynamic application status and window title / favicon updater
+  // Keep favicon and desktop attention on the coarse application status.
   const appStatus: AppStatusState = useMemo(() => {
     if (activeDialog) {
       return 'waiting';
@@ -1044,8 +1044,6 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     updateFavicon(appStatus);
-    const label = t(STATUS_CONFIG[appStatus].labelKey as TranslationKey);
-    updateWindowTitle(appStatus, label);
 
     if (
       prevStatusRef.current !== appStatus &&
@@ -1054,7 +1052,35 @@ export const App: React.FC = () => {
       void triggerTauriWindowAttention(appStatus);
     }
     prevStatusRef.current = appStatus;
-  }, [appStatus, t]);
+  }, [appStatus]);
+
+  let titleStatus = appStatus;
+  let titleLabel = t(STATUS_CONFIG[appStatus].labelKey as TranslationKey);
+  if ((appStatus === 'idle' || appStatus === 'busy') && workingStatus.isWorking) {
+    // Use display names, not the composer's full text (which can include task steps).
+    const subagent = workingStatus.parts?.find(part => part.taskId !== undefined)?.text;
+    const tool = workingStatus.runningTools[0];
+    if (workingStatus.activityKind === 'waiting') {
+      titleStatus = 'waiting';
+      titleLabel = subagent ? t('agent_working_status.waiting_subagent', { agent: subagent }) : t('status.waiting');
+    } else {
+      titleStatus = 'busy';
+      const phase = workingStatus.phase;
+      const activity = workingStatus.activityKind;
+      const label = phase && KNOWN_ODD_PHASES.has(phase)
+        ? t(`agent_working_status.phase_${phase}` as TranslationKey)
+        : activity === 'thinking' || activity === 'generating'
+          ? t(`agent_working_status.${activity}`)
+          : (tool || subagent || appStatus === 'idle')
+            ? t('agent_working_status.fallback')
+            : t('status.busy');
+      const names = [tool, subagent].filter(Boolean).join('/');
+      titleLabel = names ? `${label} - ${names}` : label;
+    }
+  }
+  useEffect(() => {
+    updateWindowTitle(titleStatus, titleLabel);
+  }, [titleStatus, titleLabel]);
 
   const resolveSessionSnapshot = useCallback((targetCwd: string, targetSessionId: string) => {
     return loadSessionProfileSnapshot(targetCwd, targetSessionId).snapshot;

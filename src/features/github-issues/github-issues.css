@@ -23,7 +23,7 @@
 .github-issues-filters :is(input, select) {
   width: 100%;
   min-width: 0;
-  padding: 6px;
+  padding: 3px 6px;
   border: 1px solid var(--border-color, #454545);
   border-radius: 6px;
   background: var(--bg-secondary, #242833);
