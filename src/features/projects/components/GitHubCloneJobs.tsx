@@ -7,7 +7,7 @@ import { translate, type SupportedLocale } from '@shared/i18n';
 import { sanitizeCloneErrorMessage } from '../github-clone';
 
 const ACTIVE_POLL_INTERVAL_MS = 2_000;
-const IDLE_POLL_INTERVAL_MS = 4_000;
+const IDLE_POLL_INTERVAL_MS = 60_000;
 const BACKOFF_POLL_INTERVAL_MS = 12_000;
 const DISMISSED_JOBS_KEY = 'pi_viewer_dismissed_clone_jobs';
 
@@ -54,10 +54,13 @@ export function GitHubCloneJobs({ locale, refreshVersion, acceptedJobs, onSuccee
 
     function schedule() {
       clearTimeout(timer);
+      const interval = document.hidden && visibleInterval !== IDLE_POLL_INTERVAL_MS
+        ? BACKOFF_POLL_INTERVAL_MS
+        : visibleInterval;
       timer = setTimeout(() => {
         timer = undefined;
         void poll();
-      }, document.hidden ? BACKOFF_POLL_INTERVAL_MS : visibleInterval);
+      }, interval);
     }
 
     function refresh() {
@@ -72,7 +75,8 @@ export function GitHubCloneJobs({ locale, refreshVersion, acceptedJobs, onSuccee
 
     function handleVisibilityChange() {
       if (!document.hidden) refresh();
-      else if (timer !== undefined) schedule();
+      // A settled idle list keeps its deadline when the page becomes hidden.
+      else if (timer !== undefined && visibleInterval !== IDLE_POLL_INTERVAL_MS) schedule();
     }
 
     async function poll() {

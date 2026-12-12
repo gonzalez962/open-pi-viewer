@@ -17,7 +17,9 @@ Success: lower clone list traffic without losing prompt updates; reproduce the t
 
 > crea una rama nueva, actualiza la rama main desde remoto, y aplica los ajustes
 
-- **S1.1** Given the clone monitor has mounted and loaded an empty or terminal-only list, when time advances across several active polling intervals, then it MUST avoid fast polling while still rediscovering clones started in another tab; while an active clone is present, the visible monitor retains fast updates.
+> si no hay clones activos revisa mejor cada 60s
+
+- **S1.1** Given the clone monitor has loaded an empty or terminal-only list, when 60 seconds elapse after the previous response, then it MUST request the list again without periodic requests before that point, including when hidden; while an active clone is present, the visible monitor retains fast updates.
 - **S1.2** Given the monitor is hidden or the last request failed, when the fast polling interval elapses, then it MUST NOT poll at the visible active rate; returning to the visible page triggers a fresh view.
 - **S1.3** Given a clone list request is still pending, when the monitor accepts one or more clones, then it MUST avoid overlapping list requests and perform one prompt follow-up when the pending request settles.
 
@@ -25,7 +27,7 @@ Success: lower clone list traffic without losing prompt updates; reproduce the t
 
 | ID | Specs | Route | Status | Evidence |
 |---|---|---|---|---|
-| T1 | S1 | delegated, then independent verification | blocked | RED `ce00080`; implementation `c89cb17`; independent S1.1–S1.3 met, but gate CLI could not read the generated JUnit report after one correction. |
+| T1 | S1 | delegated, then independent verification | in progress | Original RED `ce00080` and implementation `c89cb17`; narrow S1.1 revision to 60s in progress. Earlier gate blocker remains recorded below. Worker GREEN 9/9 for this revision. |
 | T2 | — | evidence prerequisite | blocked | Publisher uses full snapshots and can shrink them; need evidence of which case occurred on the affected task before defining a behavior spec. |
 
 ## Log
@@ -39,4 +41,7 @@ Success: lower clone list traffic without losing prompt updates; reproduce the t
 - **E3 — T2 publisher.** User authorized reading the sibling publisher file only. It publishes full bounded windows from its store (last 40 before encoding), not deltas. The 256 KiB aggregate limit can halve all task windows repeatedly or clear them; those projections do not adjust the store's `dropped` counter. A sanitized affected-task trace or an exact reproduction is still needed to distinguish payload compaction from a view-side issue.
 - **E4 — T1 worker GREEN.** `node --test tests/browser/github-clone-jobs.mjs` exited 0 (8/8, including all three S1 cases); two existing xterm import warnings. The project/server clone baseline passed 53/53. Candidate changes only the monitor component.
 - **E5 — Independent verification.** The isolated browser runs passed 5/5 at base and 8/8 at candidate; the additional two lifecycle probes passed at candidate (0/2 at base). The verifier's mechanical-gate check found the evidence-only T2 heading lacked a scenario kind. Moved the T2 prerequisite into the log; no behavior spec was claimed or dropped.
+- **L3** idle interval correction: «si no hay clones activos revisa mejor cada 60s»
 - **E6 — Gate status.** After the spec-only correction `e45ef61`, the full gate exited 2 (no JUnit report found). Its one corrected run, using an explicit Node runner, generated a candidate report with 8 passes and 0 skips at the specified Windows path, but the CLI again exited 2 claiming it could not find that report. No full mechanical matrix pass; do not rerun automatically. The independent RED/GREEN JUnit matrix found all three S1 cases compliant and both extra lifecycle probes passed. `pnpm run build` and `git diff --check origin/main...HEAD` passed.
+- **E7 — 60-second interval RED.** Tests-only checkpoint `2b2a272`: Chromium reported 14 early visible requests and four early hidden requests, rather than none before 60 seconds and one at the boundary. Empty and terminal-only responses both reproduced it.
+- **E8 — 60-second interval GREEN.** The boundary test passed for all four combinations after changing the monitor. All nine clone-job browser cases passed, including 2-second visible active polling, visibility refresh, acceptance coalescing, fast-failure toast and dismissal. Build and independent verification for this revision are pending.
