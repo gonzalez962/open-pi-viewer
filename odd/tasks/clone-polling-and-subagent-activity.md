@@ -27,7 +27,7 @@ Success: lower clone list traffic without losing prompt updates; reproduce the t
 
 | ID | Specs | Route | Status | Evidence |
 |---|---|---|---|---|
-| T1 | S1 | delegated, then independent verification | in progress | Original RED `ce00080` and implementation `c89cb17`; narrow S1.1 revision to 60s in progress. Earlier gate blocker remains recorded below. Worker GREEN 9/9 for this revision. |
+| T1 | S1 | delegated, then independent verification | blocked | 60s RED `2b2a272`, GREEN `6e81b14`, independent browser verification and build passed. Full gate still blocked by the earlier Windows JUnit issue (E6). |
 | T2 | — | evidence prerequisite | blocked | Publisher uses full snapshots and can shrink them; need evidence of which case occurred on the affected task before defining a behavior spec. |
 
 ## Log
@@ -44,4 +44,4 @@ Success: lower clone list traffic without losing prompt updates; reproduce the t
 - **L3** idle interval correction: «si no hay clones activos revisa mejor cada 60s»
 - **E6 — Gate status.** After the spec-only correction `e45ef61`, the full gate exited 2 (no JUnit report found). Its one corrected run, using an explicit Node runner, generated a candidate report with 8 passes and 0 skips at the specified Windows path, but the CLI again exited 2 claiming it could not find that report. No full mechanical matrix pass; do not rerun automatically. The independent RED/GREEN JUnit matrix found all three S1 cases compliant and both extra lifecycle probes passed. `pnpm run build` and `git diff --check origin/main...HEAD` passed.
 - **E7 — 60-second interval RED.** Tests-only checkpoint `2b2a272`: Chromium reported 14 early visible requests and four early hidden requests, rather than none before 60 seconds and one at the boundary. Empty and terminal-only responses both reproduced it.
-- **E8 — 60-second interval GREEN.** The boundary test passed for all four combinations after changing the monitor. All nine clone-job browser cases passed, including 2-second visible active polling, visibility refresh, acceptance coalescing, fast-failure toast and dismissal. Build and independent verification for this revision are pending.
+- **E8 — 60-second interval GREEN.** The boundary test passed for all four combinations after changing the monitor. All nine clone-job browser cases passed, including 2-second visible active polling, visibility refresh, acceptance coalescing, fast-failure toast and dismissal. `pnpm run build` passed (job-24). The independent immutable snapshot run reported RED exit 1 (8 passed, 1 expected failure) and GREEN exit 0 (9 passed, no skips), with 0/1 requests at 59,999/60,000 ms for all four combinations. The existing S1.2 and S1.3 tests passed on both revisions. No additional full gate run was attempted after the earlier bounded failure.
