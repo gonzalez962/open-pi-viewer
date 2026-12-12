@@ -124,6 +124,7 @@ async function withViewer(run, { controlled = false, initialJobs = [], holdFirst
 }
 
 const fastInterval = 2_000;
+const idleInterval = 60_000;
 
 async function installCloneClock(page) {
   const time = new Date('2026-01-01T00:00:00Z');
@@ -185,6 +186,12 @@ async function advanceCloneClock(page, intervals) {
   return count;
 }
 
+async function pollAfterIdleInterval(page) {
+  const settled = await settledListCount(page);
+  await page.clock.runFor(idleInterval);
+  assert.equal(await settledListCount(page), settled + 1, 'the next idle list should settle');
+}
+
 const setHidden = (page, hidden) => page.evaluate(value => window.setCloneFixtureHidden(value), hidden);
 
 const cloneDialog = page => page.getByRole('dialog', { name: 'Clone GitHub Repository' });
@@ -213,6 +220,38 @@ const jobState = (page, state) => activity(page).getByText(state).first();
 async function expectVisible(locator, message) {
   assert.equal(await locator.waitFor({ state: 'visible' }).then(() => true, () => false), true, message);
 }
+
+test('S1.1: empty and terminal-only lists poll at 60 seconds even when hidden', async () => {
+  const observations = {};
+  for (const [state, initialJobs] of [
+    ['empty', []],
+    ['terminal', [{ id: 'finished', repository: 'acme/old', status: 'cancelled' }]],
+  ]) {
+    for (const hidden of [false, true]) {
+      await withViewer(async ({ page }) => {
+        const mounted = await settledListCount(page);
+        assert.equal(mounted, 1, 'start from one settled list');
+        await page.clock.runFor(1_000);
+        // Hiding partway through idle must not move the deadline from the response.
+        if (hidden) await setHidden(page, true);
+        const remaining = idleInterval - 1_000 - 1;
+        await advanceCloneClock(page, Math.floor(remaining / fastInterval));
+        await page.clock.runFor(remaining % fastInterval);
+        const beforeDeadline = await settledListCount(page);
+        await page.clock.runFor(1);
+        const atDeadline = await settledListCount(page);
+        observations[`${state}-${hidden ? 'hidden' : 'visible'}`] = { beforeDeadline: beforeDeadline - mounted, atDeadline: atDeadline - beforeDeadline };
+      }, { controlled: true, initialJobs });
+    }
+  }
+  const expected = { beforeDeadline: 0, atDeadline: 1 };
+  assert.deepEqual(observations, {
+    'empty-visible': expected,
+    'empty-hidden': expected,
+    'terminal-visible': expected,
+    'terminal-hidden': expected,
+  }, 'idle list requests through 59,999 ms and at 60,000 ms from the settled response');
+});
 
 test('S1.1: idle lists slow down, discover another tab’s clone, and resume fast updates', async () => {
   const observations = {};
@@ -390,8 +429,7 @@ test('a clone that fails before the first running poll toasts once with the moda
   const toast = page.getByRole('alert').and(page.locator('.settings-toast-error')).filter({ hasText: `Could not clone ${repository}.` });
   await expectVisible(toast, 'fast failures still produce a toast');
   await toast.getByRole('button').click();
-  await page.waitForResponse(response => response.url() === `${origin}/api/ipc`
-    && response.request().method() === 'POST' && response.request().postDataJSON().cmd === list);
+  await pollAfterIdleInterval(page);
   assert.equal(await toast.count(), 0);
   await indicator(page).click();
   await expectVisible(jobRow(page, repository).getByText('Failed', { exact: true }), 'failure remains in activity until Close');
@@ -402,10 +440,12 @@ test('a clone that fails before the first running poll toasts once with the moda
   await closeActivity(page).click();
   await indicator(page).waitFor({ state: 'hidden' });
   assert.equal(await project(page, 'tools').count(), 0);
-}));
+}, { controlled: true }));
 
 test('Close keeps finished clone activity dismissed after a reload', () => withViewer(async ({ page, jobs }) => {
+  await settledListCount(page);
   jobs.push({ id: 'dismissed-job', repository, status: 'failed' });
+  await pollAfterIdleInterval(page);
   await indicator(page).click();
   await expectVisible(jobRow(page, repository), 'the finished job is visible before Close');
   await closeActivity(page).click();
@@ -416,11 +456,12 @@ test('Close keeps finished clone activity dismissed after a reload', () => withV
   const listed = page.waitForResponse(isListResponse);
   await page.reload();
   assert.deepEqual(await (await listed).json(), { result: jobs }, 'the server still returns the dismissed job');
-  await page.waitForResponse(isListResponse); // The first poll had time to update the UI.
+  await pollAfterIdleInterval(page);
   assert.equal(await indicator(page).count(), 0, 'Close keeps the icon hidden after reload');
 
   jobs.push({ id: 'new-job', repository: 'acme/new-repo', status: 'running' });
+  await pollAfterIdleInterval(page);
   await indicator(page).click();
   await expectVisible(jobRow(page, 'acme/new-repo'), 'a new running clone brings the icon back');
   assert.equal(await jobRow(page, repository).count(), 0, 'older dismissed activity stays hidden');
-}));
+}, { controlled: true }));
