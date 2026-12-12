@@ -1,3 +1,4 @@
+import type { GitHubIssueLabelChoice, MutateProjectGitHubIssuePayload } from '../../src/core/types/github-issues';
 import { getAgnosticExecEnv } from '../config';
 import { getSavedGithubPat } from '../github-credentials';
 import { loadViewerStorage } from '../storage';
@@ -21,6 +22,7 @@ export const PRIVATE_ISSUE_DETAIL = Symbol('private GitHub issue detail');
 const GITHUB_TOKEN_OVERRIDES = new Set(['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN']);
 const PAYLOAD_KEYS = new Set(['projectId', 'state', 'labels', 'assignee', 'sort', 'direction', 'cursor']);
 const DETAIL_PAYLOAD_KEYS = new Set(['projectId', 'number']);
+const LABEL_DETAIL_PAYLOAD_KEYS = new Set([...DETAIL_PAYLOAD_KEYS, 'includeLabelCatalog']);
 const COMMENT_PAYLOAD_KEYS = new Set([...DETAIL_PAYLOAD_KEYS, 'before']);
 
 const QUERY = `query ProjectGitHubIssues(
@@ -31,7 +33,7 @@ const QUERY = `query ProjectGitHubIssues(
     nameWithOwner
     issues(first: $first, after: $after, last: $last, before: $before, filterBy: $filter, orderBy: $order) {
       pageInfo { hasNextPage hasPreviousPage startCursor endCursor }
-      nodes { number title state url author { login } comments { totalCount } labels(first: 100) { nodes { name } } }
+      nodes { number title state url author { login } comments { totalCount } labels(first: 100) { nodes { name color } } }
     }
   }
 }`;
@@ -155,6 +157,18 @@ async function readResponse(response: Response, requestError: string, limit: num
   }
 }
 
+function readLabelColor(value: unknown) {
+  return typeof value === 'string' && value.length === 6 && /^[0-9a-f]+$/i.test(value) ? value : undefined;
+}
+
+function summarizeIssueLabels(labels: Array<{ name: string; color?: string }>) {
+  const colors = labels.flatMap(({ name, color }) => color ? [[name, color] as const] : []);
+  return {
+    labels: labels.map(label => label.name),
+    ...(colors.length > 0 && { labelColors: Object.fromEntries(colors) }),
+  };
+}
+
 function parseResponse(data: unknown) {
   if (!isRecord(data) || data.errors || !isRecord(data.data) || !isRecord(data.data.repository)) throw new Error(REQUEST_ERROR);
   const { nameWithOwner: repo, issues: connection } = data.data.repository;
@@ -179,10 +193,10 @@ function parseResponse(data: unknown) {
       number, title, state: state === 'OPEN' ? 'open' as const : 'closed' as const, url,
       author: isRecord(author) && typeof author.login === 'string' ? author.login : null,
       ...(typeof count === 'number' && Number.isSafeInteger(count) && count >= 0 ? { commentCount: count } : {}),
-      labels: labelNodes.map((label: unknown) => {
+      ...summarizeIssueLabels(labelNodes.map((label: unknown) => {
         if (!isRecord(label) || typeof label.name !== 'string') throw new Error(REQUEST_ERROR);
-        return label.name;
-      }),
+        return { name: label.name, color: readLabelColor(label.color) };
+      })),
     };
   });
   return { repo, issues, pageInfo: { hasNextPage, hasPreviousPage, startCursor, endCursor } };
@@ -264,13 +278,26 @@ async function readProjectGithubIssue<T extends object>(
   return parseSavedPrivate();
 }
 
-export async function getProjectGithubIssueDetail(payload: unknown, hasLivePrivateIssueSession?: () => boolean) {
-  const { projectId, number } = parseIssueReadPayload(payload, DETAIL_PAYLOAD_KEYS,
-    new Error('Invalid GitHub issue detail request'));
-  return readProjectGithubIssue(projectId, number, DETAIL_QUERY, {}, ({ body }) => {
-    if (typeof body !== 'string' || Buffer.byteLength(body, 'utf8') > DETAIL_BODY_LIMIT) throw new Error(DETAIL_ERROR);
-    return { body };
-  }, hasLivePrivateIssueSession);
+function parseIssueBody({ body }: Record<string, unknown>) {
+  if (typeof body !== 'string' || Buffer.byteLength(body, 'utf8') > DETAIL_BODY_LIMIT) throw new Error(DETAIL_ERROR);
+  return body;
+}
+
+export async function getProjectGithubIssueDetail(
+  payload: unknown, hasLivePrivateIssueSession?: () => boolean, hasLiveWriteSession?: () => boolean,
+) {
+  const invalid = new Error('Invalid GitHub issue detail request');
+  const { projectId, number } = parseIssueReadPayload(payload, LABEL_DETAIL_PAYLOAD_KEYS, invalid);
+  const includeLabelCatalog = (payload as Record<string, unknown>).includeLabelCatalog;
+  if (includeLabelCatalog === true) {
+    requireIssueWriteSession(hasLiveWriteSession);
+    const context = await getIssueWriteContext(projectId);
+    const { body, visibility, assigned, catalog } = await readIssueLabels(context, number, hasLiveWriteSession, { catalog: true, body: true });
+    if (body === undefined) throw new Error(DETAIL_ERROR);
+    return { number, body, labelEditor: { assigned, catalog }, ...(visibility === 'PRIVATE' && { [PRIVATE_ISSUE_DETAIL]: true }) };
+  }
+  if (includeLabelCatalog !== undefined && includeLabelCatalog !== false) throw invalid;
+  return readProjectGithubIssue(projectId, number, DETAIL_QUERY, {}, issue => ({ body: parseIssueBody(issue) }), hasLivePrivateIssueSession);
 }
 
 export async function listProjectGithubIssueComments(payload: unknown, hasLivePrivateIssueSession?: () => boolean) {
@@ -312,16 +339,46 @@ export function isGithubIssueWriteCommand(cmd: unknown): boolean {
   return cmd === 'get_project_github_issue_write_capabilities' || cmd === 'mutate_project_github_issue';
 }
 
+export function isGithubIssueLabelCatalogRequest(cmd: unknown, payload: unknown): boolean {
+  return cmd === 'get_project_github_issue_detail' && isRecord(payload) && payload.includeLabelCatalog === true;
+}
+
 const REPO_WRITE_FIELDS = 'id nameWithOwner hasIssuesEnabled isArchived';
 const ISSUE_WRITE_RESULT_FIELDS = 'id number url state repository { nameWithOwner }';
 const REPO_WRITE_QUERY = `query ProjectGitHubIssueCreation($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) { ${REPO_WRITE_FIELDS} }
 }`;
-const ISSUE_WRITE_QUERY = `query ProjectGitHubIssueWriteTarget($owner: String!, $name: String!, $number: Int!) {
+const issueTargetQuery = (labelPermission = '') => `query ProjectGitHubIssueWriteTarget($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     ${REPO_WRITE_FIELDS}
-    issue(number: $number) { id number url state locked viewerCanUpdate viewerCanClose viewerCanReopen }
+    issue(number: $number) { id number url state locked viewerCanUpdate viewerCanClose viewerCanReopen${labelPermission} }
   }
+}`;
+const ISSUE_WRITE_QUERY = issueTargetQuery();
+const ISSUE_CAPABILITIES_QUERY = issueTargetQuery(' viewerCanLabel');
+const LABEL_PAGE_FIELDS = 'nodes { id name color } pageInfo { hasNextPage endCursor }';
+const LABEL_PAGE_LIMIT = 50;
+const LABEL_PAGE_SIZE = 100;
+const ISSUE_LABELS_QUERY = `query ProjectGitHubIssueLabels(
+  $owner: String!, $name: String!, $number: Int!, $after: String, $assignedAfter: String,
+  $readCatalog: Boolean!, $readAssigned: Boolean!, $readBody: Boolean!
+) {
+  repository(owner: $owner, name: $name) {
+    ${REPO_WRITE_FIELDS}
+    visibility @include(if: $readBody)
+    labels(first: ${LABEL_PAGE_SIZE}, after: $after) @include(if: $readCatalog) { ${LABEL_PAGE_FIELDS} }
+    issue(number: $number) {
+      id number url state viewerCanLabel
+      body @include(if: $readBody)
+      labels(first: ${LABEL_PAGE_SIZE}, after: $assignedAfter) @include(if: $readAssigned) { ${LABEL_PAGE_FIELDS} }
+    }
+  }
+}`;
+const ADD_LABELS = `mutation ProjectAddGitHubIssueLabels($input: AddLabelsToLabelableInput!) {
+  addLabelsToLabelable(input: $input) { labelable { ... on Issue { id } } }
+}`;
+const REMOVE_LABELS = `mutation ProjectRemoveGitHubIssueLabels($input: RemoveLabelsFromLabelableInput!) {
+  removeLabelsFromLabelable(input: $input) { labelable { ... on Issue { id } } }
 }`;
 const CREATE_ISSUE = `mutation ProjectCreateGitHubIssue($input: CreateIssueInput!) {
   createIssue(input: $input) { issue { ${ISSUE_WRITE_RESULT_FIELDS} } }
@@ -342,12 +399,8 @@ const REOPEN_ISSUE = `mutation ProjectReopenGitHubIssue($input: ReopenIssueInput
   reopenIssue(input: $input) { issue { ${ISSUE_WRITE_RESULT_FIELDS} } }
 }`;
 
-type IssueWrite = { projectId: string } & (
-  | { operation: 'create'; title: string; body: string; number?: never }
-  | { operation: 'edit'; number: number; title: string; body: string }
-  | { operation: 'comment'; number: number; body: string }
-  | { operation: 'close' | 'reopen'; number: number }
-);
+type IssueWrite = MutateProjectGitHubIssuePayload;
+type LabelWrite = Extract<IssueWrite, { operation: 'labels' }>;
 
 function isIssueNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= MAX_GRAPHQL_INT;
@@ -362,6 +415,11 @@ function hasOnlyKeys(value: object, keys: string[]): boolean {
   return Object.keys(value).every(key => keys.includes(key));
 }
 
+function isLabelIdArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length <= LABEL_PAGE_LIMIT * LABEL_PAGE_SIZE &&
+    value.every(id => boundedText(id, 1024)) && new Set(value).size === value.length;
+}
+
 function parseIssueWrite(value: unknown): IssueWrite {
   const invalid = new Error('Invalid GitHub issue write request');
   if (!isRecord(value) || !boundedText(value.projectId, 256)) throw invalid;
@@ -373,6 +431,15 @@ function parseIssueWrite(value: unknown): IssueWrite {
   }
   if (!isIssueNumber(number)) throw invalid;
   const issueKeys = [...baseKeys, 'number'];
+  if (operation === 'labels') {
+    const { addLabelIds, removeLabelIds } = value;
+    if (!hasOnlyKeys(value, [...issueKeys, 'addLabelIds', 'removeLabelIds']) ||
+        !isLabelIdArray(addLabelIds) || !isLabelIdArray(removeLabelIds) ||
+        addLabelIds.length + removeLabelIds.length === 0) throw invalid;
+    const additions = new Set(addLabelIds);
+    if (removeLabelIds.some(id => additions.has(id))) throw invalid;
+    return { projectId, operation, number, addLabelIds, removeLabelIds };
+  }
   if (operation === 'edit' && hasOnlyKeys(value, [...issueKeys, 'title', 'body']) && boundedText(title, 256) && isWriteBody(body)) {
     return { projectId, operation, number, title, body };
   }
@@ -397,24 +464,37 @@ function parseWriteIssue(issue: unknown, nameWithOwner: string, expectedNumber?:
   return { id: issue.id, number: issue.number, url: issue.url, state: issue.state };
 }
 
-async function getIssueWriteTarget(projectId: string, number?: number) {
+async function getIssueWriteContext(projectId: string) {
   const { owner, repo } = await getOrigin(projectId, WRITE_TARGET_ERROR).catch(() => { throw new Error(WRITE_TARGET_ERROR); });
   const token = await getGithubCliToken(true).catch(() => {
     const saved = getSavedGithubPat();
     if (saved) return saved;
     throw new Error('Sign in with gh auth login --hostname github.com to write GitHub issues');
   });
-  const target = await requestGithubIssues(token, number === undefined ? REPO_WRITE_QUERY : ISSUE_WRITE_QUERY,
+  return { token, owner, repo };
+}
+
+type IssueWriteContext = Awaited<ReturnType<typeof getIssueWriteContext>>;
+
+function verifyWriteRepository(response: unknown, { owner, repo }: IssueWriteContext) {
+  if (!isRecord(response) || response.errors || !isRecord(response.data) || !isRecord(response.data.repository)) {
+    throw new Error(WRITE_TARGET_ERROR);
+  }
+  const { id, nameWithOwner, isArchived, hasIssuesEnabled, issue, labels, visibility } = response.data.repository;
+  if (!boundedText(id, 1024) || typeof nameWithOwner !== 'string' ||
+      nameWithOwner.toLowerCase() !== `${owner}/${repo}`.toLowerCase() ||
+      typeof isArchived !== 'boolean' || typeof hasIssuesEnabled !== 'boolean') throw new Error(WRITE_TARGET_ERROR);
+  return { repositoryId: id, nameWithOwner, issue, labels, visibility, active: !isArchived && hasIssuesEnabled };
+}
+
+async function getIssueWriteTarget(projectId: string, number?: number, includeLabelPermission = false) {
+  const context = await getIssueWriteContext(projectId);
+  const { token, owner, repo } = context;
+  const query = number === undefined ? REPO_WRITE_QUERY : includeLabelPermission ? ISSUE_CAPABILITIES_QUERY : ISSUE_WRITE_QUERY;
+  const target = await requestGithubIssues(token, query,
     { owner, name: repo, ...(number === undefined ? {} : { number }) }, WRITE_TARGET_ERROR, response => {
-      if (!isRecord(response) || response.errors || !isRecord(response.data) || !isRecord(response.data.repository)) {
-        throw new Error(WRITE_TARGET_ERROR);
-      }
-      const { id, nameWithOwner, isArchived, hasIssuesEnabled, issue } = response.data.repository;
-      if (!boundedText(id, 1024) || typeof nameWithOwner !== 'string' ||
-          nameWithOwner.toLowerCase() !== `${owner}/${repo}`.toLowerCase() ||
-          typeof isArchived !== 'boolean' || typeof hasIssuesEnabled !== 'boolean') throw new Error(WRITE_TARGET_ERROR);
+      const { repositoryId, nameWithOwner, issue, active } = verifyWriteRepository(response, context);
       const selected = number === undefined ? undefined : parseWriteIssue(issue, nameWithOwner, number);
-      const active = !isArchived && hasIssuesEnabled;
       const enabled = active && selected !== undefined && isRecord(issue) ? issue : null;
       const capabilities = {
         canCreate: active,
@@ -422,10 +502,109 @@ async function getIssueWriteTarget(projectId: string, number?: number) {
         canEdit: enabled?.viewerCanUpdate === true,
         canClose: selected?.state === 'OPEN' && enabled?.viewerCanClose === true,
         canReopen: selected?.state === 'CLOSED' && enabled?.viewerCanReopen === true,
+        ...(includeLabelPermission && isRecord(issue) && typeof issue.viewerCanLabel === 'boolean'
+          ? { canLabel: enabled?.viewerCanLabel === true } : {}),
       };
-      return { repositoryId: id, nameWithOwner, selected, capabilities };
+      return { repositoryId, nameWithOwner, selected, capabilities };
     });
   return { token, ...target };
+}
+
+// Each connection advances independently; never silently truncate the editor's baseline.
+function collectLabelPage(connection: unknown, choices: Map<string, GitHubIssueLabelChoice>, cursors: Set<string>) {
+  if (!isRecord(connection) || !Array.isArray(connection.nodes) || connection.nodes.length > LABEL_PAGE_SIZE ||
+      !isRecord(connection.pageInfo) || typeof connection.pageInfo.hasNextPage !== 'boolean') throw new Error(WRITE_TARGET_ERROR);
+  for (const node of connection.nodes) {
+    if (!isRecord(node) || !boundedText(node.id, 1024) || !boundedText(node.name, 256)) throw new Error(WRITE_TARGET_ERROR);
+    const color = readLabelColor(node.color);
+    choices.set(node.id, { id: node.id, name: node.name, ...(color && { color }) });
+  }
+  if (!connection.pageInfo.hasNextPage) return undefined;
+  const { endCursor } = connection.pageInfo;
+  if (!boundedText(endCursor, 4096) || cursors.has(endCursor) || cursors.size + 1 >= LABEL_PAGE_LIMIT) {
+    throw new Error(WRITE_TARGET_ERROR);
+  }
+  cursors.add(endCursor);
+  return endCursor;
+}
+
+type LabelTargetIdentity = { repositoryId: string; issueId: string };
+
+async function readIssueLabels(
+  context: IssueWriteContext, number: number, isLive: (() => boolean) | undefined,
+  options: { catalog?: boolean; body?: boolean; expected?: LabelTargetIdentity } = {},
+) {
+  const { token, owner, repo } = context;
+  const catalog = new Map<string, GitHubIssueLabelChoice>();
+  const assigned = new Map<string, GitHubIssueLabelChoice>();
+  const catalogCursors = new Set<string>();
+  const assignedCursors = new Set<string>();
+  let identity = options.expected;
+  let url = '';
+  let body: string | undefined;
+  let visibility: 'PUBLIC' | 'PRIVATE' | undefined;
+  let after: string | undefined;
+  let assignedAfter: string | undefined;
+  let readCatalog = options.catalog === true;
+  let readAssigned = true;
+  let readBody = options.body === true;
+  do {
+    requireIssueWriteSession(isLive);
+    const page = await requestGithubIssues(token, ISSUE_LABELS_QUERY, {
+      owner, name: repo, number, after: after ?? null, assignedAfter: assignedAfter ?? null,
+      readCatalog, readAssigned, readBody,
+    }, WRITE_TARGET_ERROR, response => {
+      const repository = verifyWriteRepository(response, context);
+      return { ...repository, selected: parseWriteIssue(repository.issue, repository.nameWithOwner, number) };
+    });
+    requireIssueWriteSession(isLive);
+    if (!page.active || !isRecord(page.issue) || page.issue.viewerCanLabel !== true) throw new Error(WRITE_DENIED);
+    const verified = { repositoryId: page.repositoryId, issueId: page.selected.id };
+    if (identity && (identity.repositoryId !== verified.repositoryId || identity.issueId !== verified.issueId)) {
+      throw new Error(WRITE_TARGET_ERROR);
+    }
+    identity = verified;
+    url = page.selected.url;
+    if (readBody) {
+      if (page.visibility !== 'PUBLIC' && page.visibility !== 'PRIVATE') throw new Error(DETAIL_ERROR);
+      visibility = page.visibility;
+      body = parseIssueBody(page.issue);
+    }
+    if (readAssigned) assignedAfter = collectLabelPage(page.issue.labels, assigned, assignedCursors);
+    if (readCatalog) after = collectLabelPage(page.labels, catalog, catalogCursors);
+    readBody = false;
+    readCatalog = after !== undefined;
+    readAssigned = assignedAfter !== undefined;
+  } while (readCatalog || readAssigned);
+
+  return { identity, url, body, visibility, assigned: [...assigned.values()], catalog: [...catalog.values()] };
+}
+
+async function mutateIssueLabels(write: LabelWrite, isLive?: () => boolean) {
+  const context = await getIssueWriteContext(write.projectId);
+  const { identity, assigned, catalog } = await readIssueLabels(context, write.number, isLive, { catalog: true });
+  const repoIds = new Set(catalog.map(label => label.id));
+  const assignedIds = new Set(assigned.map(label => label.id));
+  // Validate every choice before the first write. A concurrently unassigned repo label is a no-op.
+  if (write.addLabelIds.some(id => !repoIds.has(id)) ||
+      write.removeLabelIds.some(id => !repoIds.has(id) && !assignedIds.has(id))) throw new Error(WRITE_TARGET_ERROR);
+  const deltas = [
+    { field: 'addLabelsToLabelable', query: ADD_LABELS, labelIds: write.addLabelIds.filter(id => !assignedIds.has(id)) },
+    { field: 'removeLabelsFromLabelable', query: REMOVE_LABELS, labelIds: write.removeLabelIds.filter(id => assignedIds.has(id)) },
+  ];
+  // Stop at the first error. Even a failed response can mean GitHub accepted the write;
+  // the editor reads the live assignments again instead of retrying either delta.
+  for (const { field, query, labelIds } of deltas) {
+    if (!labelIds.length) continue;
+    requireIssueWriteSession(isLive);
+    await requestGithubIssues(context.token, query, { input: { labelableId: identity.issueId, labelIds } }, WRITE_DENIED, response => {
+      if (!isRecord(response) || response.errors || !isRecord(response.data)) throw new Error(WRITE_DENIED);
+      const result = response.data[field];
+      if (!isRecord(result) || !isRecord(result.labelable) || result.labelable.id !== identity.issueId) throw new Error(WRITE_DENIED);
+    });
+  }
+  const { url, assigned: updated } = await readIssueLabels(context, write.number, isLive, { expected: identity });
+  return { operation: write.operation, number: write.number, url, ...summarizeIssueLabels(updated) };
 }
 
 export async function getProjectGithubIssueWriteCapabilities(payload: unknown, isLive?: () => boolean) {
@@ -434,7 +613,7 @@ export async function getProjectGithubIssueWriteCapabilities(payload: unknown, i
       !boundedText(payload.projectId, 256) || (payload.number !== undefined && !isIssueNumber(payload.number))) {
     throw new Error('Invalid GitHub issue write request');
   }
-  const target = await getIssueWriteTarget(payload.projectId, payload.number);
+  const target = await getIssueWriteTarget(payload.projectId, payload.number, true);
   requireIssueWriteSession(isLive);
   return target.capabilities;
 }
@@ -443,7 +622,7 @@ const ISSUE_WRITE_PERMISSION = {
   create: 'canCreate', comment: 'canComment', edit: 'canEdit', close: 'canClose', reopen: 'canReopen',
 } as const;
 
-function buildIssueMutation(write: IssueWrite, repositoryId: string, issueId?: string) {
+function buildIssueMutation(write: Exclude<IssueWrite, LabelWrite>, repositoryId: string, issueId?: string) {
   if (write.operation === 'create') {
     return { field: 'createIssue', query: CREATE_ISSUE, input: { repositoryId, title: write.title, body: write.body } };
   }
@@ -459,6 +638,7 @@ function buildIssueMutation(write: IssueWrite, repositoryId: string, issueId?: s
 export async function mutateProjectGithubIssue(payload: unknown, isLive?: () => boolean) {
   requireIssueWriteSession(isLive);
   const write = parseIssueWrite(payload);
+  if (write.operation === 'labels') return mutateIssueLabels(write, isLive);
   const { token, repositoryId, nameWithOwner, selected, capabilities } = await getIssueWriteTarget(write.projectId, write.number);
   if (!capabilities[ISSUE_WRITE_PERMISSION[write.operation]]) throw new Error(WRITE_DENIED);
   const { field, query, input } = buildIssueMutation(write, repositoryId, selected?.id);

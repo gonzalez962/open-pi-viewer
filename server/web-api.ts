@@ -3,7 +3,7 @@ import type { EventEmitter } from 'node:events';
 import { handleIpcCommand, addSseClient, removeSseClient } from './web-ipc-bridge';
 import { createOAuthAccess } from './bridge/oauth-access';
 import {
-  DETAIL_ERROR, GITHUB_ISSUE_WRITE_SESSION_ERROR, GithubIssueWriteSessionError, isGithubIssueWriteCommand, PRIVATE_ISSUE_DETAIL,
+  DETAIL_ERROR, GITHUB_ISSUE_WRITE_SESSION_ERROR, GithubIssueWriteSessionError, isGithubIssueLabelCatalogRequest, isGithubIssueWriteCommand, PRIVATE_ISSUE_DETAIL,
 } from './bridge/github-issues';
 import { TLSSocket } from 'node:tls';
 import { oauthManager } from './bridge/oauth';
@@ -361,7 +361,7 @@ export function installWebApi(app: MiddlewareApp, server: EventEmitter | null, a
         if (githubIssueRead) {
           res.setHeader("Cache-Control", "no-store");
         }
-        githubIssueWrite = isGithubIssueWriteCommand(cmd);
+        githubIssueWrite = isGithubIssueWriteCommand(cmd) || isGithubIssueLabelCatalogRequest(cmd, args?.payload);
         const hasIssueOrigin = (githubIssueWrite || (githubIssueRead && !authEnabled)) &&
           hasGithubIssueOrigin(req, secureCookie);
         // Without Viewer auth, only these Issues commands may rely on the operator's perimeter.
