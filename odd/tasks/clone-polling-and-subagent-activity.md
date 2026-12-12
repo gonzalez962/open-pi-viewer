@@ -1,0 +1,48 @@
+# Clone polling and subagent activity
+
+Branch: `fix/clone-polling-and-subagent-activity` from `origin/main` at `1b40bb4`. Trigger: risk item 4 (request scheduling) and independent evidence needed for the subagent publisher.
+Scope: web clone monitoring and the reported subagent timeline append. No new dependency, transport, or change to authoritative subagent snapshots without producer evidence. Rollback: revert the isolated polling work unit.
+Success: lower clone list traffic without losing prompt updates; reproduce the timeline loss and apply the smallest verified fix where it originates.
+
+## Expected files
+
+- T1: `src/features/projects/components/GitHubCloneJobs.tsx`, `tests/browser/github-clone-jobs.mjs`.
+- T2: read-only until consecutive publisher updates identify the failing seam. No source edit surface authorized for this task yet.
+
+## Specs
+
+### S1 — Clone list request cadence [behavior]
+
+> veo que list_github_clone_jobs se ejecuta mucho, y tambien los eventos no se estan mostrando correctamente al hacer append como que sobre escribe el listado en los eventos de los subagentes. analiza primero
+
+> crea una rama nueva, actualiza la rama main desde remoto, y aplica los ajustes
+
+- **S1.1** Given the clone monitor has mounted and loaded an empty or terminal-only list, when time advances across several active polling intervals, then it MUST avoid fast polling while still rediscovering clones started in another tab; while an active clone is present, the visible monitor retains fast updates.
+- **S1.2** Given the monitor is hidden or the last request failed, when the fast polling interval elapses, then it MUST NOT poll at the visible active rate; returning to the visible page triggers a fresh view.
+- **S1.3** Given a clone list request is still pending, when the monitor accepts one or more clones, then it MUST avoid overlapping list requests and perform one prompt follow-up when the pending request settles.
+
+### S2 — Subagent timeline append (evidence prerequisite)
+
+> veo que list_github_clone_jobs se ejecuta mucho, y tambien los eventos no se estan mostrando correctamente al hacer append como que sobre escribe el listado en los eventos de los subagentes. analiza primero
+
+> crea una rama nueva, actualiza la rama main desde remoto, y aplica los ajustes
+
+Expected observable behavior: appending a new event preserves the earlier events in the same bounded thread. Before declaring a behavior scenario or changing the interface, inspect two consecutive updates for the same task to distinguish an incomplete publisher snapshot, stale delivery, and correct authoritative replacement.
+
+## Tasks
+
+| ID | Specs | Route | Status | Evidence |
+|---|---|---|---|---|
+| T1 | S1 | delegated, then independent verification | in progress | RED `ce00080`; worker GREEN 8/8; independent verification pending. |
+| T2 | S2 | evidence prerequisite | blocked | Publisher uses full snapshots and can shrink them; need evidence of which case occurred on the affected task. |
+
+## Log
+
+- **L1**: «crea una rama nueva, actualiza la rama main desde remoto, y aplica los ajustes»
+- **L2** prior report: «veo que list_github_clone_jobs se ejecuta mucho, y tambien los eventos no se estan mostrando correctamente al hacer append como que sobre escribe el listado en los eventos de los subagentes. analiza primero»
+- **D1 — Request scheduling.** Choice: keep the initial update and fast active polling; use a longer idle/error cadence and slow or defer background polling, refresh on visibility, and coalesce acceptance requests in one scheduler. Alternatives: stop polling entirely or add server push. Rationale: the list is the sole cross-tab discovery mechanism today; preserving it avoids a transport change and regressions in quick completion, toast and project registration.
+- **D2 — Activity updates.** Choice: preserve authoritative snapshots while verifying the publisher. Alternatives: append all received entries or infer deltas from length/version. Rationale: the existing controller-to-reducer test explicitly verifies whole-window replacement; guessing would duplicate or resurrect expired entries and mis-handle active tool updates.
+- **E1 — Base.** `git fetch origin main` moved `origin/main` to `1b40bb4`; verified the local `main` was strictly behind, fast-forwarded it to the same commit, then created the new branch from that base.
+- **E2 — T1 RED.** `node --test tests/browser/github-clone-jobs.mjs` exited 1: three expected assertion failures and five existing passes. Idle, hidden and failed lists stayed on the fast cadence; held list request overlapped acceptance refreshes. Tests-only checkpoint `ce00080`.
+- **E3 — T2 publisher.** User authorized reading the sibling publisher file only. It publishes full bounded windows from its store (last 40 before encoding), not deltas. The 256 KiB aggregate limit can halve all task windows repeatedly or clear them; those projections do not adjust the store's `dropped` counter. A sanitized affected-task trace or an exact reproduction is still needed to distinguish payload compaction from a view-side issue.
+- **E4 — T1 worker GREEN.** `node --test tests/browser/github-clone-jobs.mjs` exited 0 (8/8, including all three S1 cases); two existing xterm import warnings. The project/server clone baseline passed 53/53. Candidate changes only the monitor component.

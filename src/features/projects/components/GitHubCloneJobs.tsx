@@ -6,7 +6,9 @@ import { cancelGitHubCloneJobPi, listGitHubCloneJobsPi, type GitHubCloneJob } fr
 import { translate, type SupportedLocale } from '@shared/i18n';
 import { sanitizeCloneErrorMessage } from '../github-clone';
 
-const POLL_INTERVAL_MS = 2_000;
+const ACTIVE_POLL_INTERVAL_MS = 2_000;
+const IDLE_POLL_INTERVAL_MS = 4_000;
+const BACKOFF_POLL_INTERVAL_MS = 12_000;
 const DISMISSED_JOBS_KEY = 'pi_viewer_dismissed_clone_jobs';
 
 function loadDismissedJobs(): Set<string> {
@@ -39,18 +41,52 @@ export function GitHubCloneJobs({ locale, refreshVersion, acceptedJobs, onSuccee
   const [cancelling, setCancelling] = useState<Record<string, boolean>>({});
   const [cancelError, setCancelError] = useState<string>();
   const reportedSuccesses = useRef(new Set<string>());
+  const pendingList = useRef<ReturnType<typeof listGitHubCloneJobsPi> | undefined>(undefined);
+  const refreshQueued = useRef(false);
+  const requestRefresh = useRef<(() => void) | undefined>(undefined);
+  const previousRefreshVersion = useRef(refreshVersion);
 
   useEffect(() => {
     let disposed = false;
-    let timer: ReturnType<typeof setTimeout>;
+    let polling = false;
+    let visibleInterval = IDLE_POLL_INTERVAL_MS;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    function schedule() {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = undefined;
+        void poll();
+      }, document.hidden ? BACKOFF_POLL_INTERVAL_MS : visibleInterval);
+    }
+
+    function refresh() {
+      if (polling) {
+        refreshQueued.current = true;
+        return;
+      }
+      clearTimeout(timer);
+      timer = undefined;
+      void poll();
+    }
+
+    function handleVisibilityChange() {
+      if (!document.hidden) refresh();
+      else if (timer !== undefined) schedule();
+    }
 
     async function poll() {
+      polling = true;
       try {
-        const rows = await listGitHubCloneJobsPi();
+        // Effect re-setup (e.g. a locale change) can reuse an unsettled list read.
+        const rows = await (pendingList.current ??= listGitHubCloneJobsPi().finally(() => {
+          pendingList.current = undefined;
+        }));
         if (disposed) return;
         if (!Array.isArray(rows)) throw new Error('Invalid clone activity');
         const currentIds = new Set(rows.map(job => job.id));
         const runningIds = new Set(rows.filter(job => job.status === 'running').map(job => job.id));
+        visibleInterval = runningIds.size > 0 ? ACTIVE_POLL_INTERVAL_MS : IDLE_POLL_INTERVAL_MS;
         for (const id of dismissed) if (!currentIds.has(id)) dismissed.delete(id);
         const visibleRows = rows.filter(job => job.status === 'running' || !dismissed.has(job.id));
         setJobs(previous => [
@@ -77,18 +113,39 @@ export function GitHubCloneJobs({ locale, refreshVersion, acceptedJobs, onSuccee
           if (!rows.some(job => job.id === id)) reportedSuccesses.current.delete(id);
         }
       } catch {
-        if (!disposed) setListUnavailable(true);
+        if (!disposed) {
+          visibleInterval = BACKOFF_POLL_INTERVAL_MS;
+          setListUnavailable(true);
+        }
       } finally {
-        if (!disposed) timer = setTimeout(poll, POLL_INTERVAL_MS);
+        polling = false;
+        if (!disposed) {
+          if (refreshQueued.current) {
+            refreshQueued.current = false;
+            void poll();
+          } else {
+            schedule();
+          }
+        }
       }
     }
 
+    requestRefresh.current = refresh;
+    document.addEventListener('visibilitychange', handleVisibilityChange);
     void poll();
     return () => {
       disposed = true;
+      requestRefresh.current = undefined;
       clearTimeout(timer);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [acceptedJobs, dismissed, locale, onSucceeded, refreshVersion, showToast]);
+  }, [acceptedJobs, dismissed, locale, onSucceeded, showToast]);
+
+  useEffect(() => {
+    if (previousRefreshVersion.current === refreshVersion) return;
+    previousRefreshVersion.current = refreshVersion;
+    requestRefresh.current?.();
+  }, [refreshVersion]);
 
   async function cancel(id: string) {
     setCancelError(undefined);
