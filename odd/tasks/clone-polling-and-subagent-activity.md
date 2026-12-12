@@ -25,7 +25,7 @@ Success: lower clone list traffic without losing prompt updates; reproduce the t
 
 | ID | Specs | Route | Status | Evidence |
 |---|---|---|---|---|
-| T1 | S1 | delegated, then independent verification | in progress | RED `ce00080`; worker GREEN 8/8; independent verification pending. |
+| T1 | S1 | delegated, then independent verification | blocked | RED `ce00080`; implementation `c89cb17`; independent S1.1–S1.3 met, but gate CLI could not read the generated JUnit report after one correction. |
 | T2 | — | evidence prerequisite | blocked | Publisher uses full snapshots and can shrink them; need evidence of which case occurred on the affected task before defining a behavior spec. |
 
 ## Log
@@ -39,3 +39,4 @@ Success: lower clone list traffic without losing prompt updates; reproduce the t
 - **E3 — T2 publisher.** User authorized reading the sibling publisher file only. It publishes full bounded windows from its store (last 40 before encoding), not deltas. The 256 KiB aggregate limit can halve all task windows repeatedly or clear them; those projections do not adjust the store's `dropped` counter. A sanitized affected-task trace or an exact reproduction is still needed to distinguish payload compaction from a view-side issue.
 - **E4 — T1 worker GREEN.** `node --test tests/browser/github-clone-jobs.mjs` exited 0 (8/8, including all three S1 cases); two existing xterm import warnings. The project/server clone baseline passed 53/53. Candidate changes only the monitor component.
 - **E5 — Independent verification.** The isolated browser runs passed 5/5 at base and 8/8 at candidate; the additional two lifecycle probes passed at candidate (0/2 at base). The verifier's mechanical-gate check found the evidence-only T2 heading lacked a scenario kind. Moved the T2 prerequisite into the log; no behavior spec was claimed or dropped.
+- **E6 — Gate status.** After the spec-only correction `e45ef61`, the full gate exited 2 (no JUnit report found). Its one corrected run, using an explicit Node runner, generated a candidate report with 8 passes and 0 skips at the specified Windows path, but the CLI again exited 2 claiming it could not find that report. No full mechanical matrix pass; do not rerun automatically. The independent RED/GREEN JUnit matrix found all three S1 cases compliant and both extra lifecycle probes passed. `pnpm run build` and `git diff --check origin/main...HEAD` passed.
