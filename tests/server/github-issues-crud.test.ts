@@ -624,8 +624,8 @@ test('S1.3b existing detail retains the PAT public path and the session-bound st
   assertNoMutation(f);
 });
 
-const bug = { id: 'label-bug', name: 'bug' };
-const docs = { id: 'label-docs', name: 'documentation' };
+const bug = { id: 'label-bug', name: 'bug', color: 'd73a4a' };
+const docs = { id: 'label-docs', name: 'documentation', color: '0075ca' };
 const external = { id: 'label-external', name: 'external' };
 const labelWrite = { ...payload, operation: 'labels' };
 const labelConnection = (nodes: object[], endCursor: string | null = null) => ({
@@ -642,7 +642,7 @@ test('Labels S1.1 opt-in detail pages the catalog and adds an unused repo label 
   const f = await fixture(t, { storedGh: true });
   const before = await f.ipc('get_viewer_storage');
   const firstPage = labelTarget([bug], labelConnection([bug], 'next-label-page'));
-  const secondPage = labelTarget([bug], labelConnection([docs, external]));
+  const secondPage = labelTarget([bug], labelConnection([docs, { ...external, color: 'ffffff\n' }]));
   const complete = labelTarget([bug]);
   f.responses.push(firstPage, secondPage);
   const editorReply = await f.ipc(detailCommand, { ...payload, includeLabelCatalog: true });
@@ -652,6 +652,7 @@ test('Labels S1.1 opt-in detail pages the catalog and adds an unused repo label 
   for (const call of f.calls) {
     assert.match(call.query, /^\s*query\b/);
     assert.match(call.query, /\blabels\s*\(/);
+    assert.match(call.query, /\bnodes\s*\{\s*id\s+name\s+color\b/);
     assert.deepEqual({ owner: call.variables.owner, name: call.variables.name }, { owner: 'fixture-owner', name: 'origin-repo' });
   }
   assert.match(f.calls[0]!.query, /\bviewerCanLabel\b/);
@@ -659,7 +660,8 @@ test('Labels S1.1 opt-in detail pages the catalog and adds an unused repo label 
 
   f.responses.push(complete, { data: { addLabelsToLabelable: { labelable: { id: issueId } } } }, labelTarget([bug, docs]));
   const writeReply = await f.ipc(mutate, { ...labelWrite, addLabelIds: [docs.id], removeLabelIds: [] });
-  assertResult(writeReply, { operation: 'labels', ...issueResult, labels: ['bug', 'documentation'] });
+  assertResult(writeReply, { operation: 'labels', ...issueResult, labels: ['bug', 'documentation'],
+    labelColors: { bug: bug.color, documentation: docs.color } });
   assert.equal(writeReply.cacheControl, 'no-store');
   assert.equal(f.upstreamCount(), 5);
   assertMutation(f.calls[3]!, 'addLabelsToLabelable', { labelableId: issueId, labelIds: [docs.id] });

@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type {
-  GitHubIssuesPage, GitHubIssueStateFilter, GitHubIssueSort, ListProjectGitHubIssuesPayload,
+  GitHubIssueLabels, GitHubIssuesPage, GitHubIssueStateFilter, GitHubIssueSort, ListProjectGitHubIssuesPayload,
   GitHubIssueCommentsPage, GitHubIssueLabelEditor, GitHubIssueWriteCapabilities,
   GitHubIssueWriteOperation, MutateProjectGitHubIssuePayload,
 } from '@core/types/github-issues';
@@ -30,7 +30,7 @@ const states = ['open', 'closed', 'all'] as const;
 
 type Issue = GitHubIssuesPage['issues'][number];
 type Selection = { number: number };
-type Detail = { issue: Issue; selection: Selection; confirmedLabels?: string[] } & (
+type Detail = { issue: Issue; selection: Selection; confirmedLabels?: GitHubIssueLabels } & (
   { status: 'loading' } | { status: 'ready'; body: string } | { status: 'error'; error: TranslationKey }
 );
 type Conversation = {
@@ -48,6 +48,25 @@ type WriteFeedback = { kind: 'error' | 'success'; message: TranslationKey } | { 
 
 function labelOptions({ assigned, catalog }: GitHubIssueLabelEditor) {
   return [...new Map([...catalog, ...assigned].map(label => [label.id, label])).values()];
+}
+
+function labelColors(color: string | undefined) {
+  if (typeof color !== 'string' || color.length !== 6 || !/^[0-9a-f]+$/i.test(color)) return undefined;
+  const linear = (offset: number) => {
+    const channel = Number.parseInt(color.slice(offset, offset + 2), 16) / 255;
+    return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+  };
+  const luminance = 0.2126 * linear(0) + 0.7152 * linear(2) + 0.0722 * linear(4);
+  // At this luminance, black and white offer the same contrast ratio.
+  return { backgroundColor: `#${color}`, color: luminance > 0.17913 ? '#000' : '#fff' };
+}
+
+function IssueLabel({ name, color }: { name: string; color?: string }) {
+  return <span className="github-issues-label-name" style={labelColors(color)}>{name}</span>;
+}
+
+function IssueLabels({ labels, labelColors }: GitHubIssueLabels) {
+  return labels.map(name => <IssueLabel key={name} name={name} color={labelColors?.[name]} />);
 }
 
 function labelSelectionChanged({ selectedIds, choices }: ReadyLabelEditor) {
@@ -308,7 +327,7 @@ function ProjectIssues({ projectId, locale, onClose }: Props) {
     });
   }
 
-  function updateLabels(selection: Selection, labels: string[]) {
+  function updateLabels(selection: Selection, labels: GitHubIssueLabels) {
     setDetail(current => current?.selection === selection ? { ...current, confirmedLabels: labels } : current);
     setListRevision(current => current + 1);
   }
@@ -330,7 +349,7 @@ function ProjectIssues({ projectId, locale, onClose }: Props) {
       if (result?.operation !== 'labels' || result.number !== editor.selection.number || !Array.isArray(result.labels)) {
         throw new Error();
       }
-      updateLabels(editor.selection, result.labels);
+      updateLabels(editor.selection, { labels: result.labels, labelColors: result.labelColors });
       setFeedback({ kind: 'labels-saved' });
     } catch (cause) {
       if (pendingWrite.current !== ticket) return;
@@ -339,7 +358,10 @@ function ProjectIssues({ projectId, locale, onClose }: Props) {
       // Reconcile with a read, never by replaying the submitted deltas.
       try {
         const current = await readLabelEditor(editor.selection);
-        if (pendingWrite.current === ticket) updateLabels(editor.selection, current.assigned.map(label => label.name));
+        if (pendingWrite.current === ticket) updateLabels(editor.selection, {
+          labels: current.assigned.map(label => label.name),
+          labelColors: Object.fromEntries(current.assigned.flatMap(({ name, color }) => color ? [[name, color]] : [])),
+        });
       } catch {
         // Keep the error visible and discard the stale draft even if the read fails.
       }
@@ -478,7 +500,7 @@ function ProjectIssues({ projectId, locale, onClose }: Props) {
           <h3><span className="github-issues-number">#{detailIssue.number}</span> {detailIssue.title}</h3>
           <div className="github-issues-meta">
             <span>{t(`github_issues.${detailIssue.state}`)}</span>
-            {(detail.confirmedLabels ?? detailIssue.labels).map(label => <span key={label}>{label}</span>)}
+            <IssueLabels {...(detail.confirmedLabels ?? detailIssue)} />
           </div>
         <div className="github-issues-write-actions github-issues-detail-actions">
           {canWrite('labels') && detail.status === 'ready' && !labelEditor && <button type="button"
@@ -503,16 +525,18 @@ function ProjectIssues({ projectId, locale, onClose }: Props) {
       {labelEditor?.selection === detail.selection && <section className="github-issues-label-editor" aria-label={labelText.edit}>
         {labelEditor.status === 'loading' ? <p role="status">{labelText.loading}</p> : <fieldset disabled={writing || !canWrite('labels')}>
           <legend>{t('github_issues.labels')}</legend>
-          {labelOptions(labelEditor.choices).map(({ id, name }) => <label key={id}>
-            <input type="checkbox" checked={labelEditor.selectedIds.has(id)} onChange={event => {
-              const selectedIds = new Set(labelEditor.selectedIds);
-              if (event.currentTarget.checked) selectedIds.add(id);
-              else selectedIds.delete(id);
-              setLabelEditor({ ...labelEditor, selectedIds });
-            }} />
-            {name}
-          </label>)}
-          {!labelEditor.choices.catalog.length && !labelEditor.choices.assigned.length && <p>{labelText.empty}</p>}
+          <div className="github-issues-label-options">
+            {labelOptions(labelEditor.choices).map(({ id, name, color }) => <label className="github-issues-label-option" key={id}>
+              <input type="checkbox" checked={labelEditor.selectedIds.has(id)} onChange={event => {
+                const selectedIds = new Set(labelEditor.selectedIds);
+                if (event.currentTarget.checked) selectedIds.add(id);
+                else selectedIds.delete(id);
+                setLabelEditor({ ...labelEditor, selectedIds });
+              }} />
+              <IssueLabel name={name} color={color} />
+            </label>)}
+            {!labelEditor.choices.catalog.length && !labelEditor.choices.assigned.length && <p>{labelText.empty}</p>}
+          </div>
         </fieldset>}
         <div className="github-issues-write-actions">
           {labelEditor.status === 'ready' && <button type="button" className="btn btn-primary github-issues-action"
@@ -626,7 +650,7 @@ function ProjectIssues({ projectId, locale, onClose }: Props) {
                     {new Intl.NumberFormat(locale).format(issue.commentCount)}{' '}
                     {t(issue.commentCount === 1 ? 'github_issues.comment_count_one' : 'github_issues.comment_count_other')}
                   </span>}
-                  {issue.labels.map(label => <span key={label}>{label}</span>)}
+                  <IssueLabels {...issue} />
                 </div>
               </div>
               <GitHubIssueLink issue={issue} label={t('github_issues.open_on_github')} />

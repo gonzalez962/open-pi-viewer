@@ -121,7 +121,7 @@ const field = (page: Page, name: RegExp) => dialog(page).getByRole('textbox', { 
 const stateFilter = (page: Page) => dialog(page).getByRole('combobox', { name: 'State' });
 const issue = (number: number, title: string, state: 'open' | 'closed' = 'open', repo = 'example/project-a') =>
   ({ number, title, state, repo, url: `https://github.com/${repo}/issues/${number}`, labels: ['bug'] });
-const selected = issue(17, 'Synthetic first issue');
+const selected = { ...issue(17, 'Synthetic first issue'), labelColors: { bug: 'fef2c0' } };
 const neighbor = issue(25, 'Synthetic neighbor issue');
 const issuePage = (issues: ReturnType<typeof issue>[]) => ({
   repo: issues[0].repo, issues, pageInfo: { hasNextPage: false, hasPreviousPage: false, startCursor: null, endCursor: null },
@@ -133,12 +133,12 @@ async function openIssues(page: Page) {
   await dialog(page).waitFor();
 }
 
-async function showList(page: Page, index: number, payload: object, items = [selected, neighbor]) {
+async function showList(page: Page, index: number, payload: object, items: ReturnType<typeof issue>[] = [selected, neighbor]) {
   await expectRequest(page, 'list', index, payload);
   await deliver(page, 'list', index, { result: issuePage(items) });
 }
 
-async function showDetail(page: Page, item = selected, index = 0, projectId = initial.projectId, body = 'Original fixture description') {
+async function showDetail(page: Page, item: ReturnType<typeof issue> = selected, index = 0, projectId = initial.projectId, body = 'Original fixture description') {
   await button(page, item.title).click();
   await expectRequest(page, 'detail', index, { projectId, number: item.number });
   await deliver(page, 'detail', index, { result: { number: item.number, body } });
@@ -334,8 +334,8 @@ for (const scope of ['selection', 'project'] as const) {
 }
 
 const labelTarget = { projectId: initial.projectId, number: selected.number };
-const assignedLabel = { id: 'label-bug', name: 'bug' };
-const unusedLabel = { id: 'label-docs', name: 'documentation' };
+const assignedLabel = { id: 'label-bug', name: 'bug', color: 'fef2c0' };
+const unusedLabel = { id: 'label-docs', name: 'documentation', color: '0075ca' };
 const editLabels = (page: Page) => button(page, 'Edit labels');
 const saveLabels = (page: Page) => button(page, 'Save labels');
 const labelChoice = (page: Page, name: string) => dialog(page).getByRole('checkbox', { name, exact: true });
@@ -343,11 +343,12 @@ const detailHeader = (page: Page) => dialog(page).locator('.github-issues-detail
 const detailLabel = (page: Page, name: string | RegExp) => detailHeader(page).getByText(name, { exact: true });
 const description = 'Original fixture description';
 
-async function showLabelDetail(page: Page, canLabel: boolean) {
+async function showLabelDetail(page: Page, canLabel: boolean, beforeDetail?: () => Promise<void>) {
   await openIssues(page);
   await showList(page, 0, initial);
   await expectRequest(page, 'capabilities', 0, { projectId: initial.projectId });
   await deliver(page, 'capabilities', 0, { result: blocked });
+  await beforeDetail?.();
   await showDetail(page);
   await expectRequest(page, 'capabilities', 1, labelTarget);
   await deliver(page, 'capabilities', 1, { result: { ...blocked, canEdit: !canLabel, canLabel } });
@@ -361,9 +362,19 @@ async function openLabelEditor(page: Page) {
   await labelChoice(page, assignedLabel.name).waitFor();
 }
 
-function deliverLabels(page: Page, labels: string[]) {
-  return deliver(page, 'mutate', 0, { result: { operation: 'labels', number: selected.number, url: selected.url, labels } });
+function deliverLabels(page: Page, labels: string[], labelColors?: Record<string, string>) {
+  return deliver(page, 'mutate', 0, { result: { operation: 'labels', number: selected.number, url: selected.url, labels, labelColors } });
 }
+
+test('uses the GitHub label color in the issue list and read-only detail header', async () => withViewer(async page => {
+  const background = (chip: ReturnType<Page['locator']>) => chip.evaluate(node => getComputedStyle(node).backgroundColor);
+  await showLabelDetail(page, false, async () => {
+    const row = dialog(page).getByRole('listitem').filter({ hasText: selected.title });
+    assert.equal(await background(row.getByText(assignedLabel.name, { exact: true })), 'rgb(254, 242, 192)');
+  });
+  assert.equal(await background(detailLabel(page, assignedLabel.name)), 'rgb(254, 242, 192)');
+  assert.equal(await detailHeader(page).getByText(/#[0-9a-f]{6}/i).count(), 0);
+}));
 
 test('Labels S1.1 preselects assignments, offers unused labels and updates the open detail on save', async () => withViewer(async page => {
   await showLabelDetail(page, true);
@@ -372,12 +383,20 @@ test('Labels S1.1 preselects assignments, offers unused labels and updates the o
   await openLabelEditor(page);
   assert.equal(await labelChoice(page, assignedLabel.name).isChecked(), true);
   assert.equal(await labelChoice(page, unusedLabel.name).isChecked(), false);
+  const editor = dialog(page).getByRole('region', { name: 'Edit labels' });
+  assert.equal(await editor.getByText(/#[0-9a-f]{6}/i).count(), 0);
+  const labelColors = (name: string) => editor.getByText(name, { exact: true }).evaluate(node => {
+    const { backgroundColor, color } = getComputedStyle(node);
+    return { backgroundColor, color };
+  });
+  assert.deepEqual(await labelColors(unusedLabel.name), { backgroundColor: 'rgb(0, 117, 202)', color: 'rgb(255, 255, 255)' });
+  assert.deepEqual(await labelColors(assignedLabel.name), { backgroundColor: 'rgb(254, 242, 192)', color: 'rgb(0, 0, 0)' });
   await labelChoice(page, unusedLabel.name).check();
   await saveLabels(page).click();
   await expectRequest(page, 'mutate', 0, { ...labelTarget, operation: 'labels', addLabelIds: [unusedLabel.id], removeLabelIds: [] });
-  await deliverLabels(page, [assignedLabel.name, unusedLabel.name]);
+  await deliverLabels(page, [assignedLabel.name, unusedLabel.name], { bug: assignedLabel.color, documentation: unusedLabel.color });
   await saveLabels(page).waitFor({ state: 'hidden' });
-  await detailLabel(page, unusedLabel.name).waitFor();
+  assert.equal(await detailLabel(page, unusedLabel.name).evaluate(node => getComputedStyle(node).backgroundColor), 'rgb(0, 117, 202)');
   assert.equal(await detailLabel(page, assignedLabel.name).isVisible(), true);
   assert.equal(await dialog(page).getByRole('heading', { name: `#${selected.number} ${selected.title}` }).isVisible(), true);
   assert.equal((await requests(page, 'mutate')).length, 1);

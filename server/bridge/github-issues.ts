@@ -33,7 +33,7 @@ const QUERY = `query ProjectGitHubIssues(
     nameWithOwner
     issues(first: $first, after: $after, last: $last, before: $before, filterBy: $filter, orderBy: $order) {
       pageInfo { hasNextPage hasPreviousPage startCursor endCursor }
-      nodes { number title state url author { login } comments { totalCount } labels(first: 100) { nodes { name } } }
+      nodes { number title state url author { login } comments { totalCount } labels(first: 100) { nodes { name color } } }
     }
   }
 }`;
@@ -157,6 +157,18 @@ async function readResponse(response: Response, requestError: string, limit: num
   }
 }
 
+function readLabelColor(value: unknown) {
+  return typeof value === 'string' && value.length === 6 && /^[0-9a-f]+$/i.test(value) ? value : undefined;
+}
+
+function summarizeIssueLabels(labels: Array<{ name: string; color?: string }>) {
+  const colors = labels.flatMap(({ name, color }) => color ? [[name, color] as const] : []);
+  return {
+    labels: labels.map(label => label.name),
+    ...(colors.length > 0 && { labelColors: Object.fromEntries(colors) }),
+  };
+}
+
 function parseResponse(data: unknown) {
   if (!isRecord(data) || data.errors || !isRecord(data.data) || !isRecord(data.data.repository)) throw new Error(REQUEST_ERROR);
   const { nameWithOwner: repo, issues: connection } = data.data.repository;
@@ -181,10 +193,10 @@ function parseResponse(data: unknown) {
       number, title, state: state === 'OPEN' ? 'open' as const : 'closed' as const, url,
       author: isRecord(author) && typeof author.login === 'string' ? author.login : null,
       ...(typeof count === 'number' && Number.isSafeInteger(count) && count >= 0 ? { commentCount: count } : {}),
-      labels: labelNodes.map((label: unknown) => {
+      ...summarizeIssueLabels(labelNodes.map((label: unknown) => {
         if (!isRecord(label) || typeof label.name !== 'string') throw new Error(REQUEST_ERROR);
-        return label.name;
-      }),
+        return { name: label.name, color: readLabelColor(label.color) };
+      })),
     };
   });
   return { repo, issues, pageInfo: { hasNextPage, hasPreviousPage, startCursor, endCursor } };
@@ -344,7 +356,7 @@ const issueTargetQuery = (labelPermission = '') => `query ProjectGitHubIssueWrit
 }`;
 const ISSUE_WRITE_QUERY = issueTargetQuery();
 const ISSUE_CAPABILITIES_QUERY = issueTargetQuery(' viewerCanLabel');
-const LABEL_PAGE_FIELDS = 'nodes { id name } pageInfo { hasNextPage endCursor }';
+const LABEL_PAGE_FIELDS = 'nodes { id name color } pageInfo { hasNextPage endCursor }';
 const LABEL_PAGE_LIMIT = 50;
 const LABEL_PAGE_SIZE = 100;
 const ISSUE_LABELS_QUERY = `query ProjectGitHubIssueLabels(
@@ -504,7 +516,8 @@ function collectLabelPage(connection: unknown, choices: Map<string, GitHubIssueL
       !isRecord(connection.pageInfo) || typeof connection.pageInfo.hasNextPage !== 'boolean') throw new Error(WRITE_TARGET_ERROR);
   for (const node of connection.nodes) {
     if (!isRecord(node) || !boundedText(node.id, 1024) || !boundedText(node.name, 256)) throw new Error(WRITE_TARGET_ERROR);
-    choices.set(node.id, { id: node.id, name: node.name });
+    const color = readLabelColor(node.color);
+    choices.set(node.id, { id: node.id, name: node.name, ...(color && { color }) });
   }
   if (!connection.pageInfo.hasNextPage) return undefined;
   const { endCursor } = connection.pageInfo;
@@ -591,7 +604,7 @@ async function mutateIssueLabels(write: LabelWrite, isLive?: () => boolean) {
     });
   }
   const { url, assigned: updated } = await readIssueLabels(context, write.number, isLive, { expected: identity });
-  return { operation: write.operation, number: write.number, url, labels: updated.map(label => label.name) };
+  return { operation: write.operation, number: write.number, url, ...summarizeIssueLabels(updated) };
 }
 
 export async function getProjectGithubIssueWriteCapabilities(payload: unknown, isLive?: () => boolean) {

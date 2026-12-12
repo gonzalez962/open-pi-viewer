@@ -228,15 +228,19 @@ test('S4.2 returns the creator login and keeps issues whose author is unavailabl
   assert.match(f.calls[0].query, /\bcomments\s*\{\s*totalCount\s*\}/);
 });
 
-test('S1.1 returns issue fields from the registered project origin only', async t => {
+test('S1.1 returns issue fields and valid label colors from the registered project origin only', async t => {
   const f = await fixture(t);
-  const issues = [issue(42, 'open', ['bug', 'triage'])];
-  f.responses.push(githubPage(issues, singlePage));
+  const listed = issue(42, 'open', ['bug', 'triage', 'uncolored']);
+  const upstream = { ...listed, state: 'OPEN', labels: { nodes: [
+    { name: 'bug', color: 'd73a4a' }, { name: 'triage', color: '#122abc' }, { name: 'uncolored' },
+  ] } };
+  f.responses.push({ data: { repository: { nameWithOwner: repo, issues: { pageInfo: singlePage, nodes: [upstream] } } } });
   const response = await f.issues();
   assert.equal(response.status, 200);
-  assert.deepEqual(response.body, { result: { repo, issues, pageInfo: singlePage } });
+  assert.deepEqual(response.body, { result: { repo, issues: [{ ...listed, labelColors: { bug: 'd73a4a' } }], pageInfo: singlePage } });
   assert.equal(f.upstreamCount(), 1);
   assertIssueQuery(f.calls[0]);
+  assert.match(f.calls[0].query, /\blabels\([^)]*\)\s*\{\s*nodes\s*\{\s*name\s+color\b/);
 });
 
 test('S1.2 safely rejects an unregistered project and missing/non-GitHub origins without upstream calls', async t => {

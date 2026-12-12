@@ -23,6 +23,7 @@ export interface GetProjectGitHubIssueDetailPayload {
 export interface GitHubIssueLabelChoice {
   id: string;
   name: string;
+  color?: string;
 }
 
 export interface GitHubIssueLabelEditor {
@@ -67,14 +68,19 @@ export type MutateProjectGitHubIssuePayload = { projectId: string } & (
 
 export type GitHubIssueWriteOperation = MutateProjectGitHubIssuePayload['operation'];
 
+export interface GitHubIssueLabels {
+  labels: string[];
+  labelColors?: Record<string, string>;
+}
+
 export type GitHubIssueWriteResult = { number: number; url: string } & (
   | { operation: Exclude<GitHubIssueWriteOperation, 'labels'> }
-  | { operation: 'labels'; labels: string[] }
+  | ({ operation: 'labels' } & GitHubIssueLabels)
 );
 
 export interface GitHubIssuesPage {
   repo: string;
-  issues: Array<{ number: number; title: string; state: GitHubIssueState; labels: string[]; url: string; author: string | null; commentCount?: number }>;
+  issues: Array<GitHubIssueLabels & { number: number; title: string; state: GitHubIssueState; url: string; author: string | null; commentCount?: number }>;
   pageInfo: {
     hasNextPage: boolean;
     hasPreviousPage: boolean;
