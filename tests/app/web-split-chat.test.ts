@@ -7,6 +7,7 @@ import { after, before, test, type TestContext } from 'node:test';
 import react from '@vitejs/plugin-react';
 import { chromium, type Browser, type Page, type Request } from 'playwright';
 import { createServer } from 'vite';
+import { build } from 'esbuild';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const stamp = '2024-01-01T00:00:00.000Z';
@@ -409,6 +410,108 @@ test('S4.2: one sidebar follows pane focus, ignores a delayed other-project list
     { cmd: 'switch_session', args: { payload: { workingDirectory: b.path, sessionPath: session(b, 'archive').sessionFile } } },
     { cmd: 'new_session', args: { payload: { workingDirectory: a.path } } },
   ]);
+});
+
+// Mount the production approval bar with the same owner-scoped queues as the
+// shell. This reproduces the keyboard conflict before split is exposed by App.
+async function approvalBars(t: TestContext, inPane: boolean) {
+  const { outputFiles: [{ text: script }] } = await build({
+    stdin: { resolveDir: root, loader: 'tsx', contents: `
+      import React from 'react';
+      import { createRoot } from 'react-dom/client';
+      import { ExtensionUiPromptBar } from './src/features/chat/components/ExtensionUiPromptBar';
+      import { ScopedExtensionUiDialogs } from './src/features/chat/hooks/useExtensionUiDialog';
+      const router = new ScopedExtensionUiDialogs();
+      const adapter = router.asAdapter();
+      const projects = ${inPane ? "['A', 'B']" : "['A']"};
+      const answers = {};
+      function Fixture() {
+        const [, refresh] = React.useReducer(revision => revision + 1, 0);
+        React.useEffect(() => router.subscribe(refresh), []);
+        return <main>
+          {projects.map(id => {
+            const owner = { cwd: '/fixture/' + id, sessionId: id, sessionFile: '/fixture/' + id + '.jsonl', runtimeId: id };
+            const queue = router.forOwner(owner);
+            const dialog = queue.getActiveDialog();
+            return <section key={id} aria-label={'Approval pane ' + id}>
+              <button type="button" onClick={() => {
+                void adapter.confirm({ ...owner, id: 'shared-approval-id', type: 'extension_ui_request', method: 'confirm', title: 'Approve ' + id })
+                  .then(answer => { answers[id] = answer; refresh(); });
+              }}>{'Open ' + id}</button>
+              {dialog && <ExtensionUiPromptBar dialog={dialog} ${inPane ? 'keyboardScope="pane"' : ''}
+                onSelect={(key, choice) => queue.resolveByItemKey(key, choice)}
+                onMultiSelectSubmit={(key, choices) => queue.submitMultiSelect(key, choices)}
+                onInput={(key, value) => queue.resolveByItemKey(key, value)}
+                onConfirm={(key, value) => queue.resolveByItemKey(key, value)}
+                onCancel={key => queue.cancelByItemKey(key)} />}
+            </section>;
+          })}
+          <form onSubmit={event => { event.preventDefault(); answers.prompt = event.currentTarget.elements.namedItem('prompt').value; refresh(); }}>
+            <input name="prompt" aria-label="Other composer" />
+          </form>
+          <output aria-label="Fixture results">{JSON.stringify(answers)}</output>
+        </main>;
+      }
+      createRoot(document.getElementById('root')).render(<Fixture />);
+    ` },
+    tsconfig: path.join(root, 'tsconfig.app.json'), write: false, bundle: true,
+  });
+
+  const page = await browser.newPage();
+  page.setDefaultTimeout(options.timeout);
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
+  await page.setContent('<div id="root"></div>');
+  await page.addScriptTag({ content: script });
+  const results = page.getByLabel('Fixture results');
+  await results.waitFor();
+  assert.equal(await results.textContent(), '{}');
+  return {
+    page, results,
+    approval: (id: string) => page.getByRole('region', { name: `Extension prompt: Approve ${id}`, exact: true }),
+    open: (id: string) => page.getByRole('button', { name: `Open ${id}`, exact: true }).click(),
+  };
+}
+
+test('S5.1 approval keys do not intercept Enter in another composer', { timeout: 30_000 }, async t => {
+  const { page, approval, open, results } = await approvalBars(t, true);
+  const other = page.getByRole('textbox', { name: 'Other composer' });
+  const submit = async (value: string) => { await other.fill(value); await other.press('Enter'); };
+  await submit('Initial submission');
+  assert.deepEqual(JSON.parse((await results.textContent())!), { prompt: 'Initial submission' });
+  await open('A');
+  await approval('A').waitFor();
+  await submit('Submit while A waits');
+  assert.deepEqual({ result: JSON.parse((await results.textContent())!), pendingA: await approval('A').isVisible() }, {
+    result: { prompt: 'Submit while A waits' }, pendingA: true,
+  });
+});
+
+test('S5.1 approval keys answer only their focused approval even with matching request IDs', { timeout: 30_000 }, async t => {
+  const { approval, open, results } = await approvalBars(t, true);
+  for (const id of ['A', 'B']) {
+    await open(id);
+    await approval(id).waitFor();
+  }
+  // B was opened second. Its Escape must not be claimed by the older A bar.
+  await approval('B').press('Escape');
+  assert.deepEqual({
+    result: JSON.parse((await results.textContent())!),
+    pending: [await approval('A').isVisible(), await approval('B').isVisible()],
+  }, { result: { B: null }, pending: [true, false] });
+  await approval('A').press('y');
+  await approval('A').waitFor({ state: 'hidden' });
+  assert.deepEqual(JSON.parse((await results.textContent())!), { A: true, B: null });
+});
+
+test('S5 preserve: the single-view approval bar still handles its existing keyboard confirmation', { timeout: 30_000 }, async t => {
+  const { page, approval, open, results } = await approvalBars(t, false);
+  await open('A');
+  await approval('A').waitFor();
+  await page.getByRole('textbox', { name: 'Other composer' }).press('y');
+  await approval('A').waitFor({ state: 'hidden' });
+  assert.deepEqual(JSON.parse((await results.textContent())!), { A: true });
 });
 
 for (const native of [false, true]) {
