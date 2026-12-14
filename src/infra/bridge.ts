@@ -231,7 +231,7 @@ export async function connectPi(
     | ConnectSessionOptions
     | (<T>(cmd: string, args?: Record<string, unknown>) => Promise<T>),
   invokeFnParam?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>
-): Promise<ConnectResult> {
+): Promise<ConnectResult & { runtimeId?: string }> {
   let sessionOptions: ConnectSessionOptions | undefined;
   let invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> =
     invoke;
@@ -270,7 +270,7 @@ export async function connectPi(
     payload.loadAll = sessionOptions.loadAll;
   }
 
-  return await invokeFn<ConnectResult>('connect', { payload });
+  return await invokeFn<ConnectResult & { runtimeId?: string }>('connect', { payload });
 }
 
 /**
@@ -315,6 +315,13 @@ export interface PromptImageAttachment {
  */
 export type PromptStreamingBehavior = 'steer' | 'followUp';
 
+/** Exact web session binding; a runtime ID pins commands to one running Pi. */
+export interface WebTurnTarget {
+  cwd: string;
+  sessionFile: string;
+  runtimeId?: string;
+}
+
 export interface SendPromptPayload {
   id: string;
   message: string;
@@ -358,7 +365,8 @@ export async function sendPromptPi(
     | PromptImageAttachment[]
     | (<T>(cmd: string, args?: Record<string, unknown>) => Promise<T>),
   invokeFnParam?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>,
-  streamingBehavior?: PromptStreamingBehavior
+  streamingBehavior?: PromptStreamingBehavior,
+  target?: WebTurnTarget
 ): Promise<SendPromptResult> {
   let images: PromptImageAttachment[] | undefined;
   let invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke;
@@ -377,10 +385,11 @@ export async function sendPromptPi(
     throw new Error('Desktop runtime unavailable: cannot send prompt outside Tauri');
   }
 
+  if (target && !isWebShim()) throw new Error('Explicit turn targets require the web viewer');
   const args = buildSendPromptArgs(id, message, images, streamingBehavior);
   const result = await invokeFn<SendPromptResult>(
     'send_prompt',
-    args as unknown as Record<string, unknown>
+    target ? { payload: { ...args.payload, ...target } } : args as unknown as Record<string, unknown>
   );
 
   if (!result || typeof result !== 'object' || !result.id) {
@@ -429,13 +438,16 @@ export async function sendExtensionUiResponsePi(
  * Abort active agent operation via Tauri IPC.
  */
 export async function abortPi(
-  invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke
+  invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke,
+  target?: WebTurnTarget
 ): Promise<void> {
+  if (target && !isWebShim()) throw new Error('Explicit turn targets require the web viewer');
   if (!isTauri() && invokeFn === invoke) {
     return;
   }
 
-  await invokeFn('abort');
+  if (target) await invokeFn('abort', { payload: target });
+  else await invokeFn('abort');
 }
 
 /**

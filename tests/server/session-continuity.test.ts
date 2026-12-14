@@ -36,7 +36,7 @@ class FakePi extends EventEmitter {
   kill() { this.exitCode = 0; this.emit('exit', 0, null); return true; }
 }
 
-function fixture(t: any) {
+function fixture(t: TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'continuity-test-'));
   const children: FakePi[] = [];
   setSessionsRootDirForTest(root);
@@ -55,6 +55,7 @@ function fixture(t: any) {
     setPiAgentDirForTest(null);
     setStorageFilePathForTest(null);
     fs.rmSync(root, { recursive: true, force: true });
+    t.diagnostic(`Removed continuity fixture: ${root}`);
   });
   const file = (name: string, cwd?: string) => {
     const dir = cwd ? resolveSessionsDir(cwd) : root;
@@ -194,6 +195,62 @@ test('S1 single-pane compatibility: legacy web prompt and abort use the connecte
     { type: 'abort' },
   ]);
   assert.deepEqual(f.children.map(process => process.exitCode), [null]);
+});
+
+test('S1.1 single-pane send waits for a cold connection without duplicate startup', async (t) => {
+  const f = fixture(t);
+  const invoke = webInvoke(t);
+  const sessionFile = f.file('cold', f.root);
+  await invoke('connect', { payload: { workingDirectory: f.root, sessionFile } });
+  assert.deepEqual(await sendPromptPi('cold-send', 'First prompt', invoke), { id: 'cold-send' });
+  assert.deepEqual(f.children.map(child => ({ cwd: child.cwd, file: child.file, commands: child.commands.map(cmd => cmd.type) })), [
+    { cwd: f.root, file: sessionFile, commands: ['get_state', 'prompt'] },
+  ]);
+});
+
+test('S1.2 partial targets cannot inherit the foreground session', async (t) => {
+  const f = fixture(t);
+  const invoke = webInvoke(t);
+  const file = f.file('active', f.root);
+  await getOrCreatePiRpc(f.root, file);
+  await invoke('connect', { payload: { workingDirectory: f.root, sessionFile: file } });
+  const [child] = f.children;
+  const before = child.commands.length;
+  const prompt = await Promise.allSettled([invoke('send_prompt', { payload: { id: 'partial', message: 'Do not dispatch', cwd: f.root } })]);
+  const abort = await Promise.allSettled([invoke('abort', { payload: { cwd: f.root } })]);
+  assert.deepEqual({ outcomes: [...prompt, ...abort].map(outcome => outcome.status), commands: child.commands.slice(before),
+    processes: f.children.map(process => process.exitCode) }, {
+    outcomes: ['rejected', 'rejected'], commands: [], processes: [null],
+  });
+});
+
+test('S1.2 an old runtime identity cannot command a replacement at the same session file', async (t) => {
+  const f = fixture(t);
+  const invoke = webInvoke(t);
+  const file = f.file('replaced', f.root);
+  await getOrCreatePiRpc(f.root, file);
+  const connect = () => invoke<{ runtimeId?: string }>('connect', { payload: { workingDirectory: f.root, sessionFile: file } });
+  const old = await connect();
+  await invoke('stop_session', { payload: { cwd: f.root, sessionFile: file } });
+  await getOrCreatePiRpc(f.root, file);
+  const replacement = await connect();
+  const [first, second] = f.children;
+  const before = second.commands.length;
+  const stale = { cwd: f.root, sessionFile: file, runtimeId: old.runtimeId };
+  const outcomes = await Promise.allSettled([
+    invoke('send_prompt', { payload: { ...stale, id: 'old-send', message: 'Do not dispatch' } }),
+    abortPi(invoke, stale),
+    invoke('stop_session', { payload: stale }),
+  ]);
+  assert.deepEqual({ distinctIdentity: Boolean(old.runtimeId && replacement.runtimeId && old.runtimeId !== replacement.runtimeId),
+    outcomes: outcomes.map(outcome => outcome.status), commands: second.commands.slice(before),
+    processes: f.children.map(child => child.exitCode) }, {
+    distinctIdentity: true, outcomes: ['rejected', 'rejected', 'rejected'], commands: [], processes: [0, null],
+  });
+  assert.deepEqual(await sendPromptPi('current-send', 'Current runtime', invoke, undefined, undefined,
+    { ...stale, runtimeId: replacement.runtimeId }), { id: 'current-send' });
+  assert.equal(first.commands.some(command => command.id === 'current-send'), false);
+  assert.equal(second.commands.at(-1)?.id, 'current-send');
 });
 
 test('S1–S2 projects owned Pi notify and Gentle setStatus without replaying notices', async (t) => {

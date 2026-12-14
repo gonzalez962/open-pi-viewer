@@ -173,8 +173,12 @@ export function initWebIpcClient(): void {
       const creationForeground = cmd === 'new_session' ? foreground : null;
       const requestedCwd = (args as any)?.payload?.workingDirectory;
       const creationCwd = typeof requestedCwd === 'string' && requestedCwd ? requestedCwd : creationForeground?.cwd;
-      if (cmd === 'send_prompt' && foreground) {
-        args = { ...args, payload: { ...(args?.payload as object), ...foreground } };
+      if ((cmd === 'send_prompt' || cmd === 'abort') && foreground) {
+        const payload = args?.payload as Record<string, unknown> | undefined;
+        // Only legacy calls with no target inherit the foreground binding.
+        if (payload?.cwd === undefined && payload?.sessionFile === undefined && payload?.runtimeId === undefined) {
+          args = { ...args, payload: { ...payload, ...foreground } };
+        }
       }
 
       const res = await fetch('/api/ipc', {

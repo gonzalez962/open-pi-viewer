@@ -1,14 +1,16 @@
 import fs from 'node:fs';
 import { applyJobChange, parseJobChange } from '../../src/core/job-activity';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { getBridgeConfig, getAgnosticExecEnv } from '../config';
 import { withGithubCredentials } from '../github-credentials';
 import { broadcastSse } from './sse';
-import { resolveCrossPlatformCwd } from './paths';
+import { isSessionPathAllowed, resolveCrossPlatformCwd } from './paths';
 import {
   materializeProjectMcpEnforcement,
   computeRpcStartupArgs,
+  normalizeProjectCwd,
 } from './resource-activation';
 import {
   setSessionStatus,
@@ -67,6 +69,7 @@ export class PiRpcSession {
     type: string; timer: ReturnType<typeof setTimeout> | undefined; armTimeout: () => void;
   }>();
   private stdoutBuffer = '';
+  public readonly runtimeId = randomUUID();
   public cwd: string = getBridgeConfig().baseWorkspace || process.cwd();
   public sessionFile: string | null = null;
   public sessionId: string | null = null;
@@ -676,36 +679,65 @@ export function handleDetectGentleShell() {
   };
 }
 
+function resolveTurnTarget(payload: { cwd?: unknown; sessionFile?: unknown; runtimeId?: unknown }) {
+  const { cwd, sessionFile, runtimeId } = payload;
+  if (cwd === undefined && sessionFile === undefined && runtimeId === undefined) return null;
+  if (typeof sessionFile !== 'string' || !sessionFile.trim() ||
+      (cwd !== undefined && (typeof cwd !== 'string' || !cwd.trim())) ||
+      (runtimeId !== undefined && (typeof runtimeId !== 'string' || !runtimeId.trim() || cwd === undefined))) {
+    throw new Error('Invalid session target');
+  }
+
+  const file = path.resolve(sessionFile);
+  if (!isSessionPathAllowed(file, true)) throw new Error('Session is not available');
+  const rpc = sessionPool.get(file);
+  const project = cwd === undefined ? undefined : normalizeProjectCwd(cwd);
+  if (project !== undefined) {
+    // Without a live owner, check the persisted binding before any startup.
+    const owner = rpc?.isAlive() ? rpc.cwd : readSessionProject(file);
+    if (!owner || normalizeProjectCwd(owner) !== project) throw new Error('Session does not belong to project');
+  }
+  if (runtimeId !== undefined && (!rpc?.isAlive() || rpc.runtimeId !== runtimeId)) {
+    throw new Error('Pi RPC session has been replaced or is not active');
+  }
+  return { file, cwd: cwd === undefined ? undefined : resolveCrossPlatformCwd(cwd), rpc };
+}
+
+function readSessionProject(file: string): string | undefined {
+  try {
+    const header = JSON.parse(fs.readFileSync(file, 'utf8').split('\n', 1)[0]);
+    if (header.type === 'session' && typeof header.cwd === 'string') return header.cwd;
+  } catch { /* An unreadable session cannot authorize startup. */ }
+}
+
+function requireLiveTurnTarget(file: string, rpc: PiRpcSession | undefined): PiRpcSession {
+  if (sessionCreations.has(file)) throw new Error('Session is still starting');
+  if (!rpc?.isAlive() || !rpc.sessionFile || path.resolve(rpc.sessionFile) !== file) {
+    throw new Error('Pi RPC session is not active');
+  }
+  return rpc;
+}
+
 export async function handleSendPrompt(args: any = {}) {
   const payload = args.payload || {};
-  const id = payload.id;
-  const message = payload.message;
-  const images = payload.images;
+  const { id, message, images } = payload;
   const streamingBehavior = payload.streamingBehavior || 'steer';
-  const targetSessionFile = payload.sessionFile || getActiveSessionFile();
-  const targetCwd = resolveCrossPlatformCwd(payload.cwd || getActiveCwd());
+  if (!id || !message) throw new Error('Prompt ID and message are required');
 
-  if (!id || !message) {
-    throw new Error('Prompt ID and message are required');
-  }
-
-  if (payload.cwd && targetSessionFile) {
-    const pooled = sessionPool.get(path.resolve(targetSessionFile));
-    if (pooled) {
-      if (path.resolve(pooled.cwd) !== path.resolve(targetCwd)) throw new Error('Session does not belong to project');
-    } else {
-      try {
-        const header = JSON.parse(fs.readFileSync(targetSessionFile, 'utf8').split('\n', 1)[0]);
-        if (!header.cwd || path.resolve(resolveCrossPlatformCwd(header.cwd)) !== path.resolve(targetCwd)) {
-          throw new Error('Session does not belong to project');
-        }
-      } catch {
-        throw new Error('Session does not belong to project');
-      }
+  const target = resolveTurnTarget(payload);
+  let rpc: PiRpcSession;
+  if (target && (payload.streamingBehavior != null || payload.runtimeId !== undefined || !target.cwd)) {
+    // Steer/queue and incarnation-pinned sends are commands for an existing Pi only.
+    rpc = requireLiveTurnTarget(target.file, target.rpc);
+  } else if (target?.cwd) {
+    rpc = await getOrCreatePiRpc(target.cwd, target.file);
+    if (normalizeProjectCwd(rpc.cwd) !== normalizeProjectCwd(target.cwd) ||
+        !rpc.sessionFile || path.resolve(rpc.sessionFile) !== target.file) {
+      throw new Error('Pi RPC session does not match the target');
     }
+  } else {
+    rpc = await getOrCreatePiRpc(getActiveCwd(), getActiveSessionFile());
   }
-  const rpc = await getOrCreatePiRpc(targetCwd, targetSessionFile);
-  if (payload.cwd && path.resolve(rpc.cwd) !== path.resolve(targetCwd)) throw new Error('Session does not belong to project');
   return rpc.submitPrompt({ id, message, images, streamingBehavior });
 }
 
@@ -747,9 +779,9 @@ export async function handleSendExtensionUiResponse(args: any = {}) {
 }
 
 export async function handleAbort(args: any = {}) {
-  const file = args.payload?.sessionFile || getActiveSessionFile();
-  const rpc = file ? sessionPool.get(path.resolve(file)) : null;
-  if (rpc?.isAlive()) await rpc.sendCommand({ type: 'abort' }, 5000);
+  const target = resolveTurnTarget(args.payload || {});
+  const rpc = target ? requireLiveTurnTarget(target.file, target.rpc) : getActiveRpc();
+  if (rpc) await rpc.sendCommand({ type: 'abort' }, 5000);
   return null;
 }
 
@@ -759,14 +791,12 @@ export function handleDisconnect() {
 }
 
 export function handleStopSession(args: any = {}) {
-  const file = args.payload?.sessionFile;
-  if (!file) throw new Error('Session file is required to stop a session');
-  const key = path.resolve(file);
-  const rpc = sessionPool.get(key);
-  if (sessionCreations.has(key)) throw new Error('Session is still starting');
-  rpc?.kill();
-  sessionPool.delete(key);
-  setSessionStatus(key, 'completed', rpc?.sessionId);
+  const target = resolveTurnTarget(args.payload || {});
+  if (!target) throw new Error('Session file is required to stop a session');
+  const rpc = requireLiveTurnTarget(target.file, target.rpc);
+  rpc.kill();
+  sessionPool.delete(target.file);
+  setSessionStatus(target.file, 'completed', rpc.sessionId);
   return null;
 }
 
