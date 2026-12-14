@@ -23,7 +23,7 @@ export function initWebIpcClient(): void {
   let nextCallbackId = 1;
   const callbacks = new Map<number, (payload: any) => void>();
   const eventListeners = new Map<string, Set<number>>();
-  type Attachment = { payload: { workingDirectory: string; sessionFile: string }; sessionId?: string; runtimeId?: string; sequence?: number };
+  type Attachment = { payload: { workingDirectory: string; sessionFile: string }; sessionId?: string; runtimeId?: string; sequence?: number; connectRequest?: number };
   type Frame = { event: string; payload: any };
   const attachedSessions = new Map<string, Attachment>();
   const reattaching = new Map<string, { attachment: Attachment; frames: Frame[] }>();
@@ -34,15 +34,21 @@ export function initWebIpcClient(): void {
   const rememberAttachment = (next: Attachment) => {
     const key = attachmentKey(next.payload.workingDirectory, next.payload.sessionFile);
     const previous = attachedSessions.get(key);
+    // A late connect may attach a different file, but cannot replace a newer connect to this one.
+    if (next.connectRequest !== undefined && previous?.connectRequest !== undefined &&
+        next.connectRequest < previous.connectRequest) return;
     // A second selection of the same running session is not a new attachment.
     if (previous?.sessionId === next.sessionId && previous?.runtimeId === next.runtimeId && previous) {
       previous.payload = next.payload;
+      if (next.connectRequest !== undefined) previous.connectRequest = next.connectRequest;
       if (next.sequence !== undefined) previous.sequence = Math.max(previous.sequence ?? 0, next.sequence);
     } else {
       attachedSessions.set(key, next);
     }
   };
-  let foreground: { cwd: string; sessionFile: string } | null = null;
+  type SessionBinding = { cwd: string; sessionFile: string };
+  let foreground: SessionBinding | null = null;
+  let uncertainAbortForeground: SessionBinding | null = null;
   let foregroundSelection = 0;
   let connectRequest = 0;
   const publish = (event: string, payload: any) => {
@@ -271,7 +277,7 @@ export function initWebIpcClient(): void {
       if (cmd === 'new_session' && payload?.workingDirectory === undefined && selectionCwd) {
         args = { ...args, payload: { ...payload, workingDirectory: selectionCwd } };
       }
-      if ((cmd === 'send_prompt' || cmd === 'abort') && foreground &&
+      if ((cmd === 'send_prompt' || (cmd === 'abort' && foreground !== uncertainAbortForeground)) && foreground &&
         payload?.cwd === undefined && payload?.sessionFile === undefined && payload?.runtimeId === undefined) {
         // Only legacy calls with no target inherit the foreground binding.
         args = { ...args, payload: { ...payload, ...foreground } };
@@ -295,6 +301,11 @@ export function initWebIpcClient(): void {
       };
       try {
         const unknownDelivery = (error: unknown) => {
+          // The server may have changed sessions before losing the reply. A legacy abort
+          // must use the server's selection rather than force the last acknowledged file.
+          if (selectionRequest !== undefined && selectionOrigin && foreground === selectionOrigin) {
+            uncertainAbortForeground = selectionOrigin;
+          }
           if (cmd !== 'send_prompt') throw error;
           const unknown = new Error(error instanceof Error ? error.message : String(error));
           unknown.name = 'WebIpcDeliveryUnknown';
@@ -331,6 +342,7 @@ export function initWebIpcClient(): void {
           rememberAttachment({
             payload: { ...(args as any)?.payload, sessionFile: data.result.sessionFile, workingDirectory: data.result.canonicalCwd },
             sessionId: data.result.sessionId, runtimeId: data.result.runtimeId, sequence: data.result.sequence,
+            connectRequest: connection,
           });
         }
         if (cmd === 'stop_session' && (args as any)?.payload?.sessionFile) {

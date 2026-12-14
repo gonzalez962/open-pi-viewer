@@ -473,6 +473,26 @@ test('S1.1 legacy abort still reaches only foreground B2 when its switch reply i
   ]);
 });
 
+test('S1.1 explicit A abort stays pinned after a foreground B switch loses its reply', async (t) => {
+  const { a, b, file, children, invoke } = await twoProjects(t);
+  const b2File = file('chat-b2', b.cwd);
+  await getOrCreatePiRpc(b.cwd, b2File);
+  const deliver = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    const response = await deliver(url, options);
+    if (JSON.parse(String(options?.body)).cmd === 'switch_session') throw new TypeError('Failed to fetch');
+    return response;
+  };
+  await assert.rejects(invoke('switch_session', { payload: { workingDirectory: b.cwd, sessionPath: b2File } }), TypeError);
+  assert.deepEqual(await invoke('get_bridge_state'), { connected: true, cwd: b.cwd, sessionId: 'chat-b2' });
+
+  const beforeAbort = children.map(child => child.commands.length);
+  assert.equal(await invoke('abort', { payload: a }), null);
+  assert.deepEqual(children.map((child, index) => child.commands.slice(beforeAbort[index]).map(command => command.type)), [
+    ['abort'], [], [],
+  ]);
+});
+
 test('S1.1 single-pane send waits for a cold connection without duplicate startup', async (t) => {
   const f = fixture(t);
   const invoke = webInvoke(t);
