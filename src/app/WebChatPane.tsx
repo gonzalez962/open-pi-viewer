@@ -524,7 +524,9 @@ export function WebChatPane({ project, state, config, focused, hidden, compact, 
       onFocusCapture={focusFromPane} onPointerDownCapture={focusFromPane}>
       <header className="web-chat-pane-header">
         <h2>{name}</h2>
-        <span role="status">{formatLocalizedStatus(state.connectionStatus, state.agentActivity, language)}</span>
+        {(!isConnected || isBusy) && (
+          <span role="status">{formatLocalizedStatus(state.connectionStatus, state.agentActivity, language)}</span>
+        )}
         <button type="button" className="web-chat-pane-close"
           aria-label={t('chat.close_pane', { project: name })} aria-haspopup="dialog"
           onMouseDown={event => event.preventDefault()} onClick={onRequestClose}>

@@ -927,6 +927,42 @@ test('S1.1: Tools opens two web panes and dismisses the menu without a standalon
   assert.equal(await layoutRow(page).count(), 0);
 });
 
+test('Split pane titles show descenders without increasing header height', async t => {
+  const { page } = await fixture(t);
+  await preparePaneClose(page);
+  const header = pane(page, a).locator(':scope > header');
+  const title = header.locator('h2');
+  await title.evaluate(el => { el.textContent = 'Proyecto g j p q y'; });
+  const box = await title.boundingBox();
+  assert.ok(box);
+  const clip = { ...box, y: box.y - 3, height: box.height + 6 };
+  const rendered = await page.screenshot({ clip, animations: 'disabled' });
+  // Compare only the title, excluding the animated focus border and close button.
+  await title.evaluate(el => { el.style.overflow = 'visible'; });
+  const unclipped = await page.screenshot({ clip, animations: 'disabled' });
+  assert.ok(rendered.equals(unclipped), 'The title clips pixels below the baseline');
+});
+
+test('Split headers hide idle status and keep the close button out of the title layout', async t => {
+  const { page } = await fixture(t);
+  await preparePaneClose(page);
+  for (const project of projects) {
+    const header = pane(page, project).locator(':scope > header');
+    const layout = await header.evaluate(element => {
+      const style = getComputedStyle(element);
+      const title = element.querySelector('h2')!.getBoundingClientRect();
+      const close = element.querySelector('button')!;
+      return {
+        singleLine: style.lineHeight === style.fontSize,
+        status: element.querySelector('[role="status"]')?.textContent ?? '',
+        position: getComputedStyle(close).position,
+        titleClear: title.right <= close.getBoundingClientRect().left,
+      };
+    });
+    assert.deepEqual(layout, { singleLine: true, status: '', position: 'absolute', titleClear: true });
+  }
+});
+
 test('S1 preserve: Tools cannot split a web chat with no eligible alternative project', { timeout: 45_000 }, async t => {
   const { page } = await fixture(t, false, [a]);
   await tools(page).click();
