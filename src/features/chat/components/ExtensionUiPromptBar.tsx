@@ -15,6 +15,8 @@ const REVIEW_SUMMARY_TITLE = 'Vista previa de respuestas antes de enviar al agen
 export interface ExtensionUiPromptBarProps {
   dialog: QueuedExtensionUiDialog;
   pendingCount?: number;
+  /** Split approvals handle keys inside their own bar; legacy single view remains global. */
+  keyboardScope?: 'pane';
   canGoBack?: boolean;
   flowAnswers?: AnsweredQuestionRecord[];
   onBack?: (
@@ -56,6 +58,7 @@ export function isOptionCustom(opt: string, idx: number, total: number): boolean
 export const ExtensionUiPromptBar: React.FC<ExtensionUiPromptBarProps> = ({
   dialog,
   pendingCount = 1,
+  keyboardScope,
   canGoBack = false,
   flowAnswers,
   onBack,
@@ -354,6 +357,7 @@ export const ExtensionUiPromptBar: React.FC<ExtensionUiPromptBarProps> = ({
 
   // Initial focus management
   useEffect(() => {
+    if (keyboardScope === 'pane') return;
     const timerId = setTimeout(() => {
       if (method === 'confirm' || method === 'select') {
         containerRef.current?.focus();
@@ -364,7 +368,7 @@ export const ExtensionUiPromptBar: React.FC<ExtensionUiPromptBarProps> = ({
     }, 0);
 
     return () => clearTimeout(timerId);
-  }, [itemKey, method]);
+  }, [itemKey, method, keyboardScope]);
 
   // Multi-select toggle action (client-only local state change)
   const toggleChoice = useCallback((index: number) => {
@@ -879,9 +883,11 @@ export const ExtensionUiPromptBar: React.FC<ExtensionUiPromptBarProps> = ({
       }
     };
 
-    document.addEventListener('keydown', handleKeyDown, true);
-    return () => document.removeEventListener('keydown', handleKeyDown, true);
+    const scope = keyboardScope === 'pane' ? containerRef.current : document;
+    scope?.addEventListener('keydown', handleKeyDown as EventListener, true);
+    return () => scope?.removeEventListener('keydown', handleKeyDown as EventListener, true);
   }, [
+    keyboardScope,
     itemKey,
     method,
     isMultiSelect,
@@ -962,7 +968,7 @@ export const ExtensionUiPromptBar: React.FC<ExtensionUiPromptBarProps> = ({
               </span>
             )
           )}
-          <h3 id="extension-prompt-title" className="extension-prompt-title">
+          <h3 id={keyboardScope ? `${descriptionId}-title` : 'extension-prompt-title'} className="extension-prompt-title">
             {headerTitle}
           </h3>
           {pendingCount > 1 && (
@@ -998,9 +1004,9 @@ export const ExtensionUiPromptBar: React.FC<ExtensionUiPromptBarProps> = ({
 
       {!isReviewingSummary && message && (
         isCommandConfirmation ? (
-          <pre id="extension-prompt-message" className="extension-prompt-command"><code>{message}</code></pre>
+          <pre id={keyboardScope ? `${descriptionId}-message` : 'extension-prompt-message'} className="extension-prompt-command"><code>{message}</code></pre>
         ) : (
-          <div id="extension-prompt-message" className="extension-prompt-message">
+          <div id={keyboardScope ? `${descriptionId}-message` : 'extension-prompt-message'} className="extension-prompt-message">
             {message}
           </div>
         )
@@ -1233,7 +1239,7 @@ export const ExtensionUiPromptBar: React.FC<ExtensionUiPromptBarProps> = ({
                           }
                         }
                       }}
-                      autoFocus
+                      autoFocus={keyboardScope !== 'pane'}
                     />
                   </div>
                 )}
@@ -1312,7 +1318,7 @@ export const ExtensionUiPromptBar: React.FC<ExtensionUiPromptBarProps> = ({
                   value={inputValue}
                   placeholder={request.placeholder ?? ''}
                   onChange={(e) => setInputValue(e.target.value)}
-                  autoFocus
+                  autoFocus={keyboardScope !== 'pane'}
                   aria-label={title}
                 />
                 <div className="extension-prompt-footer-actions">

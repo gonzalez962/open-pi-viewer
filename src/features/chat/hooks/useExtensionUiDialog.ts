@@ -1088,6 +1088,7 @@ export class ScopedExtensionUiDialogs {
 
 export interface UseExtensionUiDialogResult {
   dialogQueue: QueuedExtensionUiDialog[];
+  router: ScopedExtensionUiDialogs;
   pendingForProject: (cwd?: string) => number;
   activeDialog: QueuedExtensionUiDialog | null;
   pendingCount: number;
@@ -1111,14 +1112,16 @@ export interface UseExtensionUiDialogResult {
  * Hook managing the global FIFO extension UI dialog queue and providing the
  * async React-backed ExtensionUiDialogAdapter.
  */
-export function useExtensionUiDialog(owner: DialogOwner = {}): UseExtensionUiDialogResult {
+export function useExtensionUiDialog(owner: DialogOwner = {}, sharedRouter?: ScopedExtensionUiDialogs): UseExtensionUiDialogResult {
   const routerRef = useRef<ScopedExtensionUiDialogs | null>(null);
-  if (!routerRef.current) routerRef.current = new ScopedExtensionUiDialogs();
-  const router = routerRef.current;
+  if (!routerRef.current) routerRef.current = sharedRouter ?? new ScopedExtensionUiDialogs();
+  const router = sharedRouter ?? routerRef.current;
   const queueManager = router.forOwner(owner);
   const [, setRevision] = useState(0);
   useEffect(() => router.subscribe(() => setRevision(value => value + 1)), [router]);
-  useEffect(() => () => router.cancelPending(), [router]);
+  useEffect(() => {
+    if (!sharedRouter) return () => router.cancelPending();
+  }, [router, sharedRouter]);
 
   const [queue, setQueue] = useState<QueuedExtensionUiDialog[]>([]);
   const [activeDialog, setActiveDialog] = useState<QueuedExtensionUiDialog | null>(null);
@@ -1280,6 +1283,7 @@ export function useExtensionUiDialog(owner: DialogOwner = {}): UseExtensionUiDia
 
   return {
     dialogQueue: queue,
+    router,
     pendingForProject: (cwd?: string) => router.pendingForProject(cwd),
     activeDialog: selectedDialog,
     pendingCount,
