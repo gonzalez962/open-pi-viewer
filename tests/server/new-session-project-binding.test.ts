@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -7,7 +7,7 @@ import { handleIpcCommand, setSessionsRootDirForTest, setSubprocessSpawnerForTes
 import { setActiveCwd, getActiveCwd, getActiveSessionFile, getActiveSessionId, setActiveSessionFile, setActiveSessionId } from '@server/bridge/state';
 import { piRpc } from '@server/bridge/rpc';
 
-function fixture(t: any) {
+function fixture(t: TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'new-session-binding-'));
   const a = path.join(root, 'a');
   const b = path.join(root, 'b');
@@ -24,6 +24,7 @@ function fixture(t: any) {
     setSessionsRootDirForTest(null); setSubprocessSpawnerForTest(null);
     setActiveCwd(previous.cwd); setActiveSessionFile(previous.file); setActiveSessionId(previous.id);
     fs.rmSync(root, { recursive: true, force: true });
+    t.diagnostic(`Removed session binding fixture: ${root}`);
   });
   return { root, a, b, sessions };
 }

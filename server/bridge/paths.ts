@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { getHomeDir, getBridgeConfig } from '../config';
 import { withGithubCredentials } from '../github-credentials';
-import { HOME_DIR, getActiveCwd } from './state';
+import { HOME_DIR, getActiveCwd, getSessionsRootDir } from './state';
 import type {
   WorkspaceGitStatus,
   WorkspaceFileDiff,
@@ -24,6 +24,21 @@ import {
   isDeterministicBinary,
   isBinaryBuffer,
 } from '../../src/core/workspace/file-kind';
+
+export function isSessionPathAllowed(sessionPath: unknown, requireRegularFile = false): boolean {
+  if (typeof sessionPath !== 'string' || !sessionPath.endsWith('.jsonl')) return false;
+  try {
+    const root = fs.realpathSync(getSessionsRootDir());
+    const file = fs.realpathSync(sessionPath);
+    const stat = fs.statSync(file);
+    if (!file.endsWith('.jsonl') || (requireRegularFile ? !stat.isFile() : stat.isDirectory())) return false;
+    const prefix = root.endsWith(path.sep) ? root : root + path.sep;
+    return file.startsWith(prefix) ||
+      (process.platform === 'win32' && file.toLowerCase().startsWith(prefix.toLowerCase()));
+  } catch {
+    return false;
+  }
+}
 
 export function resolveCrossPlatformCwd(cwd?: string | null): string {
   const cfg = getBridgeConfig();

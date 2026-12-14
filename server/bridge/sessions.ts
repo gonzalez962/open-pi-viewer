@@ -2,7 +2,7 @@ import { todoFromHistory } from '../../src/core/todo';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getBridgeConfig } from '../config';
-import { resolveCrossPlatformCwd } from './paths';
+import { isSessionPathAllowed, resolveCrossPlatformCwd } from './paths';
 import {
   HOME_DIR,
   getSessionsRootDir,
@@ -16,6 +16,8 @@ import {
   getActiveModel,
 } from './state';
 import { piRpc, getOrCreatePiRpc, sessionPool } from './rpc';
+
+export { isSessionPathAllowed } from './paths';
 
 export function resolveSessionsDir(cwd: string): string {
   const resolved = resolveCrossPlatformCwd(cwd);
@@ -367,7 +369,7 @@ export async function handleConnect(args: any = {}) {
         path.resolve(live.cwd) !== path.resolve(targetCwd)) {
       return { unavailable: true, canonicalCwd: targetCwd, sessionFile: file };
     }
-    return { connected: true, canonicalCwd: targetCwd, sessionFile: file, sessionId: live.sessionId, model: live.modelInfo, ...(await live.snapshot()) };
+    return { connected: true, canonicalCwd: targetCwd, sessionFile: file, sessionId: live.sessionId, runtimeId: live.runtimeId, model: live.modelInfo, ...(await live.snapshot()) };
   }
   const previousCwd = getActiveCwd();
   const projectChanged = path.resolve(targetCwd) !== path.resolve(previousCwd);
@@ -415,6 +417,9 @@ export async function handleConnect(args: any = {}) {
   piRpc.sessionId = resolvedSessionId;
   const live = resolvedSessionFile ? sessionPool.get(path.resolve(resolvedSessionFile)) : null;
   const snapshot = live?.isAlive() ? await live.snapshot() : null;
+  const runtimeId = live?.isAlive() && live.sessionFile && resolvedSessionFile &&
+    path.resolve(live.sessionFile) === path.resolve(resolvedSessionFile) && path.resolve(live.cwd) === path.resolve(targetCwd)
+    ? live.runtimeId : undefined;
   if (resolvedSessionFile && !snapshot) {
     setSessionStatus(resolvedSessionFile, 'completed', resolvedSessionId);
   }
@@ -440,6 +445,7 @@ export async function handleConnect(args: any = {}) {
     model: piRpc.modelInfo || (getActiveCwd() === targetCwd ? getActiveModel() : null),
     sessionId: resolvedSessionId,
     sessionFile: resolvedSessionFile,
+    ...(runtimeId ? { runtimeId } : {}),
     messageCount: (snapshot?.messages ? snapshot.messages.filter(isConversationMessage).length : parsed?.messageCount) || 0,
     canonicalCwd: targetCwd,
     activity: snapshot?.activity ?? 'idle',
@@ -629,47 +635,6 @@ export function handleNewSession(args: any = {}) {
     sessionFile: filePath,
     canonicalCwd: activeCwd,
   };
-}
-
-export function isSessionPathAllowed(sessionPath: unknown): boolean {
-  if (!sessionPath || typeof sessionPath !== 'string') {
-    return false;
-  }
-  if (!sessionPath.endsWith('.jsonl')) {
-    return false;
-  }
-  try {
-    if (!fs.existsSync(sessionPath)) {
-      return false;
-    }
-    const sessionsRoot = getSessionsRootDir();
-    if (!sessionsRoot || !fs.existsSync(sessionsRoot)) {
-      return false;
-    }
-    const canonicalSessionsRoot = fs.realpathSync(path.resolve(sessionsRoot));
-    const canonicalSessionPath = fs.realpathSync(path.resolve(sessionPath));
-
-    if (!canonicalSessionPath.endsWith('.jsonl')) {
-      return false;
-    }
-
-    const stat = fs.statSync(canonicalSessionPath);
-    if (stat.isDirectory()) {
-      return false;
-    }
-
-    const rootPrefix = canonicalSessionsRoot.endsWith(path.sep)
-      ? canonicalSessionsRoot
-      : canonicalSessionsRoot + path.sep;
-
-    return (
-      canonicalSessionPath.startsWith(rootPrefix) ||
-      (process.platform === 'win32' &&
-        canonicalSessionPath.toLowerCase().startsWith(rootPrefix.toLowerCase()))
-    );
-  } catch {
-    return false;
-  }
 }
 
 export function handleDeleteSession(args: any = {}) {
