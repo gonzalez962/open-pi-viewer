@@ -56,7 +56,7 @@ import {
   getActiveProjectState,
 } from '@core/reducer';
 import { getSubagentDetails } from '@core/agent-activity';
-import { hydrateChatMessages } from '@core/session';
+import { convertRpcMessageToChatMessage, hydrateChatMessages } from '@core/session';
 import { SessionSidebar } from '@features/sessions/SessionSidebar';
 import { FileTree } from '@features/workspace/FileTree';
 import {
@@ -229,10 +229,10 @@ export const App: React.FC = () => {
   const isConnecting = state.connectionStatus === 'connecting';
   const isBusy = state.agentActivity === 'busy';
   const webLogoutControl = useWebLogoutControl();
-  const isReadyToSend = isConnected && state.isHydrated && !isBusy && !state.isResetting;
-  // Separate readiness for queuing a follow-up while the agent is busy: same connection/
-  // hydration/reset guards as isReadyToSend, but requires isBusy instead of excluding it.
-  const canQueue = isConnected && state.isHydrated && isBusy && !state.isResetting;
+  const composerReady = isConnected && state.isHydrated && !state.isResetting &&
+    (!isWebShim() || Boolean(state.sessionFile && !state.isSwitchingSession));
+  const isReadyToSend = composerReady && !isBusy;
+  const canQueue = composerReady && isBusy;
   const { isHighContext } = calculateContextMetrics(state.sessionStats, state.modelInfo, state.availableModels);
 
   // Separate Settings draft state for connection configuration. settingsDraft's initial
@@ -260,10 +260,12 @@ export const App: React.FC = () => {
     pinAndHide,
     scrollToBottomNextFrame,
     pinAndJumpToBottom,
+    captureViewport,
   } = useChatScroll({
     messages: state.messages,
     projectId: multiProjectState.activeProjectId,
     sessionId: state.sessionId,
+    conversationEpoch: isWebShim() ? state.conversationEpoch : undefined,
     isHydrated: state.isHydrated && !state.isSwitchingSession,
     showSettings,
   });
@@ -350,12 +352,16 @@ export const App: React.FC = () => {
       }
 
       const hydrated = hydrateChatMessages(res.messages ?? []);
+      const streaming = isWebShim() && res.streamingMessage && typeof res.streamingMessage === 'object'
+        ? convertRpcMessageToChatMessage(res.streamingMessage as Record<string, unknown>, -1) : null;
       dispatch({
         type: 'SESSION_READY',
         targetProjectId,
         payload: {
           sessionId: res.sessionId,
           sessionFile: res.sessionFile,
+          ...(isWebShim() ? { runtimeId: res.runtimeId } : {}),
+          ...(streaming ? { streamingMessage: { ...streaming, isStreaming: true } } : {}),
           messages: hydrated,
           todo: parseTodo((res as ConnectResult & { todo?: unknown }).todo) ?? todoFromHistory(res.messages ?? []),
           model: res.model,
@@ -373,6 +379,7 @@ export const App: React.FC = () => {
         cwd: res.canonicalCwd,
         sessionId: res.sessionId,
         sessionFile: res.sessionFile,
+        runtimeId: res.runtimeId,
         messages: res.messages,
         pendingExtensionPrompts: res.pendingExtensionPrompts,
       });
@@ -530,6 +537,11 @@ export const App: React.FC = () => {
   projectsRegistryRef.current = projectsRegistry;
   const multiProjectStateRef = useRef(multiProjectState);
   multiProjectStateRef.current = multiProjectState;
+  const isConversationCurrent = useCallback((projectId: string, sessionId: string | null, epoch: number, runtimeId?: string) => {
+    const current = multiProjectStateRef.current.projects[projectId];
+    return Boolean(current && current.sessionId === sessionId && (current.conversationEpoch ?? 0) === epoch &&
+      (!runtimeId || current.runtimeId === runtimeId));
+  }, []);
   const [attentionQueue, setAttentionQueue] = useState<ProjectAttentionEvent[]>([]);
   const [isMobile, setIsMobile] = useState(checkIsMobileViewport);
   const [mobilePromptOptionsOpen, setMobilePromptOptionsOpen] = useState(false);
@@ -767,7 +779,7 @@ export const App: React.FC = () => {
     handleConfirm: handleDialogConfirm,
     handleCancel: handleDialogCancel,
     handleBack,
-  } = useExtensionUiDialog({ cwd: activeDialogCwd, sessionId: state.sessionId, sessionFile: state.sessionFile });
+  } = useExtensionUiDialog({ cwd: activeDialogCwd, sessionId: state.sessionId, sessionFile: state.sessionFile, runtimeId: state.runtimeId });
 
   const projectStatusMap: Record<string, ProjectStatusInfo & { hasPendingQuestion?: boolean }> = (() => {
     const map: Record<string, ProjectStatusInfo> = {};
@@ -853,6 +865,7 @@ export const App: React.FC = () => {
     config,
     sessionId: state.sessionId,
     projectSessionIds: Object.fromEntries(Object.entries(multiProjectState.projects).map(([id, project]) => [id, project.sessionId])),
+    projectConversations: multiProjectState.projects,
     projects: projectsRegistry.projects,
     activeProjectId: projectsRegistry.activeProjectId,
     onAttention: event => {
@@ -930,15 +943,14 @@ export const App: React.FC = () => {
     });
 
   const handleLoadOlderMessages = useCallback(async () => {
-    const viewport = chatViewportRef.current;
-    const prevScrollHeight = viewport ? viewport.scrollHeight : 0;
+    const getViewport = captureViewport();
+    const prevScrollHeight = getViewport()?.scrollHeight ?? 0;
     await triggerLoadOlderMessages();
-    if (viewport && prevScrollHeight > 0) {
-      requestAnimationFrame(() => {
-        preserveScrollOnPrepend(viewport, prevScrollHeight);
-      });
-    }
-  }, [triggerLoadOlderMessages]);
+    if (prevScrollHeight > 0) requestAnimationFrame(() => {
+      const viewport = getViewport();
+      if (viewport) preserveScrollOnPrepend(viewport, prevScrollHeight);
+    });
+  }, [captureViewport, triggerLoadOlderMessages]);
 
   // Active session title for export (customTitle wins, falls back to firstMessage)
   const activeSession = useMemo(
@@ -977,6 +989,10 @@ export const App: React.FC = () => {
   } = usePromptState({
     projectId: projectsRegistry.activeProjectId,
     sessionId: state.sessionId,
+    turnTarget: isWebShim() && state.sessionFile && (activeDialogCwd || config.workingDirectory)
+      ? { cwd: activeDialogCwd || config.workingDirectory, sessionFile: state.sessionFile, runtimeId: state.runtimeId } : undefined,
+    conversationEpoch: state.conversationEpoch,
+    isConversationCurrent,
     isReadyToSend,
     isBusy,
     canQueue,
@@ -1099,7 +1115,9 @@ export const App: React.FC = () => {
     connectionStatus: state.connectionStatus,
     sessionId: state.sessionId,
     projectId: projectsRegistry.activeProjectId ?? undefined,
-    cwd: config.workingDirectory,
+    cwd: activeDialogCwd || config.workingDirectory,
+    sessionFile: state.sessionFile,
+    runtimeId: state.runtimeId,
     modelInfo: state.modelInfo,
     availableModels: state.availableModels,
     dispatch,

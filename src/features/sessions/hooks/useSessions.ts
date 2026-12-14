@@ -11,7 +11,7 @@ import {
 import { parseTodo, todoFromHistory } from '@core/todo';
 import { isWebShim } from '@infra/web-oauth-access';
 import { isSameProjectPath } from '@features/projects/projects';
-import { hydrateChatMessages, normalizeWorkingDirectory, recordSessionSwitched, saveSessionRecord } from '@core/session';
+import { convertRpcMessageToChatMessage, hydrateChatMessages, normalizeWorkingDirectory, recordSessionSwitched, saveSessionRecord } from '@core/session';
 import type { ChatAction } from '@core/reducer';
 import type { ConnectConfig, ConnectionState, ConnectResult } from '@core/types/connection';
 import type { SessionSummary } from '@core/types/sessions';
@@ -207,12 +207,15 @@ export function useSessions({
         rememberSession(result.sessionFile);
       }
       const hydrated = hydrateChatMessages(result.messages || []);
+      const streaming = web && result.streamingMessage && typeof result.streamingMessage === 'object'
+        ? convertRpcMessageToChatMessage(result.streamingMessage as Record<string, unknown>, -1) : null;
       dispatch({
         type: 'SWITCH_SESSION_SUCCESS',
         targetProjectId,
         payload: {
           sessionId: result.sessionId,
           sessionFile: result.sessionFile,
+          ...(web && result.runtimeId ? { runtimeId: result.runtimeId } : {}),
           messages: hydrated,
           todo: parseTodo((result as typeof result & { todo?: unknown }).todo) ?? todoFromHistory(result.messages || []),
           hasMore: result.hasMore,
@@ -227,7 +230,14 @@ export function useSessions({
       if (result.activity !== undefined || result.activeJobs !== undefined || gentleMode !== undefined) {
         dispatch({
           type: 'SESSION_READY', targetProjectId,
-          payload: { sessionId: result.sessionId, sessionFile: result.sessionFile, messages: hydrated, activity: result.activity, activeJobs: result.activeJobs, ...(gentleMode !== undefined ? { gentleMode } : {}), hasMore: result.hasMore, todo: parseTodo((result as typeof result & { todo?: unknown }).todo) ?? todoFromHistory(result.messages || []) },
+          payload: {
+            sessionId: result.sessionId, sessionFile: result.sessionFile, messages: hydrated,
+            ...(web && result.runtimeId ? { runtimeId: result.runtimeId } : {}),
+            ...(streaming ? { streamingMessage: { ...streaming, isStreaming: true } } : {}),
+            ...(gentleMode !== undefined ? { gentleMode } : {}),
+            activity: result.activity, activeJobs: result.activeJobs, hasMore: result.hasMore,
+            todo: parseTodo((result as typeof result & { todo?: unknown }).todo) ?? todoFromHistory(result.messages || []),
+          },
         });
       }
       restoreExtensionPrompts?.((result.pendingExtensionPrompts ?? []).map(request => ({
@@ -235,6 +245,7 @@ export function useSessions({
         cwd: request.cwd ?? targetCwd,
         sessionId: request.sessionId ?? result.sessionId,
         sessionFile: request.sessionFile ?? result.sessionFile,
+        ...(web && result.runtimeId ? { runtimeId: result.runtimeId } : {}),
       })));
 
       // Synchronize persistence record
