@@ -433,7 +433,9 @@
   "chat.load_older_messages": "Cargar mensajes anteriores",
   "chat.loading_older_messages": "Cargando mensajes anteriores…",
   "chat.open_split": "Dividir chat",
-  "chat.close_split": "Cerrar chat dividido",
+  "chat.close_pane": "Cerrar el panel de {project}",
+  "chat.close_pane_title": "¿Cerrar el panel de {project}?",
+  "chat.close_pane_message": "Solo se cerrará el panel. El proyecto seguirá en ejecución.",
   "chat.panes": "Paneles de chat",
 
   "message.role_user": "usuario",

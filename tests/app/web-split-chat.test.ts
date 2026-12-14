@@ -269,15 +269,62 @@ const main = (page: Page) => page.locator('main.workspace-main');
 const sidebar = (page: Page) => page.locator('.session-sidebar');
 const dock = (page: Page, project: Project) => page.locator('.project-dock-container').getByRole('button', { name: project.customName, exact: true });
 const pane = (page: Page, project: Project) => main(page).getByRole('region', { name: project.customName, exact: true });
-const split = (page: Page) => page.getByRole('button', { name: 'Split chat', exact: true });
-const closeSplit = (page: Page) => page.getByRole('button', { name: 'Close split chat', exact: true });
+const tools = (page: Page) => page.getByRole('button', { name: 'Tools', exact: true });
+const toolsMenu = (page: Page) => page.getByRole('menu', { name: 'Tools', exact: true });
+const splitItem = (page: Page) => toolsMenu(page).getByRole('menuitem', { name: 'Split chat', exact: true });
+const standaloneSplit = (page: Page) => page.getByRole('button', { name: /^(?:Split chat|Close split chat)$/ });
+const layoutRow = (page: Page) => page.locator('.web-chat-layout-bar:visible');
+const closePane = (page: Page, project: Project) => pane(page, project).getByRole('button', { name: /^Close\b/i });
+const closeDialog = (page: Page) => page.getByRole('alertdialog').or(page.getByRole('dialog'));
 const prompt = (scope: ReturnType<typeof main>) => scope.locator('textarea[name="prompt"]');
 const sessionRow = (page: Page, project: Project, name?: string) => sidebar(page).locator('.sidebar-item')
   .filter({ has: page.getByText(title(project, name), { exact: true }) });
 
 async function openSplit(page: Page) {
-  assert.equal(await split(page).count(), 1, 'Standalone web must expose one Split chat control in the real shell');
-  await split(page).click();
+  await tools(page).click();
+  await toolsMenu(page).waitFor();
+  assert.equal(await splitItem(page).count(), 1, 'Eligible web chat must expose Split chat in Tools');
+  await splitItem(page).click();
+}
+
+async function requestPaneClose(page: Page, project: Project, keyboard = false) {
+  const close = closePane(page, project);
+  assert.equal(await close.count(), 1, `${project.customName} must have one accessible close button`);
+  assert.match((await close.innerText()).trim(), /^[×✕✖Xx]?$/, 'Close is an icon, not a text button');
+  assert.equal(await pane(page, project).locator(':scope > header').getByRole('button', { name: /^Close\b/i }).count(), 1,
+    'Close uses the existing pane header, not a dedicated toolbar');
+  if (keyboard) await close.press('Enter');
+  else await close.click();
+  const dialog = closeDialog(page);
+  await dialog.waitFor();
+  assert.equal(await prompt(main(page)).count(), 2, 'Requesting closure must not close either pane before confirmation');
+  return dialog;
+}
+
+async function confirmPaneClose(page: Page, project: Project) {
+  const dialog = await requestPaneClose(page, project);
+  await dialog.getByRole('button', { name: /^(?:Close|Confirm)\b/i }).click();
+  await dialog.waitFor({ state: 'hidden' });
+}
+
+async function assertSharedNavigation(page: Page, project: Project, other: Project) {
+  await sessionRow(page, project).waitFor();
+  assert.equal(await sidebar(page).count(), 1);
+  assert.equal((await sidebar(page).locator('.sidebar-title').textContent())?.trim(), project.customName);
+  assert.equal(await sessionRow(page, other).count(), 0);
+  assert.equal(await dock(page, project).getAttribute('aria-current'), 'true');
+  assert.notEqual(await dock(page, other).getAttribute('aria-current'), 'true');
+}
+
+const draft = (project: Project) => `Keep draft for ${project.customName}`;
+async function preparePaneClose(page: Page) {
+  await openSplit(page);
+  for (const project of projects) {
+    await pane(page, project).getByText(history(project), { exact: true }).waitFor();
+    await prompt(pane(page, project)).fill(draft(project));
+  }
+  await prompt(pane(page, a)).click();
+  await assertSharedNavigation(page, a, b);
 }
 
 const ipcCommand = (request: Request, command: string) =>
@@ -292,7 +339,97 @@ async function submit(page: Page, action: () => Promise<void>) {
   assert.deepEqual(result, { accepted: true, id: response.request().postDataJSON().args.payload.id });
 }
 
-test('S5.1: each pane sends to its own live transcript; closing split leaves hidden work running', { timeout: 45_000 }, async t => {
+test('S1.1: Tools opens two web panes and dismisses the menu without a standalone toggle or layout row', { timeout: 45_000 }, async t => {
+  const { page } = await fixture(t);
+  assert.equal(await prompt(main(page)).count(), 1);
+  await tools(page).click();
+  await toolsMenu(page).waitFor();
+  assert.equal(await tools(page).getAttribute('aria-expanded'), 'true');
+  assert.deepEqual({
+    menuSplitActions: await splitItem(page).count(),
+    standaloneSplitButtons: await standaloneSplit(page).count(),
+    desktopLayoutRows: await layoutRow(page).count(),
+  }, { menuSplitActions: 1, standaloneSplitButtons: 0, desktopLayoutRows: 0 });
+  await splitItem(page).click();
+  await toolsMenu(page).waitFor({ state: 'hidden' });
+  assert.equal(await tools(page).getAttribute('aria-expanded'), 'false');
+  for (const project of projects) {
+    await pane(page, project).getByText(history(project), { exact: true }).waitFor();
+  }
+  assert.equal(await prompt(main(page)).count(), 2);
+  assert.equal(await standaloneSplit(page).count(), 0);
+  assert.equal(await layoutRow(page).count(), 0);
+});
+
+test('S1 preserve: Tools cannot split a web chat with no eligible alternative project', { timeout: 45_000 }, async t => {
+  const { page } = await fixture(t, false, [a]);
+  await tools(page).click();
+  await toolsMenu(page).waitFor();
+  assert.equal(await splitItem(page).count() === 0 || await splitItem(page).isDisabled(), true);
+  assert.equal(await prompt(main(page)).count(), 1);
+});
+
+for (const dismiss of ['Cancel', 'Escape'] as const) {
+  test(`S2.1: ${dismiss} after either pane X preserves both drafts, active project and Pi`, { timeout: 45_000 }, async t => {
+    const { page, cancelled } = await fixture(t);
+    await preparePaneClose(page);
+    for (const project of projects) {
+      const keyboard = dismiss === 'Escape';
+      const zenExit = page.getByRole('button', { name: /^Exit Zen Focus Mode/ });
+      if (keyboard) {
+        await page.keyboard.press('Alt+z');
+        await zenExit.waitFor();
+      }
+      const dialog = await requestPaneClose(page, project, keyboard);
+      const cancel = dialog.getByRole('button', { name: 'Cancel', exact: true });
+      assert.deepEqual(cancelled(), []);
+      assert.equal(await cancel.evaluate(button => button.matches(':focus')), true);
+      if (keyboard) {
+        await page.keyboard.press('Shift+Tab');
+        const confirm = dialog.getByRole('button', { name: /^(?:Close|Confirm)\b/i });
+        assert.equal(await confirm.evaluate(button => button.matches(':focus')), true);
+        await page.keyboard.press('Alt+z');
+        await page.keyboard.press('Escape');
+      } else {
+        await cancel.click();
+      }
+      await dialog.waitFor({ state: 'hidden' });
+      const expectedFocus = keyboard ? closePane(page, project) : prompt(pane(page, a));
+      assert.equal(await expectedFocus.evaluate(element => element.matches(':focus')), true);
+      if (keyboard) {
+        assert.equal(await zenExit.isVisible(), true, 'Modal keys must not exit Zen');
+        await page.keyboard.press('Alt+z');
+        await zenExit.waitFor({ state: 'hidden' });
+      }
+      assert.equal(await prompt(main(page)).count(), 2);
+      for (const visible of projects) {
+        assert.equal(await pane(page, visible).getByText(history(visible), { exact: true }).isVisible(), true);
+        assert.equal(await prompt(pane(page, visible)).inputValue(), draft(visible));
+      }
+      await assertSharedNavigation(page, a, b);
+      assert.deepEqual(cancelled(), []);
+    }
+  });
+}
+
+for (const closing of ['inactive', 'focused'] as const) {
+  test(`S2.2: confirming the ${closing} pane X keeps the survivor's draft, sidebar and Pi`, { timeout: 45_000 }, async t => {
+    const { page, cancelled } = await fixture(t);
+    await preparePaneClose(page);
+    const [target, survivor] = closing === 'focused' ? [a, b] : [b, a];
+    await confirmPaneClose(page, target);
+    await main(page).getByText(history(survivor), { exact: true }).waitFor();
+    assert.equal(await prompt(main(page)).count(), 1);
+    assert.equal(await pane(page, target).count(), 0);
+    assert.equal(await pane(page, survivor).count(), 0, 'The survivor returns to the single-view composer');
+    assert.equal(await main(page).getByText(history(target), { exact: true }).count(), 0);
+    assert.equal(await prompt(main(page)).inputValue(), draft(survivor));
+    await assertSharedNavigation(page, survivor, target);
+    assert.deepEqual(cancelled(), []);
+  });
+}
+
+test('S5.1: each pane sends to its own live transcript; closing a pane leaves hidden work running', { timeout: 45_000 }, async t => {
   const { page, sent, cancelled, turns, emit } = await fixture(t);
   await openSplit(page);
   await dock(page, b).click();
@@ -337,13 +474,15 @@ test('S5.1: each pane sends to its own live transcript; closing split leaves hid
   await right.getByRole('button', { name: 'Stop', exact: true }).waitFor({ state: 'hidden' });
 
   await prompt(right).click();
-  await closeSplit(page).click();
+  await confirmPaneClose(page, a);
   await main(page).getByText('B reply', { exact: true }).waitFor();
   assert.equal(await prompt(main(page)).count(), 1);
   assert.equal(await main(page).getByText('A is still streaming', { exact: true }).count(), 0);
   assert.deepEqual(cancelled(), []);
   await emit(a, { type: 'message_end', message: assistant('reply-A', 'A completed while hidden') });
   await emit(a, { type: 'agent_settled' });
+  const notification = page.getByRole('status').filter({ hasText: 'Task completed' });
+  await notification.getByRole('button', { name: 'Close notification', exact: true }).click();
   await openSplit(page);
   await dock(page, a).click();
   await pane(page, a).getByText('A completed while hidden', { exact: true }).waitFor();
@@ -413,15 +552,19 @@ test('S4.2: one sidebar follows pane focus, ignores a delayed other-project list
   ]);
 });
 
-test('S4.1 and S5.1: a third project replaces the keyboard-focused slot and narrow screens retain both drafts', { timeout: 45_000 }, async t => {
+test('S2.2 / S4.1 / S5.1: narrow keyboard switching preserves drafts and a third project replaces the focused slot', { timeout: 45_000 }, async t => {
   const { page, calls, emit, cancelled } = await fixture(t, false, [a, b, c]);
   await openSplit(page);
   await pane(page, b).getByText(history(b), { exact: true }).waitFor();
   await prompt(pane(page, a)).fill('Draft for A');
-  // Move focus using the pane switcher with the keyboard before choosing C.
+  // The keyboard switcher must remain available on narrow screens; it need not occupy a desktop row.
+  await page.setViewportSize({ width: 390, height: 800 });
+  await pane(page, b).waitFor({ state: 'hidden' });
   const switcher = page.getByRole('group', { name: 'Chat panes', exact: true });
   await switcher.getByRole('button', { name: b.customName, exact: true }).press('Enter');
   await pane(page, b).getByText(history(b), { exact: true }).waitFor();
+  await pane(page, a).waitFor({ state: 'hidden' });
+  await page.setViewportSize({ width: 1440, height: 1000 });
   assert.equal(await dock(page, b).getAttribute('aria-current'), 'true');
   await prompt(pane(page, b)).fill('B begins work');
   await submit(page, () => prompt(pane(page, b)).press('Enter'));
@@ -559,8 +702,16 @@ for (const native of [false, true]) {
     assert.equal(await main(page).count(), 1);
     assert.equal(await sidebar(page).count(), 1);
     assert.equal(await prompt(main(page)).count(), 1);
-    assert.equal(await closeSplit(page).count(), 0);
-    if (native) assert.equal(await split(page).count(), 0);
+    assert.equal(await page.getByRole('button', { name: 'Close split chat', exact: true }).count(), 0);
+    if (native) {
+      assert.equal(await standaloneSplit(page).count(), 0);
+      assert.equal(await layoutRow(page).count(), 0);
+      await tools(page).click();
+      await toolsMenu(page).waitFor();
+      assert.equal(await splitItem(page).count(), 0);
+      await page.keyboard.press('Escape');
+      await toolsMenu(page).waitFor({ state: 'hidden' });
+    }
     await prompt(main(page)).fill('Single-view prompt');
     await main(page).getByRole('button', { name: 'Send', exact: true }).click();
     await main(page).getByText('Single-view prompt', { exact: true }).waitFor();

@@ -10,6 +10,7 @@ import { ProjectDock } from '@features/projects/ProjectDock';
 import { GitHubCloneJobs } from '@features/projects/components/GitHubCloneJobs';
 import { DockerViewAdapter } from './components/DockerViewAdapter';
 import { ToolsMenu } from './components/ToolsMenu';
+import { ConfirmationModal } from './components/ConfirmationModal';
 import { WorktreesModal } from '@features/projects/WorktreesModal';
 import { useProjectWorktrees } from '@features/projects/hooks/useProjectWorktrees';
 import { worktreeCache } from '@features/projects/worktree-cache';
@@ -202,6 +203,7 @@ export const App: React.FC = () => {
   const state = getActiveProjectState(multiProjectState);
   const dispatch = multiDispatch;
   const [splitLayout, setSplitLayout] = useState<WebChatSplitLayout | null>(null);
+  const [paneCloseProjectId, setPaneCloseProjectId] = useState<string | null>(null);
   const [webSidebarOpen, setWebSidebarOpen] = useState(true);
   const draftsState = usePromptDrafts();
   const paneStartups = useRef(new Map<string, StartupManager>());
@@ -508,6 +510,9 @@ export const App: React.FC = () => {
   });
 
   const layout = resolveWebChatLayout(splitLayout, projectsRegistry.activeProjectId, projectsRegistry.projects);
+  const paneCloseProject = layout && WEB_CHAT_SLOTS.some(slot => projectIdInSlot(layout, slot) === paneCloseProjectId)
+    ? projectsRegistry.projects.find(project => project.id === paneCloseProjectId)
+    : undefined;
   const chatCwd = isWebShim() ? projectsRegistry.projects.find(project => project.id === projectsRegistry.activeProjectId)?.path ?? config.workingDirectory : config.workingDirectory;
   const contextConfig = useMemo(() => chatCwd === config.workingDirectory ? config : { ...config, workingDirectory: chatCwd }, [config, chatCwd]);
   const { viewingFile, openFile, closeFile, fileTreeRefreshTrigger, requestFileTreeRefresh, gitChangesCount, handleGitStatusChange } = useWorkspaceView({
@@ -522,7 +527,8 @@ export const App: React.FC = () => {
   }, [chatCwd, closeFile]);
   useEffect(() => {
     if (splitLayout && !layout) setSplitLayout(null);
-  }, [splitLayout, layout]);
+    if (paneCloseProjectId && !paneCloseProject) setPaneCloseProjectId(null);
+  }, [splitLayout, layout, paneCloseProjectId, paneCloseProject]);
 
   const webPush = useWebPush({
     preferences: preferences.notifications ?? DEFAULT_NOTIFICATION_PREFERENCES,
@@ -1417,7 +1423,7 @@ export const App: React.FC = () => {
 
   subagentContext.current = {
     tasks: subagentDetails,
-    otherDialog: Boolean(activeDialog || showSettings || showKanban || showGitHubIssues || viewingFile || profilesHook.isModalOpen || isFolderPickerOpen || isGitHubCloneOpen || isGitHubCreateOpen || isDefaultDirSetupOpen || commandPalette.isOpen || isMobileNavOpen),
+    otherDialog: Boolean(paneCloseProject || activeDialog || showSettings || showKanban || showGitHubIssues || viewingFile || profilesHook.isModalOpen || isFolderPickerOpen || isGitHubCloneOpen || isGitHubCreateOpen || isDefaultDirSetupOpen || commandPalette.isOpen || isMobileNavOpen),
   };
 
   const handleToggleZenMode = useCallback(() => {
@@ -1606,14 +1612,23 @@ export const App: React.FC = () => {
   const focusPane = (project: ProjectItem) => {
     if (projectsRegistry.activeProjectId !== project.id) handleSelectProject(project, { promote: false });
   };
-  const toggleSplit = () => {
-    if (layout) { setSplitLayout(null); return; }
-    if (!activeProject) return;
+  const openSplit = () => {
+    if (layout || !activeProject) return;
     const next = openWebChatLayout(activeProject, eligibleSplitProjects);
     if (!next) return;
     setSplitLayout(next);
     const secondary = eligibleSplitProjects.find(project => project.id === next.rightProjectId);
     if (secondary) ensurePaneProject(secondary);
+  };
+  const confirmPaneClose = () => {
+    setPaneCloseProjectId(null);
+    if (!layout || !paneCloseProject) return;
+    const survivorId = layout.leftProjectId === paneCloseProject.id ? layout.rightProjectId : layout.leftProjectId;
+    const survivor = projectsRegistry.projects.find(project => project.id === survivorId);
+    if (!survivor) return;
+    // Select while both slots still exist: focusing an existing pane never reconnects Pi.
+    focusPane(survivor);
+    setSplitLayout(null);
   };
   const sidebarOpen = isWebShim() ? webSidebarOpen : state.isSidebarOpen;
   const toggleSidebar = () => {
@@ -1812,6 +1827,7 @@ export const App: React.FC = () => {
             onToggleZen={handleToggleZenMode}
             onSelectDocker={() => { setShowDocker(true); setShowSettings(false); setIsMobileNavOpen(false); }}
             onSelectGitHubIssues={activeProject ? () => { setIsMobileNavOpen(false); setShowGitHubIssues(true); } : undefined}
+            onSelectSplitChat={!layout && !showSettings && !showDocker && canOpenSplit ? openSplit : undefined}
           />
         </div>
       </header>
@@ -1925,20 +1941,6 @@ export const App: React.FC = () => {
               </svg>
               <span>{t('zen.exit_button')}</span>
             </button>
-          )}
-          {isWebShim() && !showSettings && !showDocker && (
-            <div className="web-chat-layout-bar">
-              <button type="button" className="btn btn-secondary btn-sm" onClick={toggleSplit} disabled={!layout && !canOpenSplit}
-                aria-pressed={Boolean(layout)}>{t(layout ? 'chat.close_split' : 'chat.open_split')}</button>
-              {layout && <div className="web-chat-switcher" role="group" aria-label={t('chat.panes')}>
-                {WEB_CHAT_SLOTS.map(slot => {
-                  const project = projectsRegistry.projects.find(item => item.id === projectIdInSlot(layout, slot));
-                  if (!project) return null;
-                  return <button key={slot} type="button" className="btn btn-secondary btn-sm"
-                    aria-pressed={layout.focusedPane === slot} onClick={() => focusPane(project)}>{getProjectDisplayName(project)}</button>;
-                })}
-              </div>}
-            </div>
           )}
           {showDocker && isWebShim() ? <DockerViewAdapter locale={preferences.language} /> : showSettings ? (
             <React.Suspense fallback={<div className="settings-loading-pane">{t('settings.loading')}</div>}>
@@ -2152,6 +2154,16 @@ export const App: React.FC = () => {
           </aside>
         )}
 
+        {layout && isMobile && (
+          <div className="web-chat-switcher" role="group" aria-label={t('chat.panes')}>
+            {WEB_CHAT_SLOTS.map(slot => {
+              const project = projectsRegistry.projects.find(item => item.id === projectIdInSlot(layout, slot));
+              if (!project) return null;
+              return <button key={slot} type="button" className="btn btn-secondary btn-sm"
+                aria-pressed={layout.focusedPane === slot} onClick={() => focusPane(project)}>{getProjectDisplayName(project)}</button>;
+            })}
+          </div>
+        )}
         {layout ? (
           <div className="web-chat-layout">
             {WEB_CHAT_SLOTS.map(slot => {
@@ -2168,7 +2180,8 @@ export const App: React.FC = () => {
                 startConnection={async (target, options) => { await getPaneStartup(project.id).start(target, options); }}
                 requestRetry={() => paneState.connectionStatus === 'connecting' || paneState.isResetting ? { status: 'busy' }
                   : { status: 'started', result: getPaneStartup(project.id).retry(paneConfig) }}
-                onFocus={() => focusPane(project)} onOpenSettings={handleOpenSettings} onToggleZen={handleToggleZenMode}
+                onFocus={() => focusPane(project)} onRequestClose={() => setPaneCloseProjectId(project.id)}
+                onOpenSettings={handleOpenSettings} onToggleZen={handleToggleZenMode}
                 onOpenSubagent={(id, trigger) => subagentController.current?.onClick(id, trigger)} t={t} />;
             })}
           </div>
@@ -2539,6 +2552,17 @@ export const App: React.FC = () => {
         terminalInstanceRef={terminal.terminalInstanceRef}
       />
 
+      {paneCloseProject && (
+        <ConfirmationModal
+          isOpen
+          title={t('chat.close_pane_title', { project: getProjectDisplayName(paneCloseProject) })}
+          message={t('chat.close_pane_message')}
+          confirmLabel={t('action.close')}
+          cancelLabel={t('action.cancel')}
+          onConfirm={confirmPaneClose}
+          onCancel={() => setPaneCloseProjectId(null)}
+        />
+      )}
       <TerminateConfirmationModal
         isOpen={terminal.isTerminateConfirmOpen}
         projectName={activeProjectName || 'Project'}
