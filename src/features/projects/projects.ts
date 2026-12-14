@@ -183,13 +183,26 @@ export function loadProjectsRegistry(
 }
 
 let pendingProjectsWrite: Promise<unknown> = Promise.resolve();
+let pendingProjectsWriteCount = 0;
 
 /** Keep whole-registry writes (including startup migration) in call order within this viewer. */
 export function queueProjectsWrite<T>(write: () => Promise<T>): Promise<T> {
   if (!isWebShim()) return write();
+  pendingProjectsWriteCount++;
   const result = pendingProjectsWrite.then(write);
-  pendingProjectsWrite = result.catch(() => {});
+  const settled = result.catch(() => {});
+  // Registered before any waiter, so the count drops before waiters resume.
+  void settled.then(() => { pendingProjectsWriteCount--; });
+  pendingProjectsWrite = settled;
   return result;
+}
+
+/**
+ * True while a registry write from this viewer has not reached the server. A storage
+ * broadcast received meanwhile can carry a project list older than local state.
+ */
+export function hasPendingProjectsWrites(): boolean {
+  return pendingProjectsWriteCount > 0;
 }
 
 /**

@@ -12,6 +12,7 @@ import {
   PROJECTS_STORAGE_KEY,
   loadProjectsRegistry,
   queueProjectsWrite,
+  hasPendingProjectsWrites,
   reconcileProjectsRegistry,
   validateProjectsRegistry,
   type ProjectsRegistry,
@@ -33,14 +34,14 @@ export interface StorageSyncCallbacks {
   onProjectsUpdated?: (projects: Record<string, unknown>) => void;
 }
 
-function applyIncomingProjects(projects: Record<string, unknown>, callbacks: StorageSyncCallbacks, addedDuringImport?: Set<string>): Record<string, unknown> {
+function applyIncomingProjects(projects: Record<string, unknown>, callbacks: StorageSyncCallbacks, addedDuringImport?: Set<string>, keepLocalProjects = false): Record<string, unknown> {
   const storage = window.localStorage;
   const local = loadProjectsRegistry(storage).registry;
   const incoming = validateProjectsRegistry(projects).registry;
   const web = isWebShim();
   if (!web) delete incoming.removals;
   const reconciled: ProjectsRegistry = web
-    ? reconcileProjectsRegistry(local, incoming, (project) => addedDuringImport?.has(project.id) ?? false)
+    ? reconcileProjectsRegistry(local, incoming, (project) => keepLocalProjects || (addedDuringImport?.has(project.id) ?? false))
     : {
         ...incoming,
         activeProjectId: incoming.projects.some((project) => project.id === local.activeProjectId)
@@ -266,7 +267,11 @@ export function handleRemoteStorageUpdate(
   }
 
   if (updated.projects) {
-    updated.projects = applyIncomingProjects(updated.projects, callbacks);
+    // The server broadcasts its whole storage whenever any key is saved, so while a local
+    // registry write is in flight this project list can predate it. Keep local projects
+    // the server has not seen yet (recorded removals still win); otherwise a just-added
+    // project disappears and the active project moves back without reconnecting.
+    updated.projects = applyIncomingProjects(updated.projects, callbacks, undefined, isWebShim() && hasPendingProjectsWrites());
   }
 
   if (updated.sessions) {
