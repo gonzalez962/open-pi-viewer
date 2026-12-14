@@ -56,7 +56,6 @@ import {
   applyProfileRuntime,
   PROFILE_ACTIVATED_EVENT,
   PROFILE_CLEARED_EVENT,
-  PROFILE_LIST_CHANGED_EVENT,
   type ProfileSummary,
   type ProfileActivationEventDetail,
 } from '@core/types/profiles';
@@ -1189,17 +1188,9 @@ export const App: React.FC = () => {
   const closePaneProfileModal = useCallback((projectId: string) => {
     setProfileModalProjectId(current => current === projectId ? null : current);
   }, []);
-  const [profileCatalogRevision, setProfileCatalogRevision] = useState(0);
-  useEffect(() => {
-    const refreshCatalog = () => setProfileCatalogRevision(revision => revision + 1);
-    window.addEventListener(PROFILE_LIST_CHANGED_EVENT, refreshCatalog);
-    return () => window.removeEventListener(PROFILE_LIST_CHANGED_EVENT, refreshCatalog);
-  }, []);
   const profilesHook = useProfiles({
     cwd: chatCwd,
     availableModels: state.availableModels,
-    observeCatalogChanges: false,
-    catalogRevision: profileCatalogRevision,
     enabled: !layout || showSettings,
   });
 
@@ -2146,7 +2137,7 @@ export const App: React.FC = () => {
               return <WebChatPane key={project.id} project={project} config={paneConfig} state={paneState}
                 focused={focused} hidden={isMobile && !focused} compact={isMobile} dispatch={dispatch}
                 draftsState={draftsState} isConversationCurrent={isConversationCurrent} dialogs={extensionDialogs}
-                language={preferences.language} speech={preferences.speech} profileCatalogRevision={profileCatalogRevision}
+                language={preferences.language} speech={preferences.speech}
                 profileModalProjectId={profileModalProjectId} onProfileModalOpen={setProfileModalProjectId} onProfileModalClose={closePaneProfileModal}
                 workStyles={runtimeWorkStyles} commands={commandCatalog} helpCommands={visibleCommandCatalog}
                 restoreExtensionPrompts={restoreExtensionPrompts} requestFileTreeRefresh={requestFileTreeRefresh}

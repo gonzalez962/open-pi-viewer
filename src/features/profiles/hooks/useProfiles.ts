@@ -36,9 +36,6 @@ import { EMPTY_PROFILE_FORM, type ProfileFormData } from '../types';
 export interface UseProfilesOptions {
   cwd?: string;
   availableModels?: ModelInfo[];
-  /** Follow shared catalog mutations; split panes use the shell's catalog revision. */
-  observeCatalogChanges?: boolean;
-  catalogRevision?: number;
   enabled?: boolean;
 }
 
@@ -268,15 +265,16 @@ function enrichApprovedModelsWithPassed(
 }
 
 export function useProfiles(options?: UseProfilesOptions): UseProfilesResult {
-  const { cwd, availableModels: passedModels, observeCatalogChanges = true, catalogRevision, enabled = true } = options ?? {};
-  const current = useRef({ cwd, enabled });
-  current.current = { cwd, enabled };
+  const { cwd, availableModels: passedModels, enabled = true } = options ?? {};
+  const owner = useMemo(() => ({ cwd, enabled }), [cwd, enabled]);
+  const current = useRef(owner);
+  current.current = owner;
   const mounted = useRef(false);
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
-  const isCurrent = useCallback(() => mounted.current && current.current.enabled && current.current.cwd === cwd, [cwd]);
+  const isCurrent = useCallback(() => mounted.current && owner.enabled && current.current === owner, [owner]);
 
   const [profiles, setProfiles] = useState<ProfileSummary[]>([]);
   const [projectActiveProfile, setProjectActiveProfile] = useState<string | null>(null);
@@ -294,17 +292,27 @@ export function useProfiles(options?: UseProfilesOptions): UseProfilesResult {
 
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
-  const [successNotice, setSuccessNotice] = useState<string | null>(null);
+  const [successNotice, updateSuccessNotice] = useState<string | null>(null);
   const [activatingName, setActivatingName] = useState<string | null>(null);
   const [deletingName, setDeletingName] = useState<string | null>(null);
   const [isDeleting, setIsDeleting] = useState<boolean>(false);
 
   // Modal form state
-  const [isModalOpen, setIsModalOpen] = useState<boolean>(false);
+  const [modalOwner, setModalOwner] = useState<typeof owner | null>(null);
+  const isModalOpen = modalOwner === owner;
   const [isEditing, setIsEditing] = useState<boolean>(false);
-  const [isSaving, setIsSaving] = useState<boolean>(false);
-  const [modalError, setModalError] = useState<string | null>(null);
+  const [isSaving, updateSaving] = useState<boolean>(false);
+  const [modalError, updateModalError] = useState<string | null>(null);
   const [formData, setFormData] = useState<ProfileFormData>(EMPTY_PROFILE_FORM);
+
+  // A completed save still updates the shared catalog after its composer goes away,
+  // but it must not close a different project's form or publish feedback there.
+  const { setIsModalOpen, setIsSaving, setModalError, setSuccessNotice } = useMemo(() => ({
+    setIsModalOpen: (open: boolean) => { if (isCurrent()) setModalOwner(open ? owner : null); },
+    setIsSaving: (saving: boolean) => { if (isCurrent()) updateSaving(saving); },
+    setModalError: (error: string | null) => { if (isCurrent()) updateModalError(error); },
+    setSuccessNotice: (notice: string | null) => { if (isCurrent()) updateSuccessNotice(notice); },
+  }), [owner, isCurrent]);
 
   const refreshProfiles = useCallback(async () => {
     if (!isCurrent()) return null;
@@ -353,7 +361,7 @@ export function useProfiles(options?: UseProfilesOptions): UseProfilesResult {
   }, [cwd, isCurrent, passedModels]);
 
   useEffect(() => {
-    if (enabled && passedModels && passedModels.length > 0) {
+    if (passedModels && passedModels.length > 0) {
       setAvailableModels((current) => {
         const approved =
           current.length > 0
@@ -362,25 +370,25 @@ export function useProfiles(options?: UseProfilesOptions): UseProfilesResult {
         return mergeProfileCatalog(approved, passedModels, customProvidersRef.current);
       });
     }
-  }, [enabled, passedModels]);
+  }, [passedModels]);
 
   useEffect(() => {
-    if (enabled) void refreshProfiles();
+    void refreshProfiles();
     return () => { requestIdRef.current++; };
-  }, [enabled, refreshProfiles, catalogRevision]);
+  }, [refreshProfiles]);
 
-  // Settings and the chat selector own separate hook instances.
+  // Each mounted profile list refreshes for its own cwd after a catalog mutation.
   useEffect(() => {
-    if (!observeCatalogChanges || typeof window === 'undefined') return;
+    if (typeof window === 'undefined') return;
     const onProfilesChanged = () => { void refreshProfiles(); };
     window.addEventListener(PROFILE_LIST_CHANGED_EVENT, onProfilesChanged);
     return () => window.removeEventListener(PROFILE_LIST_CHANGED_EVENT, onProfilesChanged);
-  }, [observeCatalogChanges, refreshProfiles]);
+  }, [refreshProfiles]);
 
   const clearNotices = useCallback(() => {
     setError(null);
     setSuccessNotice(null);
-  }, []);
+  }, [setSuccessNotice]);
 
   const handleActivateProfile = useCallback(
     async (profile: ProfileSummary, scope: 'project' | 'global', apply?: ApplySelectedProfile) => {
@@ -423,7 +431,7 @@ export function useProfiles(options?: UseProfilesOptions): UseProfilesResult {
         setActivatingName(current => current === profileKey ? null : current);
       }
     },
-    [cwd, isCurrent, refreshProfiles]
+    [cwd, isCurrent, refreshProfiles, setSuccessNotice]
   );
 
   const handleClearProjectActive = useCallback(async (apply?: ApplySelectedProfile) => {
@@ -462,7 +470,7 @@ export function useProfiles(options?: UseProfilesOptions): UseProfilesResult {
     } finally {
       setActivatingName(current => current === '' ? null : current);
     }
-  }, [cwd, isCurrent, refreshProfiles]);
+  }, [cwd, isCurrent, refreshProfiles, setSuccessNotice]);
 
   const activateProfile = useCallback((profile: ProfileSummary, scope: 'project' | 'global') =>
     handleActivateProfile(profile, scope), [handleActivateProfile]);
@@ -511,7 +519,7 @@ export function useProfiles(options?: UseProfilesOptions): UseProfilesResult {
         setDeletingName(null);
       }
     },
-    [cwd, refreshProfiles]
+    [cwd, refreshProfiles, setSuccessNotice]
   );
 
   // Modal actions
@@ -530,9 +538,10 @@ export function useProfiles(options?: UseProfilesOptions): UseProfilesResult {
       default_effort: (defaultEffort as ReasoningEffort) || '',
     });
     setIsEditing(false);
+    setIsSaving(false);
     setModalError(null);
     setIsModalOpen(true);
-  }, [cwd, availableModels, modelThinkingLevels]);
+  }, [availableModels, modelThinkingLevels, setIsSaving, setModalError, setIsModalOpen]);
 
   const openEditModal = useCallback(
     (summary: ProfileSummary) => {
@@ -549,10 +558,11 @@ export function useProfiles(options?: UseProfilesOptions): UseProfilesResult {
       });
 
       setIsEditing(true);
+      setIsSaving(false);
       setModalError(null);
       setIsModalOpen(true);
     },
-    [cwd]
+    [cwd, setIsSaving, setModalError, setIsModalOpen]
   );
 
   const openDuplicateModal = useCallback(
@@ -570,17 +580,18 @@ export function useProfiles(options?: UseProfilesOptions): UseProfilesResult {
       });
 
       setIsEditing(false);
+      setIsSaving(false);
       setModalError(null);
       setIsModalOpen(true);
     },
-    [cwd]
+    [cwd, setIsSaving, setModalError, setIsModalOpen]
   );
 
   const closeModal = useCallback(() => {
     setIsModalOpen(false);
     setModalError(null);
     setIsSaving(false);
-  }, []);
+  }, [setIsModalOpen, setModalError, setIsSaving]);
 
   const updateFormField = useCallback(
     <K extends keyof ProfileFormData>(field: K, value: ProfileFormData[K]) => {
@@ -667,15 +678,13 @@ export function useProfiles(options?: UseProfilesOptions): UseProfilesResult {
         });
 
         if (!saveRes.success) {
-          if (isCurrent()) setModalError(saveRes.message || 'Error al guardar el perfil');
+          setModalError(saveRes.message || 'Error al guardar el perfil');
           return false;
         }
 
-        if (isCurrent()) {
-          setIsModalOpen(false);
-          setSuccessNotice(`Perfil "${rawName}" guardado correctamente`);
-          await refreshProfiles();
-        }
+        setIsModalOpen(false);
+        setSuccessNotice(`Perfil "${rawName}" guardado correctamente`);
+        await refreshProfiles();
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new Event(PROFILE_LIST_CHANGED_EVENT));
         }
@@ -688,7 +697,7 @@ export function useProfiles(options?: UseProfilesOptions): UseProfilesResult {
         setIsSaving(false);
       }
     },
-    [formData, cwd, isCurrent, refreshProfiles]
+    [formData, cwd, refreshProfiles, setIsSaving, setModalError, setIsModalOpen, setSuccessNotice]
   );
 
   const effectiveProfile = useMemo(() => {

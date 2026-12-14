@@ -372,7 +372,6 @@ interface WebChatPaneProps {
   dialogs: ScopedExtensionUiDialogs;
   language: SupportedLocale;
   speech: UiPreferences['speech'];
-  profileCatalogRevision: number;
   onProfileModalOpen: (projectId: string) => void;
   profileModalProjectId: string | null;
   onProfileModalClose: (projectId: string) => void;
@@ -393,7 +392,7 @@ interface WebChatPaneProps {
 
 /** A project projection only: it neither owns the app shell nor subscribes to IPC events. */
 export function WebChatPane({ project, state, config, focused, hidden, compact, dispatch, draftsState,
-  isConversationCurrent, dialogs, language, speech, profileCatalogRevision,
+  isConversationCurrent, dialogs, language, speech,
   onProfileModalOpen, profileModalProjectId, onProfileModalClose, workStyles, commands, helpCommands, restoreExtensionPrompts,
   startConnection, requestRetry, requestFileTreeRefresh, onFocus, onRequestClose, onOpenSettings, onToggleZen, onOpenSubagent, t,
 }: WebChatPaneProps) {
@@ -462,9 +461,7 @@ export function WebChatPane({ project, state, config, focused, hidden, compact, 
     return () => { mounted.current = false; };
   }, []);
   const canApplyProfile = useCallback(() => mounted.current && ownsConversation() && runtimeReady.current, [ownsConversation]);
-  const profiles = useProfiles({
-    cwd: project.path, availableModels: state.availableModels, observeCatalogChanges: false, catalogRevision: profileCatalogRevision,
-  });
+  const profiles = useProfiles({ cwd: project.path, availableModels: state.availableModels });
   const profileRuntime = useProfileRuntime({
     cwd: project.path, sessionId, isConnected: ready, isBusy, isSessionInitialized,
     isProfilesLoaded: profiles.isProfilesLoaded, loadedCwd: profiles.loadedCwd, effectiveProfile: profiles.effectiveProfile,
