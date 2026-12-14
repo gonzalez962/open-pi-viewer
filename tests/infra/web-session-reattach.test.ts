@@ -252,6 +252,52 @@ for (const command of ['connect', 'switch_session'] as const) test(`web split S3
   assert.deepEqual(received, ['prefix', ' next']);
 });
 
+test('S3.1 a late connect reply for the same file cannot suppress the newer runtime event', async (t) => {
+  const originals = { window: globalThis.window, EventSource: globalThis.EventSource, fetch: globalThis.fetch };
+  t.after(() => Object.assign(globalThis, originals));
+  let source!: FakeSource;
+  class FakeSource {
+    onmessage?: (event: { data: string }) => void;
+    constructor() { source = this; }
+    close() {}
+  }
+  const win: EventTarget & { __TAURI_INTERNALS__?: any } = new EventTarget();
+  const cwd = '/a';
+  const sessionFile = '/a/live.jsonl';
+  const sessionId = 'a-live';
+  const args = { payload: { workingDirectory: cwd, sessionFile } };
+  const live = { canonicalCwd: cwd, sessionFile, sessionId, runtimeId: 'new-runtime', sequence: 2 };
+  let releaseOld!: () => void;
+  const olderResponse = new Promise<void>(resolve => { releaseOld = resolve; });
+  let requests = 0;
+  Object.assign(globalThis, { window: win, EventSource: FakeSource, fetch: async (_url: string, options: RequestInit) => {
+    assert.deepEqual(JSON.parse(String(options.body)), { cmd: 'connect', args });
+    if (++requests === 1) {
+      await olderResponse;
+      return Response.json({ result: { ...live, runtimeId: 'old-runtime', sequence: 8 } });
+    }
+    return Response.json({ result: live });
+  } });
+  initWebIpcClient();
+  win.dispatchEvent(new Event('pi:web-auth-ready'));
+  const ipc = win.__TAURI_INTERNALS__;
+  const received: unknown[] = [];
+  const handler = ipc.transformCallback(({ payload }: { payload: unknown }) => received.push(payload));
+  await ipc.invoke('plugin:event|listen', { event: 'pi://event', handler });
+
+  const olderConnect = ipc.invoke('connect', args);
+  assert.deepEqual(await ipc.invoke('connect', args), live);
+  releaseOld();
+  await olderConnect;
+  assert.equal(requests, 2);
+
+  const message = { role: 'assistant', id: 'new-message', content: [] };
+  const payload = { type: 'message_start', sessionId, message };
+  const runtime = { cwd, sessionFile, runtimeId: live.runtimeId, sequence: live.sequence + 1 };
+  source.onmessage?.({ data: JSON.stringify({ event: 'pi://event', payload, runtime }) });
+  assert.deepEqual(received, [{ ...payload, ...runtime, requestId: undefined }]);
+});
+
 test('S2.1 a late A selection and creation cannot redirect B or reattach A under B', async (t) => {
   const originals = { window: globalThis.window, EventSource: globalThis.EventSource, fetch: globalThis.fetch };
   const calls: { cmd: string; args?: { payload?: Record<string, unknown>; __reattach?: boolean } }[] = [];

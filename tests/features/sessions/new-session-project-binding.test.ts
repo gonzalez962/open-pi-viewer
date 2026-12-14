@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { setImmediate } from 'node:timers/promises';
 import React from 'react';
 import { createInitialMultiProjectState, INITIAL_STATE, multiProjectChatReducer } from '@core/reducer';
 import { useSessions, type UseSessionsOptions } from '@features/sessions/hooks/useSessions';
@@ -134,6 +135,86 @@ test('S2.1 older history completes in A after focus changes to B', async (t) => 
   }, {
     requestedFile: '/a/live.jsonl', focus: 'B',
     a: { sessionId: 'a', messages: ['Earlier in A'], hasMore: false }, bUnchanged: true,
+  });
+});
+
+test('S2.1/S4.2 deleting an A archive does not supersede a pending new A conversation', async (t) => {
+  const internal = (React as any).__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED.ReactCurrentDispatcher;
+  const previousDispatcher = internal.current;
+  const previousWindow = globalThis.window;
+  const previousIsTauri = (globalThis as any).isTauri;
+  const refs: { current: unknown }[] = [];
+  let index = 0;
+  const live = { id: 'a-live', path: '/a/live.jsonl', firstMessage: '', messageCount: 0, isActive: true };
+  const archive = { id: 'a-archive', path: '/a/archive.jsonl', firstMessage: 'Archived A', messageCount: 1, isActive: false };
+  const fresh = { ...live, id: 'a-fresh', path: '/a/fresh.jsonl' };
+  const b = { ...INITIAL_STATE, sessionId: 'b-live', sessionFile: '/b/live.jsonl' };
+  let listed = [live, archive];
+  let state = createInitialMultiProjectState('B', b);
+  state = multiProjectChatReducer(state, { type: 'INIT_PROJECT_STATE', payload: { projectId: 'A', state: {
+    ...INITIAL_STATE, connectionStatus: 'connected', sessionId: live.id, sessionFile: live.path, sessions: listed,
+  } } });
+  let finish!: (result: { cancelled: boolean; sessionId: string; sessionFile: string }) => void;
+  const pending = new Promise<Parameters<typeof finish>[0]>(resolve => { finish = resolve; });
+  const mutations: unknown[] = [];
+  const win = { isTauri: true, __IS_WEB_IPC__: true, __TAURI_INTERNALS__: { invoke: async (cmd: string, args: unknown) => {
+    if (cmd === 'list_sessions') {
+      assert.deepEqual(args, { payload: { workingDirectory: '/a' } });
+      return listed;
+    }
+    mutations.push([cmd, args]);
+    if (cmd === 'new_session') return pending;
+    if (cmd === 'delete_session') {
+      listed = [live];
+      return { success: true, wasActive: false };
+    }
+    throw new Error(`Unexpected IPC: ${cmd}`);
+  } } };
+  Object.assign(globalThis, { window: win, isTauri: true });
+  internal.current = {
+    useRef(initial: unknown) { const i = index++; return refs[i] ?? (refs[i] = { current: initial }); },
+    useCallback(fn: unknown) { return fn; }, useEffect() {},
+  };
+  t.after(() => {
+    internal.current = previousDispatcher;
+    Object.assign(globalThis, { window: previousWindow, isTauri: previousIsTauri });
+  });
+
+  const renderA = () => {
+    index = 0;
+    const a = state.projects.A;
+    const options: UseSessionsOptions = {
+      activeProjectId: 'A', config: { workingDirectory: '/a', nodePath: '', piEntrypoint: '' }, connectionStatus: a.connectionStatus,
+      isBusy: false, isConnected: true, isConnecting: false, isResetting: a.isResetting, isSwitchingSession: a.isSwitchingSession,
+      sessionId: a.sessionId, sessionFile: a.sessionFile, showSettings: false,
+      dispatch: action => { state = multiProjectChatReducer(state, action); }, t: key => key,
+      setShowSettings() {}, requestFileTreeRefresh() {}, pinAndHide() {}, scrollToBottomNextFrame() {}, startConnection: async () => {},
+    };
+    return useSessions(options);
+  };
+  const viewA = () => {
+    const { sessionId, sessionFile, isResetting, sessions } = state.projects.A;
+    return { sessionId, sessionFile, isResetting, sidebar: sessions.map(({ id, isActive }) => [id, isActive]) };
+  };
+
+  const creating = renderA().handleNewConversation();
+  assert.equal(state.projects.A.isResetting, true);
+  await renderA().handleDeleteSession(archive);
+  // Mutation handlers launch the sidebar refresh without awaiting it.
+  await setImmediate();
+  assert.deepEqual(viewA(), { sessionId: live.id, sessionFile: live.path, isResetting: true, sidebar: [[live.id, true]] });
+
+  listed = [fresh, { ...live, isActive: false }];
+  finish({ cancelled: false, sessionId: fresh.id, sessionFile: fresh.path });
+  await creating;
+  await setImmediate();
+  assert.deepEqual(mutations, [
+    ['new_session', { payload: { workingDirectory: '/a' } }],
+    ['delete_session', { payload: { sessionPath: archive.path, cwd: '/a' } }],
+  ]);
+  assert.deepEqual({ a: viewA(), focus: state.activeProjectId, bUnchanged: state.projects.B === b }, {
+    a: { sessionId: fresh.id, sessionFile: fresh.path, isResetting: false, sidebar: [[fresh.id, true], [live.id, false]] },
+    focus: 'B', bUnchanged: true,
   });
 });
 
