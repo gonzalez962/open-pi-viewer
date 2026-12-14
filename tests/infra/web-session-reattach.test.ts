@@ -146,6 +146,68 @@ test('foreground session changes remain pinned for ordinary prompts and reattach
   } finally { Object.assign(globalThis, originals); }
 });
 
+test('web split S3.1: reattach reconciles the snapshot with newer events for its own live runtime', async (t) => {
+  const originals = { window: globalThis.window, EventSource: globalThis.EventSource, fetch: globalThis.fetch };
+  t.after(() => { Object.assign(globalThis, originals); });
+  const sources: FakeSource[] = [];
+  class FakeSource {
+    onopen?: () => void;
+    onmessage?: (event: { data: string }) => void;
+    constructor() { sources.push(this); }
+    close() {}
+    emit(payload: object) { this.onmessage?.({ data: JSON.stringify({ event: 'pi://event', payload }) }); }
+  }
+  const win: EventTarget & { __TAURI_INTERNALS__?: any } = new EventTarget();
+  const a = { cwd: '/a', sessionFile: '/a/chat.jsonl', sessionId: 'a', runtimeId: 'runtime-a' };
+  const b = { cwd: '/b', sessionFile: '/b/chat.jsonl', sessionId: 'b', runtimeId: 'runtime-b' };
+  const attempts: Array<{ cmd: string; args: { payload: { workingDirectory: string; sessionFile: string; liveOnly?: boolean }; __reattach?: boolean } }> = [];
+  const pending = new Map<string, () => void>();
+  Object.assign(globalThis, { window: win, EventSource: FakeSource, fetch: async (_url: string, options: RequestInit) => {
+    const attempt = JSON.parse(String(options.body)) as typeof attempts[number];
+    attempts.push(attempt);
+    const owner = attempt.args.payload.sessionFile === a.sessionFile ? a : b;
+    if (attempt.args.__reattach) await new Promise<void>(resolve => pending.set(owner.sessionId, resolve));
+    return Response.json({ result: {
+      canonicalCwd: owner.cwd, sessionId: owner.sessionId, sessionFile: owner.sessionFile, runtimeId: owner.runtimeId,
+      activity: 'busy', messages: [{ role: 'assistant', content: 'prefix ' + owner.sessionId }], sequence: 2,
+    } });
+  } });
+  initWebIpcClient();
+  win.dispatchEvent(new Event('pi:web-auth-ready'));
+  const ipc = win.__TAURI_INTERNALS__;
+  const visible: Array<[string, string, string]> = [];
+  const listener = ipc.transformCallback(({ payload }: any) => {
+    if (payload.type === 'runtime_snapshot') visible.push([payload.sessionId, payload.runtimeId, payload.messages[0]?.content]);
+    if (payload.type === 'message_update') visible.push([payload.sessionId, payload.runtimeId, payload.assistantMessageEvent.delta]);
+  });
+  await ipc.invoke('plugin:event|listen', { event: 'pi://event', handler: listener });
+  for (const owner of [a, b]) await ipc.invoke('connect', { payload: { workingDirectory: owner.cwd, sessionFile: owner.sessionFile } });
+  const source = sources[0];
+  source.onopen?.();
+  const delta = (owner: typeof a, sequence: number, text: string) => source.emit({
+    ...owner, type: 'message_update', sequence, assistantMessageEvent: { type: 'text_delta', delta: text },
+  });
+  pending.get('b')!();
+  await setImmediate();
+  delta(a, 2, 'prefix a');
+  delta(a, 3, 'new A');
+  delta(b, 3, 'new B');
+  pending.get('a')!();
+  await setImmediate();
+  delta(a, 4, 'later A');
+
+  assert.deepEqual({ visible, reattach: attempts.slice(2).map(({ cmd, args }) => ({
+    cmd, cwd: args.payload.workingDirectory, sessionFile: args.payload.sessionFile,
+    liveOnly: args.payload.liveOnly, reattach: args.__reattach,
+  })) }, {
+    visible: [
+      ['b', b.runtimeId, 'prefix b'], ['b', b.runtimeId, 'new B'],
+      ['a', a.runtimeId, 'prefix a'], ['a', a.runtimeId, 'new A'], ['a', a.runtimeId, 'later A'],
+    ],
+    reattach: [a, b].map(owner => ({ cmd: 'connect', cwd: owner.cwd, sessionFile: owner.sessionFile, liveOnly: true, reattach: true })),
+  });
+});
+
 test('S2.1 a late A selection and creation cannot redirect B or reattach A under B', async (t) => {
   const originals = { window: globalThis.window, EventSource: globalThis.EventSource, fetch: globalThis.fetch };
   const calls: { cmd: string; args?: { payload?: Record<string, unknown>; __reattach?: boolean } }[] = [];

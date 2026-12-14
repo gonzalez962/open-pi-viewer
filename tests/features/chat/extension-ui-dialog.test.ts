@@ -237,6 +237,27 @@ test('S1.2: simultaneous sessions retain independent questionnaire history', asy
   assert.ok(answer, 'session B starting must not erase session A history');
 });
 
+test('web split S3.1: a replacement runtime cannot display or answer the old runtime’s approval', async () => {
+  const router = new ScopedExtensionUiDialogs();
+  const adapter = router.asAdapter();
+  const oldOwner = { cwd: '/repo', sessionId: 'one', sessionFile: '/repo/one.jsonl', runtimeId: 'retired' };
+  const newOwner = { ...oldOwner, runtimeId: 'replacement' };
+  const request = { type: 'extension_ui_request', id: 'same-id', method: 'confirm' } as const;
+  const retired = Promise.resolve(adapter.confirm({ ...request, ...oldOwner, title: 'Old approval' }));
+  const visible = router.forOwner(newOwner);
+  const beforeNewRequest = visible.getActiveDialog()?.request.title ?? null;
+  const replacement = Promise.resolve(adapter.confirm({ ...request, ...newOwner, title: 'New approval' }));
+  const dialog = visible.getActiveDialog();
+  const answerSent = dialog ? visible.resolveByItemKey(dialog.itemKey, true) : false;
+  const afterReply = visible.getActiveDialog()?.request.title ?? null;
+  router.cancelPending();
+  assert.deepStrictEqual({ beforeNewRequest, visibleRequest: dialog?.request.title, answerSent, afterReply,
+    retired: await retired, replacement: await replacement }, {
+    beforeNewRequest: null, visibleRequest: 'New approval', answerSent: true, afterReply: null,
+    retired: null, replacement: true,
+  });
+});
+
 test('S1.1: scoped selection switches projects without exposing unknown origins', async () => {
   const router = new ScopedExtensionUiDialogs();
   const adapter = router.asAdapter();

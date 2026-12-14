@@ -5,62 +5,105 @@ import { chromium } from 'playwright';
 
 const bundle = build({
   stdin: { resolveDir: process.cwd(), loader: 'tsx', contents: `
-    import React, {useState} from 'react';
+    import React, {useReducer, useState} from 'react';
     import {createRoot} from 'react-dom/client';
     import {usePromptState} from './src/features/chat/hooks/usePromptState.ts';
     import {PromptControls} from './src/features/chat/PromptControls.tsx';
     import {useCommandPalette} from './src/features/chat/hooks/useCommandPalette.ts';
+    import {createInitialMultiProjectState, getActiveProjectState, multiProjectChatReducer} from '@core/reducer';
+    function openSession(projectId, sessionId) {
+      return {type:'SESSION_READY', targetProjectId:projectId,
+        payload:{sessionId,sessionFile:sessionId && '/' + projectId + '/' + sessionId + '.jsonl',messages:[]}};
+    }
     function App() {
       const [context, setContext] = useState({projectId:'A', sessionId:'1', busy:false});
+      const [projects, dispatch] = useReducer(multiProjectChatReducer, null, () =>
+        multiProjectChatReducer(createInitialMultiProjectState('A'), openSession('A','1')));
+      const state = getActiveProjectState(projects);
       const [messages, setMessages] = useState([]);
+      const [completed, setCompleted] = useState(0);
       window.setMessages = setMessages;
-      const hook = usePromptState({...context, isReadyToSend:!context.busy, isBusy:context.busy, canQueue:context.busy,
-        pendingPromptId:null, dispatch: action => window.actions.push(action), pinAndJumpToBottom:()=>{}, messages, language:'en',
+      const turnTarget = context.sessionId && window.__TAURI_INTERNALS__.__isWebIpc
+        ? {cwd:'/' + context.projectId, sessionFile:'/' + context.projectId + '/' + context.sessionId + '.jsonl'} : undefined;
+      const hook = usePromptState({...context, turnTarget, isReadyToSend:!context.busy, isBusy:context.busy, canQueue:context.busy,
+        pendingPromptId:state.pendingPromptId, dispatch: action => { window.actions.push(action); dispatch(action); },
+        pinAndJumpToBottom:()=>{}, messages, language:'en',
         onNewConversation:()=>{}, onReload:()=>({status:'busy'}), onExport:args=>window.exports.push(args)});
       const palette = useCommandPalette({prompt:hook.prompt, setPrompt:hook.setPrompt});
-      window.hook = hook; window.setContext = setContext;
-      return <form onSubmit={hook.handleSend}><textarea value={hook.prompt} onChange={e=>hook.setPrompt(e.target.value)}
-        onKeyDown={e=>{if (!palette.handleKeyDown(e)) hook.handleKeyDown(e);}} />
-        <output>{hook.attachedFiles.map(f=>f.name).join(',')}</output>
+      window.hook = hook;
+      window.setContext = next => {
+        setContext(next);
+        dispatch({type:'SET_ACTIVE_PROJECT', payload:{projectId:next.projectId}});
+        if (projects.projects[next.projectId]?.sessionId !== next.sessionId) dispatch(openSession(next.projectId,next.sessionId));
+      };
+      return <form data-context={JSON.stringify(context)} data-completed={completed}
+        onSubmit={e=>{ void hook.handleSend(e).then(()=>setCompleted(count=>count+1)); }}>
+        <textarea value={hook.prompt} onChange={e=>hook.setPrompt(e.target.value)}
+          onKeyDown={e=>{if (!palette.handleKeyDown(e)) hook.handleKeyDown(e);}} />
+        <output id="attachments">{hook.attachedFiles.map(f=>f.name).join(',')}</output>
+        <output id="status">{state.statusDetail}</output>
+        <output id="error">{state.lastError}</output>
         <PromptControls modelInfo={{id:'model',provider:'p',input_modalities:['text']}} availableModels={[]} isChangingModel={false}
           thinkingLevel={null} availableThinkingLevels={[]} sessionStats={null} isConnected={true} isBusy={false}
           onSelectModel={async()=>{}} onSelectThinkingLevel={async()=>{}} supportsFiles={true} onAttachFiles={hook.addAttachedFiles} t={key=>key} />
         <button id="submit">submit</button></form>;
     }
-    window.actions=[]; window.exports=[];
-    createRoot(document.getElementById('root')).render(<App/>);
+    window.actions=[]; window.exports=[]; window.sends=[];
+    const replies = new Map();
+    window.isTauri = true;
+    window.__TAURI_INTERNALS__ = {
+      async invoke(command, { payload } = {}) {
+        if (command !== 'send_prompt') throw new Error('Unexpected IPC: ' + command);
+        window.sends.push(payload);
+        if (!window.deferSends) return { id:payload.id, accepted:true };
+        return new Promise((resolve,reject) => replies.set(payload.id, {resolve,reject}));
+      },
+    };
+    window.finishSend = (id, error) => {
+      const {resolve,reject} = replies.get(id);
+      replies.delete(id);
+      if (error) reject(new Error(error));
+      else resolve({id,accepted:true});
+    };
+    const root = createRoot(document.getElementById('root'));
+    window.mountComposer = () => root.render(<App/>);
   ` }, bundle: true, write: false, platform: 'browser', format: 'iife', tsconfig: 'tsconfig.app.json',
   define: { 'process.env.NODE_ENV': '"test"' },
-  plugins: [{name:'bridge', setup(b) {
-    b.onResolve({filter:/^@infra\/bridge$/},()=>({path:'bridge',namespace:'mock'}));
-    b.onLoad({filter:/.*/,namespace:'mock'},()=>({contents:`export const sendPromptPi=async id=>({id}); export const abortPi=async()=>{};`,loader:'js'}));
-  }}],
 });
 
-async function withPage(run: (page: any) => Promise<void>) {
+async function withPage(run: (page: any) => Promise<void>, web = false) {
   const browser = await chromium.launch({headless:true});
   try {
     const page = await browser.newPage();
     page.setDefaultTimeout(2000);
     await page.setContent('<div id="root"></div>');
     // about:blank is not a secure context, so Chromium omits randomUUID.
-    await page.evaluate("if (!crypto.randomUUID) Object.defineProperty(crypto, 'randomUUID', {value: () => 'test-attachment-id'})");
+    await page.evaluate(`{
+      let id = 0;
+      if (!crypto.randomUUID) Object.defineProperty(crypto,'randomUUID',{value:()=> 'browser-fixture-' + ++id});
+    }`);
     await page.addScriptTag({content:(await bundle).outputFiles[0].text});
+    await page.evaluate(web => {
+      (window as any).__TAURI_INTERNALS__.__isWebIpc = web;
+      (window as any).deferSends = web;
+      (window as any).mountComposer();
+    }, web);
     await page.waitForFunction('window.hook && window.setContext');
     await run(page);
   } finally { await browser.close(); }
 }
 
 async function context(page: any, projectId: string, sessionId: string | null, busy = false) {
-  await page.evaluate(([projectId, sessionId, busy]: any[]) => (window as any).setContext({projectId,sessionId,busy}), [projectId,sessionId,busy]);
-  await page.waitForTimeout(30);
+  const next = {projectId,sessionId,busy};
+  await page.evaluate((value: typeof next) => (window as any).setContext(value), next);
+  await page.waitForFunction((value: string) => document.querySelector('form')?.dataset.context === value, JSON.stringify(next));
 }
 async function draft(page: any) {
-  return {text: await page.locator('textarea').inputValue(), files: await page.locator('output').textContent()};
+  return {text: await page.locator('textarea').inputValue(), files: await page.locator('#attachments').textContent()};
 }
 async function attach(page: any, name: string) {
   await page.locator('input[type=file]').setInputFiles({name,mimeType:'text/plain',buffer:Buffer.from('content')});
-  await page.waitForFunction((name: string) => document.querySelector('output')?.textContent?.includes(name), name);
+  await page.waitForFunction((name: string) => document.querySelector('#attachments')?.textContent?.includes(name), name);
 }
 
 test('S1.1 session drafts are isolated and restored', async () => withPage(async page => {
@@ -156,9 +199,95 @@ for (const busy of [false,true]) test(`S3.1 ${busy ? 'queue' : 'send'} clears on
   assert.deepEqual(await draft(page), {text:'',files:''});
   const actions = await page.evaluate('window.actions') as any[];
   assert.equal(actions[0].type,busy ? 'PROMPT_QUEUED' : 'PROMPT_SUBMIT');
+  assert.deepEqual(await page.evaluate('window.sends'), [{
+    id: actions[0].payload.id, message: 'send me\n\n<file name="send.txt">\ncontent\n</file>',
+    ...(busy ? { streamingBehavior:'steer' } : {}),
+  }], 'native send and queue retain their untargeted IPC payloads');
   await context(page,'A','1');
   assert.equal((await draft(page)).text,'other');
 }));
+
+async function startSend(page: any, count: number) {
+  await page.locator('#submit').click();
+  await page.waitForFunction((expected: number) => (window as any).sends.length === expected, count);
+  return await page.evaluate((index: number) => (window as any).sends[index].id, count - 1) as string;
+}
+
+async function finishSend(page: any, id: string, error?: string) {
+  const completed = Number(await page.locator('form').getAttribute('data-completed'));
+  await page.evaluate(([requestId, detail]: [string, string | undefined]) =>
+    (window as any).finishSend(requestId, detail), [id, error]);
+  await page.waitForFunction((expected: string) => document.querySelector('form')?.dataset.completed === expected, String(completed+1));
+}
+
+test('web split S3.1: out-of-order acknowledgments update their originating composer without clearing newer input', async () => withPage(async page => {
+  await page.locator('textarea').fill('send A');
+  const a = await startSend(page, 1);
+  await page.locator('textarea').fill('next A');
+  await attach(page,'next-a.txt');
+  await context(page,'B','1');
+  await page.locator('textarea').fill('send B');
+  const b = await startSend(page, 2);
+  assert.notEqual(a,b);
+  await page.locator('textarea').fill('next B');
+  await attach(page,'next-b.txt');
+
+  // B started later but acknowledges first while A is foreground.
+  await context(page,'A','1');
+  await finishSend(page,b);
+  const aBeforeAck = { status: await page.locator('#status').textContent(), draft: await draft(page) };
+  await context(page,'B','1');
+  await finishSend(page,a);
+  const bAfterAck = { status: await page.locator('#status').textContent(), draft: await draft(page) };
+  await context(page,'A','1');
+  assert.deepEqual({ aBeforeAck, bAfterAck, aAfterAck: { status: await page.locator('#status').textContent(), draft: await draft(page) },
+    sends: await page.evaluate('window.sends') }, {
+    aBeforeAck: { status:'Prompt sent, waiting for agent response...', draft:{text:'next A',files:'next-a.txt'} },
+    bAfterAck: { status:'Prompt accepted by Pi; streaming response...', draft:{text:'next B',files:'next-b.txt'} },
+    aAfterAck: { status:'Prompt accepted by Pi; streaming response...', draft:{text:'next A',files:'next-a.txt'} },
+    sends: [
+      { id:a, message:'send A', cwd:'/A', sessionFile:'/A/1.jsonl' },
+      { id:b, message:'send B', cwd:'/B', sessionFile:'/B/1.jsonl' },
+    ],
+  });
+}, true));
+
+test('web split S3.1: a rejected web send leaves recoverable text and attachments in its own project', async () => withPage(async page => {
+  await page.locator('textarea').fill('retry A');
+  await attach(page,'retry-a.txt');
+  const a = await startSend(page, 1);
+  await context(page,'B','1');
+  await page.locator('textarea').fill('draft B');
+  await attach(page,'draft-b.txt');
+  await finishSend(page,a,'Pi rejected the prompt');
+  const b = { error: await page.locator('#error').textContent(), draft: await draft(page) };
+  await context(page,'A','1');
+  assert.deepEqual({ b, a: { error: await page.locator('#error').textContent(), draft: await draft(page) },
+    sends: await page.evaluate('window.sends.map(({id}) => id)') }, {
+    b: {error:'',draft:{text:'draft B',files:'draft-b.txt'}},
+    a: {error:'Pi rejected the prompt',draft:{text:'retry A',files:'retry-a.txt'}},
+    sends:[a],
+  });
+}, true));
+
+test('web split S3.1: late rejection does not replace a newer draft in the originating composer', async () => withPage(async page => {
+  await page.locator('textarea').fill('submitted A');
+  await attach(page,'submitted-a.txt');
+  const a = await startSend(page, 1);
+  await page.locator('textarea').fill('newer A');
+  await attach(page,'newer-a.txt');
+  await context(page,'B','1');
+  await page.locator('textarea').fill('draft B');
+  await finishSend(page,a,'Pi rejected the prompt');
+  const b = { error: await page.locator('#error').textContent(), draft: await draft(page) };
+  await context(page,'A','1');
+  assert.deepEqual({ b, a: { error: await page.locator('#error').textContent(), draft: await draft(page) },
+    sends: await page.evaluate('window.sends.map(({id}) => id)') }, {
+    b: {error:'',draft:{text:'draft B',files:''}},
+    a: {error:'Pi rejected the prompt',draft:{text:'newer A',files:'newer-a.txt'}},
+    sends:[a],
+  });
+}, true));
 
 async function history(page: any) {
   await page.evaluate(() => (window as any).setMessages([
