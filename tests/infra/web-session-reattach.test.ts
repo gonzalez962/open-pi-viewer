@@ -145,3 +145,33 @@ test('foreground session changes remain pinned for ordinary prompts and reattach
     });
   } finally { Object.assign(globalThis, originals); }
 });
+
+test('an explicit prompt target wins over a foreground moved by another project connect', async () => {
+  const originals = { window: globalThis.window, EventSource: globalThis.EventSource, fetch: globalThis.fetch };
+  const calls: any[] = [];
+  const listeners = new Map<string, EventListener>();
+  const win: any = {
+    addEventListener(name: string, listener: EventListener) { listeners.set(name, listener); },
+    dispatchEvent(event: Event) { listeners.get(event.type)?.(event); return true; },
+  };
+  class FakeSource { onopen?: () => void; constructor(_url: string) {} close() {} }
+  Object.assign(globalThis, { window: win, EventSource: FakeSource, fetch: async (_url: string, options: any) => {
+    const call = JSON.parse(options.body);
+    calls.push(call);
+    const cwd = call.args?.payload?.workingDirectory;
+    return { ok: true, json: async () => ({ result: { canonicalCwd: cwd, sessionFile: `${cwd}/s.jsonl`, sessionId: `id-${cwd}`, id: 'prompt' } }) };
+  } });
+  try {
+    initWebIpcClient();
+    win.dispatchEvent(new Event('pi:web-auth-ready'));
+    const ipc = win.__TAURI_INTERNALS__;
+    await ipc.invoke('connect', { payload: { workingDirectory: 'C:\\a' } });
+    await ipc.invoke('connect', { payload: { workingDirectory: 'C:\\b' } });
+    await ipc.invoke('send_prompt', { payload: { id: 'p', message: 'hi', cwd: 'C:/a', sessionFile: 'C:\\a/s.jsonl' } });
+    assert.deepEqual(calls[2], {
+      cmd: 'send_prompt', args: { payload: { id: 'p', message: 'hi', cwd: 'C:\\a', sessionFile: 'C:\\a/s.jsonl' } },
+    });
+    await ipc.invoke('abort', { payload: { sessionFile: 'C:\\a/s.jsonl' } });
+    assert.deepEqual(calls[3], { cmd: 'abort', args: { payload: { sessionFile: 'C:\\a/s.jsonl' } } });
+  } finally { Object.assign(globalThis, originals); }
+});

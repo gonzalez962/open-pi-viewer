@@ -320,6 +320,16 @@ export interface SendPromptPayload {
   message: string;
   images?: PromptImageAttachment[];
   streamingBehavior?: PromptStreamingBehavior;
+  /** Web only: project directory of the session the prompt belongs to. */
+  cwd?: string;
+  /** Web only: session file the prompt belongs to. */
+  sessionFile?: string;
+}
+
+/** The session a prompt or abort is aimed at: the one shown on screen. */
+export interface PromptSessionTarget {
+  cwd: string;
+  sessionFile: string;
 }
 
 export interface SendPromptArgs {
@@ -334,7 +344,8 @@ export function buildSendPromptArgs(
   id: string,
   message: string,
   images?: PromptImageAttachment[],
-  streamingBehavior?: PromptStreamingBehavior
+  streamingBehavior?: PromptStreamingBehavior,
+  target?: PromptSessionTarget | null
 ): SendPromptArgs {
   return {
     payload: {
@@ -342,6 +353,7 @@ export function buildSendPromptArgs(
       message,
       ...(images && images.length > 0 ? { images } : {}),
       ...(streamingBehavior ? { streamingBehavior } : {}),
+      ...(target ? { cwd: target.cwd, sessionFile: target.sessionFile } : {}),
     },
   };
 }
@@ -358,7 +370,8 @@ export async function sendPromptPi(
     | PromptImageAttachment[]
     | (<T>(cmd: string, args?: Record<string, unknown>) => Promise<T>),
   invokeFnParam?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>,
-  streamingBehavior?: PromptStreamingBehavior
+  streamingBehavior?: PromptStreamingBehavior,
+  target?: PromptSessionTarget | null
 ): Promise<SendPromptResult> {
   let images: PromptImageAttachment[] | undefined;
   let invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke;
@@ -377,7 +390,8 @@ export async function sendPromptPi(
     throw new Error('Desktop runtime unavailable: cannot send prompt outside Tauri');
   }
 
-  const args = buildSendPromptArgs(id, message, images, streamingBehavior);
+  // Only the web bridge routes by session; desktop keeps its own active session.
+  const args = buildSendPromptArgs(id, message, images, streamingBehavior, isWebShim() ? target : null);
   const result = await invokeFn<SendPromptResult>(
     'send_prompt',
     args as unknown as Record<string, unknown>
@@ -429,12 +443,17 @@ export async function sendExtensionUiResponsePi(
  * Abort active agent operation via Tauri IPC.
  */
 export async function abortPi(
-  invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke
+  invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke,
+  target?: PromptSessionTarget | null
 ): Promise<void> {
   if (!isTauri() && invokeFn === invoke) {
     return;
   }
 
+  if (target && isWebShim()) {
+    await invokeFn('abort', { payload: { sessionFile: target.sessionFile } });
+    return;
+  }
   await invokeFn('abort');
 }
 

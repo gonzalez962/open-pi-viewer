@@ -173,8 +173,16 @@ export function initWebIpcClient(): void {
       const creationForeground = cmd === 'new_session' ? foreground : null;
       const requestedCwd = (args as any)?.payload?.workingDirectory;
       const creationCwd = typeof requestedCwd === 'string' && requestedCwd ? requestedCwd : creationForeground?.cwd;
-      if (cmd === 'send_prompt' && foreground) {
-        args = { ...args, payload: { ...(args?.payload as object), ...foreground } };
+      if (cmd === 'send_prompt') {
+        const requested = (args as any)?.payload;
+        if (typeof requested?.sessionFile === 'string' && requested.sessionFile) {
+          // The UI names the session on screen; use its canonical project path when attached.
+          const attached = [...attachedSessions.values()].find(entry => (entry.payload as any)?.sessionFile === requested.sessionFile);
+          const cwd = (attached?.payload as any)?.workingDirectory || requested.cwd;
+          if (cwd) args = { ...args, payload: { ...requested, cwd } };
+        } else if (foreground) {
+          args = { ...args, payload: { ...requested, ...foreground } };
+        }
       }
 
       const res = await fetch('/api/ipc', {

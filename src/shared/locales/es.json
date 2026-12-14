@@ -541,6 +541,8 @@
   "prompt.hint_ready": "Enter para enviar, Shift+Enter para nueva línea",
   "prompt.hint_connecting": "Iniciando proceso RPC de Pi...",
   "prompt.hint_disabled": "Deshabilitado: puente sin conexión o conexión fallida (Reintentar o Nuevo disponible)",
+  "prompt.hint_reconnect_on_send": "Sin conexión: al enviar un prompt se reconecta primero",
+  "prompt.placeholder_reconnect_on_send": "Sin conexión. Envíe un prompt para reconectar o haga clic en Reintentar...",
 
   "prompt.placeholder_connecting": "Iniciando puente RPC de Pi; la entrada se habilitará automáticamente...",
   "prompt.placeholder_resetting": "Iniciando nueva conversación...",
