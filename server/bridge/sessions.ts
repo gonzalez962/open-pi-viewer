@@ -446,7 +446,7 @@ export async function handleConnect(args: any = {}) {
     model: piRpc.modelInfo || (getActiveCwd() === targetCwd ? getActiveModel() : null),
     sessionId: resolvedSessionId,
     sessionFile: resolvedSessionFile,
-    ...(runtimeId ? { runtimeId } : {}),
+    ...(runtimeId && snapshot ? { runtimeId, sequence: snapshot.sequence, streamingMessage: snapshot.streamingMessage } : {}),
     messageCount: (snapshot?.messages ? snapshot.messages.filter(isConversationMessage).length : parsed?.messageCount) || 0,
     canonicalCwd: targetCwd,
     activity: snapshot?.activity ?? 'idle',
@@ -589,7 +589,7 @@ export async function handleSwitchSession(args: any = {}) {
     activity: snapshot?.activity,
     activeJobs: snapshot?.activeJobs,
     ...(!readOnly || target?.cwd ? { canonicalCwd: targetCwd } : {}),
-    ...(snapshot && live?.isAlive() ? { runtimeId: live.runtimeId } : {}),
+    ...(snapshot && live?.isAlive() ? { runtimeId: live.runtimeId, sequence: snapshot.sequence, streamingMessage: snapshot.streamingMessage } : {}),
     gentleMode: live && live.sessionId === parsed.id && live.sessionFile &&
       path.resolve(live.sessionFile) === path.resolve(parsed.path) && normalizeProjectCwd(live.cwd) === normalizeProjectCwd(targetCwd)
       ? snapshot?.gentleMode ?? null : null,
