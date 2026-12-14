@@ -7,7 +7,8 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import type { ChildProcess } from 'node:child_process';
 import { initWebIpcClient } from '@infra/web-ipc-client';
-import { abortPi, sendPromptPi } from '@infra/bridge';
+import type { SwitchSessionResult } from '@core/types/sessions';
+import { abortPi, loadSessionMessagesPi, sendExtensionUiResponsePi, sendPromptPi, setModelPi, setThinkingLevelPi, type WebTurnTarget } from '@infra/bridge';
 import { handleIpcCommand, setSessionsRootDirForTest, setSubprocessSpawnerForTest, resetPiRpcForTest, getOrCreatePiRpc, addSseClient, removeSseClient, resolveSessionsDir, setPiAgentDirForTest } from '@server/web-ipc-bridge';
 import { setStorageFilePathForTest } from '@server/storage';
 
@@ -20,12 +21,19 @@ class FakePi extends EventEmitter {
   messages: any[] = [];
   busy = false;
   autoReplyToPrompts = true;
+  replyToSetting?: (command: { type: string; modelId?: string; level?: string }) =>
+    { success: true; data: object } | { success: false; error: string };
   constructor(public file: string, public cwd: string) {
     super();
     this.stdin.on('data', (chunk) => {
       const command = JSON.parse(chunk.toString());
       this.commands.push(command);
       if (command.type === 'extension_ui_response' || (command.type === 'prompt' && !this.autoReplyToPrompts)) return;
+      if (this.replyToSetting && (command.type === 'set_model' || command.type === 'set_thinking_level')) {
+        const reply = this.replyToSetting(command);
+        queueMicrotask(() => this.event({ type: 'response', id: command.id, ...reply }));
+        return;
+      }
       const data = command.type === 'get_state'
         ? { sessionId: path.basename(file), sessionFile: file, isStreaming: this.busy, model: null }
         : command.type === 'get_messages' ? { messages: this.messages } : {};
@@ -55,7 +63,6 @@ function fixture(t: TestContext) {
     setPiAgentDirForTest(null);
     setStorageFilePathForTest(null);
     fs.rmSync(root, { recursive: true, force: true });
-    t.diagnostic(`Removed continuity fixture: ${root}`);
   });
   const file = (name: string, cwd?: string) => {
     const dir = cwd ? resolveSessionsDir(cwd) : root;
@@ -85,6 +92,162 @@ function webInvoke(t: TestContext) {
   initWebIpcClient();
   return win.__TAURI_INTERNALS__.invoke;
 }
+
+async function twoProjects(t: TestContext) {
+  const f = fixture(t);
+  const invoke = webInvoke(t);
+  const aCwd = path.join(f.root, 'a');
+  const bCwd = path.join(f.root, 'b');
+  const aFile = f.file('chat-a', aCwd);
+  const bFile = f.file('chat-b', bCwd);
+  await getOrCreatePiRpc(aCwd, aFile);
+  await getOrCreatePiRpc(bCwd, bFile);
+  const [childA, childB] = f.children;
+  const open = (cwd: string, sessionFile: string) => invoke<{ runtimeId: string }>('connect', {
+    payload: { workingDirectory: cwd, sessionFile },
+  });
+  const a: WebTurnTarget = { cwd: aCwd, sessionFile: aFile, runtimeId: (await open(aCwd, aFile)).runtimeId };
+  const b: WebTurnTarget = { cwd: bCwd, sessionFile: bFile, runtimeId: (await open(bCwd, bFile)).runtimeId };
+  assert.ok(a.runtimeId && b.runtimeId && a.runtimeId !== b.runtimeId, 'both runtimes must be connected');
+  return { ...f, invoke, a, b, childA, childB };
+}
+
+function archivedConversation(makeFile: ReturnType<typeof fixture>['file'], cwd: string) {
+  const sessionFile = makeFile('archive-a', cwd);
+  const messages = [
+    { role: 'user', id: 'old', content: 'Earlier in A', timestamp: 1 },
+    { role: 'user', id: 'recent', content: 'Most recent in A', timestamp: 2 },
+  ];
+  fs.appendFileSync(sessionFile, messages.map(message => JSON.stringify({ type: 'message', message })).join('\n') + '\n');
+  return { sessionFile, messages };
+}
+
+test('S2.1 selecting an A session uses its conversation and project without changing foreground B', async (t) => {
+  const { file, a, b, childB, invoke } = await twoProjects(t);
+  const { sessionFile, messages } = archivedConversation(file, a.cwd);
+  const beforeB = childB.commands.length;
+  const selected = await invoke<SwitchSessionResult & { canonicalCwd: string }>('switch_session', {
+    payload: { workingDirectory: a.cwd, sessionPath: sessionFile, limit: 1 },
+  });
+  assert.deepEqual({
+    selection: [selected.error, selected.cancelled, selected.canonicalCwd === a.cwd,
+      selected.sessionId, selected.sessionFile === sessionFile, selected.messageCount, selected.messages, selected.hasMore],
+    foreground: await invoke('get_bridge_state'),
+    commandsB: childB.commands.slice(beforeB),
+    runningB: childB.exitCode === null,
+  }, {
+    selection: [null, false, true, 'archive-a', true, 2, messages.slice(-1), true],
+    foreground: { connected: true, cwd: b.cwd, sessionId: 'chat-b' }, commandsB: [], runningB: true,
+  });
+});
+
+test('S2.1 loading an A archive is read-only and cannot change the next foreground B prompt', async (t) => {
+  const { file, a, b, children, childA, childB, invoke } = await twoProjects(t);
+  const { sessionFile, messages } = archivedConversation(file, a.cwd);
+  const contents = fs.readFileSync(sessionFile, 'utf8');
+  const beforeCommands = [childA.commands.length, childB.commands.length];
+  const history = await loadSessionMessagesPi(sessionFile, { loadAll: true }, invoke);
+  const foreground = await invoke('get_bridge_state');
+  const prompt = await Promise.allSettled([sendPromptPi('b-after-history', 'Keep going in B', invoke)]);
+  assert.deepEqual({
+    history: [history.error, history.sessionId, history.sessionFile === sessionFile, history.messageCount, history.messages, history.hasMore],
+    fileUnchanged: fs.readFileSync(sessionFile, 'utf8') === contents,
+    foreground,
+    prompt: prompt.map(result => result.status === 'fulfilled' ? result.value : result.status),
+    processes: children.map(child => child === childA ? 'A' : child === childB ? 'B' : 'unexpected startup'),
+    commands: [childA, childB].map((child, i) => child.commands.slice(beforeCommands[i]).map(({ type, id }) => ({ type, id }))),
+  }, {
+    history: [null, 'archive-a', true, 2, messages, false], fileUnchanged: true,
+    foreground: { connected: true, cwd: b.cwd, sessionId: 'chat-b' },
+    prompt: [{ id: 'b-after-history' }], processes: ['A', 'B'],
+    commands: [[], [{ type: 'prompt', id: 'b-after-history' }]],
+  });
+});
+
+test('S2.2 model and effort changes acknowledge only A and propagate Pi rejections', async (t) => {
+  const { a, b, children, childA, childB, invoke } = await twoProjects(t);
+  const provider = 'fixture';
+  const model = { provider, id: 'reasoning', name: 'reasoning' };
+  const rejected = 'Pi fixture rejected the requested setting';
+  const before = children.map(child => child.commands.length);
+  for (const child of children) {
+    child.replyToSetting = (command) => {
+      if (command.modelId === 'unavailable' || command.level === 'max') return { success: false, error: rejected };
+      return { success: true, data: command.type === 'set_model' ? model : {} };
+    };
+  }
+  const selected = await invoke<typeof model>('set_model', { ...a, provider, modelId: model.id });
+  const effort = await invoke('set_thinking_level', { ...a, level: 'low' });
+  const rejections = await Promise.allSettled([
+    invoke('set_model', { ...a, provider, modelId: 'unavailable' }),
+    invoke('set_thinking_level', { ...a, level: 'max' }),
+  ]);
+  assert.deepEqual({
+    model: [selected.provider, selected.id], effort,
+    outcomes: rejections.map(result => result.status === 'rejected'
+      ? { status: result.status, reason: String(result.reason).includes(rejected) } : { status: result.status }),
+    commands: [childA, childB].map((child, i) => child.commands.slice(before[i]).map(({ id: _id, ...command }) => command)),
+    processes: children.map(child => child.exitCode), foreground: await invoke('get_bridge_state'),
+  }, {
+    model: [model.provider, model.id], effort: null,
+    outcomes: [{ status: 'rejected', reason: true }, { status: 'rejected', reason: true }],
+    commands: [[
+      { type: 'set_model', provider, modelId: model.id }, { type: 'set_thinking_level', level: 'low' },
+      { type: 'set_model', provider, modelId: 'unavailable' }, { type: 'set_thinking_level', level: 'max' },
+    ], []],
+    processes: [null, null], foreground: { connected: true, cwd: b.cwd, sessionId: 'chat-b' },
+  });
+});
+
+test('legacy web runtime settings still reach the single selected session', async (t) => {
+  const f = fixture(t);
+  const invoke = webInvoke(t);
+  const sessionFile = f.file('single-settings', f.root);
+  await getOrCreatePiRpc(f.root, sessionFile);
+  await invoke('connect', { payload: { workingDirectory: f.root, sessionFile } });
+  const [child] = f.children;
+  const before = child.commands.length;
+  const model = { provider: 'fixture', id: 'legacy', name: 'legacy' };
+  child.replyToSetting = ({ type }) => ({ success: true, data: type === 'set_model' ? model : {} });
+  assert.deepEqual(await setModelPi(model.provider, model.id, invoke), model);
+  await setThinkingLevelPi('medium', invoke);
+  assert.deepEqual(child.commands.slice(before).map(({ id: _id, ...command }) => command), [
+    { type: 'set_model', provider: model.provider, modelId: model.id },
+    { type: 'set_thinking_level', level: 'medium' },
+  ]);
+});
+
+test('S2.2 answering a same-ID dialog requires the current A runtime and leaves B waiting', async (t) => {
+  const { a, b, children, childA, childB, invoke } = await twoProjects(t);
+  const id = 'approve';
+  for (const child of children) child.event({ type: 'extension_ui_request', id, method: 'confirm' });
+  const snapshot = async (target: WebTurnTarget) => {
+    const { activity, pendingExtensionPrompts } = await invoke<{ activity: string; pendingExtensionPrompts: { id: string }[] }>('connect', {
+      payload: { workingDirectory: target.cwd, sessionFile: target.sessionFile, liveOnly: true },
+    });
+    return { activity, pending: pendingExtensionPrompts.map(request => request.id) };
+  };
+  const waiting = { activity: 'waiting', pending: [id] };
+  assert.deepEqual([await snapshot(a), await snapshot(b)], [waiting, waiting]);
+  const before = children.map(child => child.commands.length);
+  const crossed = { ...a, id, confirmed: true, runtimeId: b.runtimeId };
+  const [wrongRuntime] = await Promise.allSettled([sendExtensionUiResponsePi(crossed, invoke)]);
+  const afterRejection = [await snapshot(a), await snapshot(b)];
+  const [valid] = await Promise.allSettled([sendExtensionUiResponsePi({ ...a, id, confirmed: true }, invoke)]);
+  const responses = [childA, childB].map((child, i) => child.commands.slice(before[i]).filter(command => command.type === 'extension_ui_response'));
+  assert.deepEqual({
+    wrongRuntime: wrongRuntime.status === 'rejected' ? (wrongRuntime.reason as Error).message : wrongRuntime.status,
+    afterRejection,
+    valid: valid.status === 'fulfilled' ? valid.value : valid.status,
+    responses,
+    snapshots: [await snapshot(a), await snapshot(b)],
+    processes: children.map(child => child.exitCode),
+  }, {
+    wrongRuntime: 'Pi RPC session has been replaced or is not active', afterRejection: [waiting, waiting],
+    valid: { id, success: true }, responses: [[{ type: 'extension_ui_response', id, confirmed: true }], []],
+    snapshots: [{ activity: 'idle', pending: [] }, waiting], processes: [null, null],
+  });
+});
 
 test('S1.1 web sends, steers, queues and aborts A without touching foreground B', async (t) => {
   const f = fixture(t);
@@ -126,7 +289,7 @@ test('S1.1 web sends, steers, queues and aborts A without touching foreground B'
       { type: 'abort' },
     ], b: [] },
     processes: [null, null], activityB: 'busy', foreground,
-  }, `A must receive the turn controls and B must remain untouched (${f.root})`);
+  }, 'A must receive the turn controls and B must remain untouched');
 });
 
 test('S1.2 web rejects crossed and stale live targets without dispatch or process startup', async (t) => {
@@ -177,7 +340,7 @@ test('S1.2 web rejects crossed and stale live targets without dispatch or proces
     files: [a, b].map(target => fs.readFileSync(target.sessionFile, 'utf8')), foreground: await invoke('get_bridge_state') }, {
     outcomes: operations.map(({ target, cmd }) => ({ target, cmd, rejected: true })),
     commands: [[], []], processes: [0, null], events: [], files: filesBefore, foreground,
-  }, `Invalid operations must reject without dispatch, activity changes, or restarting A (${f.root})`);
+  }, 'Invalid operations must reject without dispatch, activity changes, or restarting A');
 });
 
 test('S1 single-pane compatibility: legacy web prompt and abort use the connected session', async (t) => {

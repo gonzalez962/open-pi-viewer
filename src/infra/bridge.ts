@@ -404,7 +404,7 @@ export async function sendPromptPi(
  * Validates non-empty request ID and method-specific response shape.
  */
 export async function sendExtensionUiResponsePi(
-  payload: ExtensionUiResponsePayload,
+  payload: ExtensionUiResponsePayload & { runtimeId?: string },
   invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke
 ): Promise<SendExtensionUiResponseResult> {
   if (!isTauri() && invokeFn === invoke) {
@@ -422,9 +422,10 @@ export async function sendExtensionUiResponsePi(
     throw new Error('Extension UI response missing required request ID');
   }
 
+  const { runtimeId, ...nativePayload } = payload;
   const result = await invokeFn<SendExtensionUiResponseResult>(
     'send_extension_ui_response',
-    { payload }
+    { payload: runtimeId !== undefined && !isWebShim() ? nativePayload : payload }
   );
 
   if (!result || typeof result !== 'object' || !result.id) {
@@ -501,6 +502,7 @@ export async function listSessionsPi(
 export interface SwitchSessionOptions {
   loadAll?: boolean;
   limit?: number;
+  workingDirectory?: string;
 }
 
 /**
@@ -529,13 +531,7 @@ export async function switchSessionPi(
     throw new Error('Desktop runtime unavailable: cannot switch session outside Tauri');
   }
 
-  const payload: Record<string, unknown> = { sessionPath };
-  if (options?.loadAll !== undefined) payload.loadAll = options.loadAll;
-  if (options?.limit !== undefined) payload.limit = options.limit;
-
-  return await invokeFn<SwitchSessionResult>('switch_session', {
-    payload,
-  });
+  return invokeSessionSelection(sessionPath, options, invokeFn);
 }
 
 /**
@@ -546,7 +542,22 @@ export async function loadSessionMessagesPi(
   options?: SwitchSessionOptions,
   invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke
 ): Promise<SwitchSessionResult> {
-  return await switchSessionPi(sessionPath, options, invokeFn);
+  if (!isWebShim()) return switchSessionPi(sessionPath, options, invokeFn);
+  return invokeSessionSelection(sessionPath, options, invokeFn, true);
+}
+
+function invokeSessionSelection(
+  sessionPath: string,
+  options: SwitchSessionOptions | undefined,
+  invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>,
+  readOnly = false,
+): Promise<SwitchSessionResult> {
+  const payload: Record<string, unknown> = { sessionPath };
+  if (options?.loadAll !== undefined) payload.loadAll = options.loadAll;
+  if (options?.limit !== undefined) payload.limit = options.limit;
+  if (isWebShim() && options?.workingDirectory !== undefined) payload.workingDirectory = options.workingDirectory;
+  if (readOnly) payload.readOnly = true;
+  return invokeFn<SwitchSessionResult>('switch_session', { payload });
 }
 
 /**
@@ -855,13 +866,15 @@ export async function getAvailableModelsPi(
 export async function setModelPi(
   provider: string,
   modelId: string,
-  invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke
+  invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke,
+  target?: WebTurnTarget,
 ): Promise<ModelInfo> {
   if (!isTauri() && invokeFn === invoke) {
     throw new Error('Desktop runtime unavailable: cannot set model outside Tauri');
   }
 
-  return await invokeFn<ModelInfo>('set_model', { provider, modelId });
+  if (target && !isWebShim()) throw new Error('Explicit turn targets require the web viewer');
+  return await invokeFn<ModelInfo>('set_model', { ...target, provider, modelId });
 }
 
 /**
@@ -888,13 +901,15 @@ export async function getAvailableThinkingLevelsPi(
  */
 export async function setThinkingLevelPi(
   level: ThinkingLevel,
-  invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke
+  invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke,
+  target?: WebTurnTarget,
 ): Promise<void> {
   if (!isTauri() && invokeFn === invoke) {
     return;
   }
 
-  await invokeFn('set_thinking_level', { level });
+  if (target && !isWebShim()) throw new Error('Explicit turn targets require the web viewer');
+  await invokeFn('set_thinking_level', { ...target, level });
 }
 
 /**

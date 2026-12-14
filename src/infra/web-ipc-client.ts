@@ -1,3 +1,5 @@
+import { isSameProjectPath } from '@core/project-registry';
+
 /**
  * Web IPC Client Shim for Browser Preview & Remote VPN / Mesh Network Access.
  *
@@ -24,6 +26,8 @@ export function initWebIpcClient(): void {
   const attachedSessions = new Map<string, { payload: { workingDirectory: string; sessionFile: string }; sessionId?: string }>();
   const attachmentKey = (cwd: string, file: string) => JSON.stringify([cwd, file]);
   let foreground: { cwd: string; sessionFile: string } | null = null;
+  let foregroundSelection = 0;
+  let connectRequest = 0;
   const publish = (event: string, payload: any) => {
     eventListeners.get(event)?.forEach((id) => callbacks.get(id)?.({ event, id, payload }));
   };
@@ -170,15 +174,22 @@ export function initWebIpcClient(): void {
         return null;
       }
 
-      const creationForeground = cmd === 'new_session' ? foreground : null;
-      const requestedCwd = (args as any)?.payload?.workingDirectory;
-      const creationCwd = typeof requestedCwd === 'string' && requestedCwd ? requestedCwd : creationForeground?.cwd;
-      if ((cmd === 'send_prompt' || cmd === 'abort') && foreground) {
-        const payload = args?.payload as Record<string, unknown> | undefined;
+      const payload = args?.payload as Record<string, unknown> | undefined;
+      const requestedCwd = typeof payload?.workingDirectory === 'string' ? payload.workingDirectory : undefined;
+      const selectsSession = cmd === 'new_session' || (cmd === 'switch_session' && payload?.readOnly !== true);
+      const selectionOrigin = selectsSession ? foreground : null;
+      const selectionCwd = selectsSession ? requestedCwd ?? selectionOrigin?.cwd : undefined;
+      const selectionRequest = selectionOrigin && selectionCwd && isSameProjectPath(selectionOrigin.cwd, selectionCwd)
+        ? ++foregroundSelection : undefined;
+      const connection = cmd === 'connect' && !args?.__reattach && !payload?.liveOnly ? ++connectRequest : undefined;
+      // A legacy creation still belongs to the project selected when it was requested.
+      if (cmd === 'new_session' && payload?.workingDirectory === undefined && selectionCwd) {
+        args = { ...args, payload: { ...payload, workingDirectory: selectionCwd } };
+      }
+      if ((cmd === 'send_prompt' || cmd === 'abort') && foreground &&
+        payload?.cwd === undefined && payload?.sessionFile === undefined && payload?.runtimeId === undefined) {
         // Only legacy calls with no target inherit the foreground binding.
-        if (payload?.cwd === undefined && payload?.sessionFile === undefined && payload?.runtimeId === undefined) {
-          args = { ...args, payload: { ...payload, ...foreground } };
-        }
+        args = { ...args, payload: { ...payload, ...foreground } };
       }
 
       const res = await fetch('/api/ipc', {
@@ -205,8 +216,8 @@ export function initWebIpcClient(): void {
       if (data.error) {
         throw new Error(data.error);
       }
-      if (cmd === 'connect' && !(args as any)?.__reattach && data.result?.sessionFile) {
-        foreground = { cwd: data.result.canonicalCwd, sessionFile: data.result.sessionFile };
+      if (connection !== undefined && data.result?.sessionFile && !data.result?.unavailable) {
+        if (connection === connectRequest) foreground = { cwd: data.result.canonicalCwd, sessionFile: data.result.sessionFile };
         attachedSessions.set(attachmentKey(data.result.canonicalCwd, data.result.sessionFile), {
           payload: { ...(args as any)?.payload, sessionFile: data.result.sessionFile, workingDirectory: data.result.canonicalCwd },
           sessionId: data.result.sessionId,
@@ -218,14 +229,14 @@ export function initWebIpcClient(): void {
           if ((attached.payload as any)?.sessionFile === file) attachedSessions.delete(key);
         }
       }
-      if (cmd === 'new_session' && creationCwd && data.result?.sessionFile && !data.result?.error && !data.result?.cancelled) {
-        const created = { cwd: data.result.canonicalCwd || creationCwd, sessionFile: data.result.sessionFile };
-        attachedSessions.set(attachmentKey(created.cwd, created.sessionFile), { payload: { workingDirectory: created.cwd, sessionFile: created.sessionFile }, sessionId: data.result.sessionId });
-        if (foreground === creationForeground && creationForeground?.cwd === created.cwd) foreground = created;
-      }
-      if (cmd === 'switch_session' && foreground && data.result?.sessionFile && !data.result?.error && !data.result?.cancelled) {
-        foreground = { ...foreground, sessionFile: data.result.sessionFile };
-        attachedSessions.set(attachmentKey(foreground.cwd, foreground.sessionFile), { payload: { workingDirectory: foreground.cwd, sessionFile: foreground.sessionFile }, sessionId: data.result.sessionId });
+      if (selectsSession && data.result?.sessionFile && !data.result?.error && !data.result?.cancelled) {
+        const cwd = data.result.canonicalCwd || selectionCwd;
+        if (cwd) {
+          const selected = { cwd, sessionFile: data.result.sessionFile };
+          attachedSessions.set(attachmentKey(cwd, selected.sessionFile), { payload: { workingDirectory: cwd, sessionFile: selected.sessionFile }, sessionId: data.result.sessionId });
+          if (foreground === selectionOrigin && selectionRequest === foregroundSelection &&
+            selectionOrigin && isSameProjectPath(selectionOrigin.cwd, cwd)) foreground = selected;
+        }
       }
       return data.result;
     },

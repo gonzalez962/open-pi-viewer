@@ -145,3 +145,82 @@ test('foreground session changes remain pinned for ordinary prompts and reattach
     });
   } finally { Object.assign(globalThis, originals); }
 });
+
+test('S2.1 a late A selection and creation cannot redirect B or reattach A under B', async (t) => {
+  const originals = { window: globalThis.window, EventSource: globalThis.EventSource, fetch: globalThis.fetch };
+  const calls: { cmd: string; args?: { payload?: Record<string, unknown>; __reattach?: boolean } }[] = [];
+  const sources: FakeSource[] = [];
+  class FakeSource {
+    onopen?: () => void;
+    constructor() { sources.push(this); }
+    close() {}
+  }
+  const win = new EventTarget() as EventTarget & {
+    __TAURI_INTERNALS__: { invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> };
+  };
+  function deferred() {
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    return { pending, release };
+  }
+  const switching = deferred();
+  const creating = deferred();
+  const a = { cwd: '/a', sessionFile: '/a/chat.jsonl' };
+  const selectedA = { cwd: a.cwd, sessionFile: '/a/selected.jsonl' };
+  const createdA = { cwd: a.cwd, sessionFile: '/a/created.jsonl' };
+  const b = { cwd: '/b', sessionFile: '/b/chat.jsonl' };
+  const binding = ({ cwd, sessionFile }: typeof a) => ({ canonicalCwd: cwd, sessionFile, sessionId: sessionFile });
+  Object.assign(globalThis, { window: win, EventSource: FakeSource, fetch: async (_url: string, options: RequestInit) => {
+    const call = JSON.parse(String(options.body));
+    calls.push(call);
+    const payload = call.args?.payload;
+    let result: unknown;
+    switch (call.cmd) {
+      case 'connect':
+        result = binding({ cwd: payload.workingDirectory, sessionFile: payload.sessionFile });
+        break;
+      case 'switch_session':
+        await switching.pending;
+        result = { ...binding(selectedA), cancelled: false };
+        break;
+      case 'new_session':
+        await creating.pending;
+        result = { ...binding(createdA), cancelled: false };
+        break;
+      case 'send_prompt':
+        result = { id: payload.id };
+        break;
+      default:
+        throw new Error(`Unexpected IPC: ${call.cmd}`);
+    }
+    return Response.json({ result });
+  } });
+  t.after(() => Object.assign(globalThis, originals));
+  initWebIpcClient();
+  win.dispatchEvent(new Event('pi:web-auth-ready'));
+  const { invoke } = win.__TAURI_INTERNALS__;
+  const open = (project: typeof a) => invoke('connect', { payload: { workingDirectory: project.cwd, sessionFile: project.sessionFile } });
+  await open(a);
+  const selection = invoke('switch_session', { payload: { workingDirectory: a.cwd, sessionPath: selectedA.sessionFile } });
+  await open(b);
+  const creation = invoke('new_session', { payload: { workingDirectory: a.cwd } });
+  creating.release();
+  const creationResult = await creation;
+  switching.release();
+  const selectionResult = await selection;
+  const prompt = await invoke('send_prompt', { payload: { id: 'next-b', message: 'Still B' } });
+  sources[0].onopen?.();
+  await setImmediate();
+  const reattached = calls.filter(call => call.args?.__reattach).map(call => call.args?.payload);
+  assert.deepEqual({
+    selection: selectionResult, creation: creationResult, prompt,
+    promptTarget: calls.find(call => call.cmd === 'send_prompt')?.args?.payload,
+    bReattached: reattached.some(payload =>
+      payload?.workingDirectory === b.cwd && payload?.sessionFile === b.sessionFile && payload?.liveOnly === true),
+    crossedAttachments: reattached.filter(payload =>
+      typeof payload?.sessionFile === 'string' && !payload.sessionFile.startsWith(`${payload.workingDirectory}/`)),
+  }, {
+    selection: { ...binding(selectedA), cancelled: false }, creation: { ...binding(createdA), cancelled: false }, prompt: { id: 'next-b' },
+    promptTarget: { ...b, id: 'next-b', message: 'Still B' }, bReattached: true, crossedAttachments: [],
+  });
+});

@@ -9,7 +9,7 @@ import {
   setActiveModel,
   setActiveThinkingLevel,
 } from './state';
-import { getActiveRpc, piRpc } from './rpc';
+import { getActiveRpc, piRpc, requireLiveTurnTarget, resolveTurnTarget } from './rpc';
 import {
   loadResourceActivationPolicy,
   loadProjectResourceActivation,
@@ -692,6 +692,10 @@ const publicModelFields = new Set([
   'input', 'input_modalities',
 ]);
 
+function publicModel(model: Record<string, unknown>) {
+  return Object.fromEntries(Object.entries(model).filter(([key]) => publicModelFields.has(key)));
+}
+
 export function handleGetAvailableModels() {
   const rpc = getActiveRpc();
   if (!rpc) return getAvailableModelsImpl();
@@ -704,15 +708,22 @@ export function handleGetAvailableModels() {
 
     const models = response.data.models as Record<string, unknown>[];
     return {
-      models: models.map((model) => Object.fromEntries(
-        Object.entries(model).filter(([key]) => publicModelFields.has(key)),
-      )),
+      models: models.map(publicModel),
     };
   });
 }
 
 export async function handleSetModel(args: any = {}) {
   const { provider, modelId } = args;
+  const target = resolveTurnTarget(args);
+  if (target) {
+    const rpc = requireLiveTurnTarget(target.file, target.rpc);
+    const result = await rpc.sendCommand({ type: 'set_model', provider, modelId });
+    if (result.success !== true) throw new Error(result.error || 'Pi rejected the model change');
+    const model = { provider, id: modelId, name: modelId, ...publicModel(result.data?.model ?? result.data ?? {}) };
+    rpc.modelInfo = model;
+    return model;
+  }
   const all = getAvailableModelsImpl();
   const found = all.find((m) => m.provider === provider && m.id === modelId);
   let activeModel: any;
@@ -736,6 +747,14 @@ export function handleGetAvailableThinkingLevels() {
 
 export async function handleSetThinkingLevel(args: any = {}) {
   const level = args.level || 'high';
+  const target = resolveTurnTarget(args);
+  if (target) {
+    const rpc = requireLiveTurnTarget(target.file, target.rpc);
+    const result = await rpc.sendCommand({ type: 'set_thinking_level', level });
+    if (result.success !== true) throw new Error(result.error || 'Pi rejected the thinking level change');
+    if (rpc.modelInfo) rpc.modelInfo = { ...rpc.modelInfo, thinkingLevel: level };
+    return null;
+  }
   setActiveThinkingLevel(level);
   if (piRpc.isAlive()) {
     try {
