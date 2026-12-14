@@ -19,6 +19,12 @@ import {
   type ProjectsRegistry,
 } from '@features/projects/projects';
 
+export interface WebChatSplitLayout {
+  leftProjectId: string;
+  rightProjectId: string;
+  focusedPane: 'left' | 'right';
+}
+
 export interface UseProjectsOptions {
   /** config.workingDirectory, read to seed the initial registry and as pickDirectoryPi's default path. */
   workingDirectory: string;
@@ -29,6 +35,8 @@ export interface UseProjectsOptions {
   applyWorkingDirectory: (workingDirectory: string) => void;
   /** Optional callback to activate project chat state in multi-project state when a project becomes active. */
   onActivateProject?: (projectId: string) => void;
+  /** The web shell owns pane assignments; visible-project selection changes focus without reconnecting. */
+  webChatSplit?: { layout: WebChatSplitLayout; onChange: (layout: WebChatSplitLayout) => void };
 }
 
 interface AddProjectForPathOptions {
@@ -60,11 +68,9 @@ export interface UseProjectsResult {
 }
 
 /**
- * Owns the projects registry and its handlers. Real decision logic (the
- * already-active/isBusy no-op guard on select, and whether removing the active project
- * should switch the working directory) lives in the pure, tested `decideSelectProject`
- * and `decideRemoveProject`; this hook is thin glue between those, storage persistence,
- * and the connection cluster's injected `applyWorkingDirectory`.
+ * Owns project selection and persistence, reusing `decideSelectProject` and
+ * `decideRemoveProject` for registry changes. The optional web split layout
+ * determines whether selection focuses an existing pane or assigns a project to it.
  */
 export function useProjects({
   workingDirectory,
@@ -73,6 +79,7 @@ export function useProjects({
   isBusy,
   applyWorkingDirectory,
   onActivateProject,
+  webChatSplit,
 }: UseProjectsOptions): UseProjectsResult {
   const [projectsRegistry, setProjectsRegistry] = useState<ProjectsRegistry>(
     () => loadProjectsRegistry(undefined, workingDirectory).registry
@@ -80,6 +87,8 @@ export function useProjects({
 
   const projectsRegistryRef = useRef(projectsRegistry);
   projectsRegistryRef.current = projectsRegistry;
+  const splitRef = useRef(webChatSplit);
+  splitRef.current = webChatSplit;
 
   const [projectOrder, setProjectOrder] = useState<string[]>(() => isWebShim() ? loadProjectOrder() : []);
   const projectOrderRef = useRef(projectOrder);
@@ -158,17 +167,33 @@ export function useProjects({
   const handleSelectProject = useCallback(
     (project: ProjectItem, options?: { promote?: boolean }) => {
       const currentRegistry = projectsRegistryRef.current;
-      if (options?.promote !== false && currentRegistry.projects.some(p => p.id === project.id)) rankProject(project, currentRegistry.projects);
-      const decision = decideSelectProject(currentRegistry, project, isBusy);
-      if (decision.action === 'noop') {
-        return;
+      const split = isWebShim() ? splitRef.current : undefined;
+      const registered = currentRegistry.projects.find(p => p.id === project.id);
+      if (split && !registered) return;
+      const target = split && registered ? registered : project;
+      if (options?.promote !== false && registered) rankProject(target, currentRegistry.projects);
+
+      const layout = split?.layout;
+      const visiblePane = layout?.leftProjectId === target.id ? 'left'
+        : layout?.rightProjectId === target.id ? 'right' : undefined;
+      const decision = decideSelectProject(currentRegistry, target, isBusy);
+      if (decision.action === 'apply') {
+        saveProjectsRegistry(decision.registry);
+        projectsRegistryRef.current = decision.registry;
+        setProjectsRegistry(decision.registry);
+        onActivateProject?.(decision.registry.activeProjectId!);
       }
 
-      saveProjectsRegistry(decision.registry);
-      projectsRegistryRef.current = decision.registry;
-      setProjectsRegistry(decision.registry);
-      onActivateProject?.(decision.registry.activeProjectId!);
-      applyWorkingDirectory(decision.path!);
+      if (split && layout && visiblePane !== layout.focusedPane) {
+        const nextLayout: WebChatSplitLayout = visiblePane ? { ...layout, focusedPane: visiblePane }
+          : layout.focusedPane === 'left' ? { ...layout, leftProjectId: target.id }
+            : { ...layout, rightProjectId: target.id };
+        // Keep later selections in the same render batch based on the new assignment.
+        splitRef.current = { ...split, layout: nextLayout };
+        split.onChange(nextLayout);
+      }
+
+      if (!visiblePane && decision.action === 'apply') applyWorkingDirectory(decision.path!);
     },
     [isBusy, applyWorkingDirectory, onActivateProject, rankProject]
   );

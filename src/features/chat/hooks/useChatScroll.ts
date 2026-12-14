@@ -7,6 +7,7 @@ export interface UseChatScrollInput {
   messages: ChatMessage[];
   projectId: string | null;
   sessionId: string | null;
+  conversationEpoch?: number;
   isHydrated: boolean;
   showSettings: boolean;
 }
@@ -19,19 +20,24 @@ export interface UseChatScrollResult {
   pinAndHide: () => void;
   scrollToBottomNextFrame: () => void;
   pinAndJumpToBottom: () => void;
+  captureViewport: () => () => HTMLElement | null;
 }
 
-export function useChatScroll({ messages, projectId, sessionId, isHydrated, showSettings }: UseChatScrollInput): UseChatScrollResult {
+export function useChatScroll({ messages, projectId, sessionId, conversationEpoch, isHydrated, showSettings }: UseChatScrollInput): UseChatScrollResult {
   const chatViewportRef = useRef<HTMLElement>(null);
   const controller = useRef(new ScrollController()).current;
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const context = JSON.stringify([projectId, sessionId, isHydrated, showSettings]);
   const contextRef = useRef(context);
   contextRef.current = context;
+  const epochRef = useRef(conversationEpoch);
+  epochRef.current = conversationEpoch;
   const restoredRef = useRef<string | null>(null);
+  const presentation = useRef<object>({});
 
   // Restore before the streaming effect can act on the previous session's pin state.
   useLayoutEffect(() => {
+    presentation.current = {};
     restoredRef.current = null;
     const el = chatViewportRef.current;
     if (!isHydrated || showSettings || !el) return;
@@ -64,17 +70,22 @@ export function useChatScroll({ messages, projectId, sessionId, isHydrated, show
     setShowScrollBottom(false);
     scrollToBottom(chatViewportRef.current, 'smooth');
   };
+  const captureViewport = () => {
+    const generation = presentation.current;
+    const capturedContext = contextRef.current;
+    const capturedEpoch = epochRef.current;
+    const element = chatViewportRef.current;
+    return () => generation === presentation.current && epochRef.current === capturedEpoch &&
+      contextRef.current === capturedContext && restoredRef.current === capturedContext &&
+      element === chatViewportRef.current && element?.isConnected ? element : null;
+  };
   const pinAndHide = () => {
     controller.pinToBottom();
     setShowScrollBottom(false);
   };
   const scrollToBottomNextFrame = () => {
-    const scheduledContext = contextRef.current;
-    requestAnimationFrame(() => {
-      if (contextRef.current === scheduledContext && restoredRef.current === scheduledContext) {
-        scrollToBottom(chatViewportRef.current, 'auto');
-      }
-    });
+    const getViewport = captureViewport();
+    requestAnimationFrame(() => scrollToBottom(getViewport(), 'auto'));
   };
   const pinAndJumpToBottom = () => {
     pinAndHide();
@@ -88,5 +99,5 @@ export function useChatScroll({ messages, projectId, sessionId, isHydrated, show
     }
   }, [messages, context, controller]);
 
-  return { chatViewportRef, showScrollBottom, handleViewportScroll, handleScrollToBottom, pinAndHide, scrollToBottomNextFrame, pinAndJumpToBottom };
+  return { chatViewportRef, showScrollBottom, handleViewportScroll, handleScrollToBottom, pinAndHide, scrollToBottomNextFrame, pinAndJumpToBottom, captureViewport };
 }
