@@ -108,11 +108,12 @@ export function useSessions({
   };
   rememberSession(sessionFile);
 
-  const beginWebSelection = (web: boolean) => {
+  const beginWebSelection = (web: boolean, supersedes = true) => {
     if (!web) return () => true;
-    const generation = (selections.current.get(ownerKey) ?? 0) + 1;
-    selections.current.set(ownerKey, generation);
-    return () => selections.current.get(ownerKey) === generation;
+    const currentGeneration = () => selections.current.get(ownerKey) ?? 0;
+    const generation = currentGeneration() + (supersedes ? 1 : 0);
+    if (supersedes) selections.current.set(ownerKey, generation);
+    return () => currentGeneration() === generation;
   };
 
   const loadSessions = useCallback(
@@ -298,7 +299,8 @@ export function useSessions({
     if (isBusy || isSwitchingSession) return;
     const web = isWebShim();
     const wasSelected = web && Boolean(sessionFile && isSameProjectPath(session.path, sessionFile));
-    const isCurrent = beginWebSelection(web);
+    // An archive delete can refresh the list without superseding a pending selection.
+    const isCurrent = beginWebSelection(web, wasSelected);
     const originCwd = config.workingDirectory;
 
     try {
