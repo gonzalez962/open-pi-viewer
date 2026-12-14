@@ -679,7 +679,7 @@ export function handleDetectGentleShell() {
   };
 }
 
-function resolveTurnTarget(payload: { cwd?: unknown; sessionFile?: unknown; runtimeId?: unknown }) {
+export function resolveTurnTarget(payload: { cwd?: unknown; sessionFile?: unknown; runtimeId?: unknown }) {
   const { cwd, sessionFile, runtimeId } = payload;
   if (cwd === undefined && sessionFile === undefined && runtimeId === undefined) return null;
   if (typeof sessionFile !== 'string' || !sessionFile.trim() ||
@@ -710,7 +710,7 @@ function readSessionProject(file: string): string | undefined {
   } catch { /* An unreadable session cannot authorize startup. */ }
 }
 
-function requireLiveTurnTarget(file: string, rpc: PiRpcSession | undefined): PiRpcSession {
+export function requireLiveTurnTarget(file: string, rpc: PiRpcSession | undefined): PiRpcSession {
   if (sessionCreations.has(file)) throw new Error('Session is still starting');
   if (!rpc?.isAlive() || !rpc.sessionFile || path.resolve(rpc.sessionFile) !== file) {
     throw new Error('Pi RPC session is not active');
@@ -763,10 +763,9 @@ export async function handleSendExtensionUiResponse(args: any = {}) {
     responseObj.cancelled = true;
   }
 
-  const targetSessionFile = payload.sessionFile || getActiveSessionFile();
-  const rpc = targetSessionFile ? sessionPool.get(path.resolve(targetSessionFile)) : null;
-
-  if (!rpc || !rpc.isAlive() || (payload.cwd && path.resolve(rpc.cwd) !== path.resolve(resolveCrossPlatformCwd(payload.cwd)))) {
+  const target = resolveTurnTarget(payload);
+  const rpc = target ? requireLiveTurnTarget(target.file, target.rpc) : getActiveRpc();
+  if (!rpc) {
     throw new Error('Pi RPC session is not active');
   }
 

@@ -8,6 +8,7 @@ import {
   getModelThinkingLevelsPi,
   getSessionStatsPi,
   setThinkingLevelPi,
+  type WebTurnTarget,
 } from '@infra/bridge';
 import {
   enrichAvailableModelsWithConfig,
@@ -20,6 +21,8 @@ import {
 } from '../providers';
 import { executeModelSelection } from '../lib/modelSelection';
 import { fetchSwitchedSessionStats } from '@core/session-stats';
+import { loadSessionRecord } from '@core/session';
+import { isWebShim } from '@infra/web-oauth-access';
 import type { ModelInfo, ModelThinkingLevelsMap, ThinkingLevel } from '@core/types/models';
 import type { ConnectionState } from '@core/types/connection';
 import type { ChatAction } from '@core/reducer';
@@ -27,6 +30,8 @@ import type { ChatAction } from '@core/reducer';
 export interface UseModelsOptions {
   connectionStatus: ConnectionState;
   sessionId: string | null;
+  sessionFile?: string | null;
+  runtimeId?: string;
   projectId?: string;
   cwd?: string;
   /** Current session model; async hydration reads its latest rendered value. */
@@ -57,6 +62,8 @@ export interface UseModelsResult {
 export function useModels({
   connectionStatus,
   sessionId,
+  sessionFile,
+  runtimeId,
   projectId,
   cwd,
   modelInfo,
@@ -71,12 +78,31 @@ export function useModels({
   const enabledModelsRef = useRef<string[] | undefined>(undefined);
   const modelInfoRef = useRef(modelInfo);
   modelInfoRef.current = modelInfo;
-  const ownerRef = useRef({ connectionStatus, sessionId, projectId, cwd, generation: 0 });
-  const owner = ownerRef.current;
-  if (owner.connectionStatus !== connectionStatus || owner.sessionId !== sessionId || owner.projectId !== projectId || owner.cwd !== cwd) {
-    ownerRef.current = { connectionStatus, sessionId, projectId, cwd, generation: owner.generation + 1 };
+  const web = isWebShim();
+  const ownerKey = web ? projectId ?? cwd : undefined;
+  const owners = useRef(new Map<string | undefined, {
+    connectionStatus: ConnectionState; sessionId: string | null; projectId?: string;
+    cwd?: string; sessionFile?: string | null; runtimeId?: string; generation: number; effortInitialized?: boolean;
+  }>());
+  const previous = owners.current.get(ownerKey);
+  if (!previous || previous.connectionStatus !== connectionStatus || previous.sessionId !== sessionId ||
+    previous.projectId !== projectId || previous.cwd !== cwd || previous.sessionFile !== sessionFile || previous.runtimeId !== runtimeId) {
+    owners.current.set(ownerKey, { connectionStatus, sessionId, projectId, cwd, sessionFile, runtimeId, generation: 0 });
   }
-  useEffect(() => () => { ownerRef.current.generation++; }, []);
+  useEffect(() => {
+    const currentOwners = owners.current;
+    return () => { for (const owner of currentOwners.values()) owner.generation++; };
+  }, []);
+
+  const getRuntimeTarget = useCallback((): WebTurnTarget | undefined => {
+    if (!web) return undefined;
+    // The existing shell persists the confirmed binding before publishing the session.
+    // A pane can supply the binding directly without consulting persistence.
+    const record = cwd && sessionFile === undefined ? loadSessionRecord(cwd).record : null;
+    const file = sessionFile === undefined && record?.sessionId === sessionId ? record?.sessionFile : sessionFile;
+    if (!cwd || !sessionId || !file) throw new Error('No session target for model controls');
+    return { cwd, sessionFile: file, ...(runtimeId ? { runtimeId } : {}) };
+  }, [web, cwd, sessionId, sessionFile, runtimeId]);
 
   const isSessionInitialized =
     connectionStatus === 'connected' &&
@@ -87,48 +113,66 @@ export function useModels({
 
   const handleSelectModel = useCallback(
     async (provider: string, modelId: string) => {
-      const generation = ++ownerRef.current.generation;
-      const currentOwner = { connectionStatus, sessionId, projectId, cwd };
-      const isCurrent = () => {
-        const current = ownerRef.current;
-        return current.generation === generation && currentOwner.connectionStatus === 'connected' &&
-          current.connectionStatus === currentOwner.connectionStatus && current.sessionId === currentOwner.sessionId &&
-          current.projectId === currentOwner.projectId && current.cwd === currentOwner.cwd;
-      };
+      const owner = owners.current.get(ownerKey);
+      if (!owner) return;
+      const generation = ++owner.generation;
+      const isCurrent = () => owners.current.get(ownerKey) === owner && owner.generation === generation;
+      let target: WebTurnTarget | undefined;
+      try {
+        target = getRuntimeTarget();
+      } catch (err) {
+        dispatch({ type: 'MODEL_CHANGE_FAIL', targetProjectId: projectId, payload: { error: String(err) } });
+        throw err;
+      }
       await executeModelSelection({
         provider,
         modelId,
         targetProjectId: projectId,
+        target,
+        isCurrent: web ? isCurrent : undefined,
         availableModels,
         modelThinkingLevels,
-        dispatch,
+        dispatch: web ? (action) => {
+          if (isCurrent()) dispatch(action);
+        } : dispatch,
         onThinkingLevelsFetched: setModelThinkingLevels,
       });
-      if (!sessionId || !isCurrent()) return;
+      if (!sessionId || connectionStatus !== 'connected' || !isCurrent()) return;
       const stats = await fetchSwitchedSessionStats(
-        () => getSessionStatsPi({ workingDirectory: cwd, sessionId }), sessionId
+        () => getSessionStatsPi({ workingDirectory: cwd, sessionId, ...(target ? { sessionFile: target.sessionFile } : {}) }), sessionId
       );
       if (stats && isCurrent()) {
         dispatch({ type: 'SET_SESSION_STATS', targetProjectId: projectId, payload: { stats, expectedSessionId: sessionId } });
       }
     },
-    [availableModels, modelThinkingLevels, projectId, cwd, sessionId, connectionStatus, dispatch]
+    [availableModels, modelThinkingLevels, projectId, cwd, sessionId, connectionStatus, dispatch, web, ownerKey, getRuntimeTarget]
   );
 
   const handleSelectThinkingLevel = useCallback(
     async (level: ThinkingLevel) => {
+      const owner = owners.current.get(ownerKey);
+      const generation = owner?.generation;
+      const isCurrent = () => owners.current.get(ownerKey) === owner && owner?.generation === generation;
       try {
-        await setThinkingLevelPi(level);
+        await setThinkingLevelPi(level, undefined, getRuntimeTarget());
+        if (web && !isCurrent()) return;
+        if (web && owner) owner.effortInitialized = true;
         dispatch({
           type: 'SET_THINKING_LEVEL',
           targetProjectId: projectId,
           payload: { level },
         });
       } catch (err) {
+        if (web) {
+          if (isCurrent()) {
+            dispatch({ type: 'MODEL_CHANGE_FAIL', targetProjectId: projectId, payload: { error: err instanceof Error ? err.message : String(err) } });
+          }
+          throw err;
+        }
         console.warn('Failed to set thinking level:', err);
       }
     },
-    [projectId, dispatch]
+    [projectId, dispatch, web, ownerKey, getRuntimeTarget]
   );
 
   const handleRefreshModels = useCallback(async () => {
@@ -300,7 +344,7 @@ export function useModels({
             targetProjectId: currentProjectId,
             payload: {
               model: currentModel,
-              thinkingLevel: (currentModel.defaultThinkingLevel as ThinkingLevel) ?? null,
+              thinkingLevel: web ? currentModel.thinkingLevel : (currentModel.defaultThinkingLevel as ThinkingLevel) ?? null,
               availableThinkingLevels: levels,
             },
           });
@@ -311,15 +355,23 @@ export function useModels({
           (levels && levels.length > 0 && !(levels.length === 1 && levels[0] === 'off'))
         );
 
-        if (supportsReasoning && currentModel) {
+        const owner = owners.current.get(ownerKey);
+        if (supportsReasoning && currentModel && (!web || (owner && !owner.effortInitialized && owner.generation === 0))) {
           const defaultEffort = resolveModelDefaultThinkingLevel(currentModel, thinkingLevels, levels);
+          const generation = owner?.generation;
+          let applied = !web;
           try {
-            await setThinkingLevelPi(defaultEffort);
+            await setThinkingLevelPi(defaultEffort, undefined, getRuntimeTarget());
+            applied = true;
           } catch (err) {
             console.warn('Failed to set initial thinking level:', err);
           }
           if (!isSubscribed) return;
-          dispatch({
+          if (web) {
+            if (!owner || owners.current.get(ownerKey) !== owner || owner.generation !== generation) applied = false;
+            else if (applied) owner.effortInitialized = true;
+          }
+          if (applied) dispatch({
             type: 'SET_THINKING_LEVEL',
             targetProjectId: currentProjectId,
             payload: { level: defaultEffort },
@@ -341,7 +393,7 @@ export function useModels({
     return () => {
       isSubscribed = false;
     };
-  }, [connectionStatus, sessionId, cwd, projectId]);
+  }, [connectionStatus, sessionId, cwd, projectId, web, ownerKey, getRuntimeTarget]);
 
   return {
     modelThinkingLevels,

@@ -3,6 +3,7 @@ import {
   deleteSessionPi,
   getSessionStatsPi,
   listSessionsPi,
+  loadSessionMessagesPi,
   newSessionPi,
   renameSessionPi,
   switchSessionPi,
@@ -93,6 +94,20 @@ export function useSessions({
   activeProjectIdRef.current = activeProjectId;
   const configWorkingDirRef = useRef(config.workingDirectory);
   configWorkingDirRef.current = config.workingDirectory;
+  const selections = useRef(new Map<string, number>());
+  const sessionOwners = useRef(new Map<string, { file: string | null }>());
+  const ownerKey = activeProjectId ?? config.workingDirectory;
+  const rememberSession = (file: string | null) => {
+    if (sessionOwners.current.get(ownerKey)?.file !== file) sessionOwners.current.set(ownerKey, { file });
+  };
+  rememberSession(sessionFile);
+
+  const beginWebSelection = (web: boolean) => {
+    if (!web) return () => true;
+    const generation = (selections.current.get(ownerKey) ?? 0) + 1;
+    selections.current.set(ownerKey, generation);
+    return () => selections.current.get(ownerKey) === generation;
+  };
 
   const loadSessions = useCallback(
     async (cwd?: string, projectId?: string | null) => {
@@ -135,8 +150,11 @@ export function useSessions({
   }, [isBusy, isConnected, loadSessions]);
 
   const handleSelectSession = async (session: SessionSummary) => {
+    const web = isWebShim();
+    if (web && isResetting) return;
     const decision = decideSelectSession(
-      session,
+      // Web's selected session is the pane's, not the bridge's global list marker.
+      web ? { ...session, isActive: false } : session,
       { isSwitchingSession, sessionId, sessionFile },
       isBusy,
       showSettings
@@ -149,6 +167,7 @@ export function useSessions({
     if (decision.action === 'already-current') {
       dispatch({
         type: 'UPDATE_SESSION_STATUS',
+        ...(web ? { targetProjectId: activeProjectId ?? undefined } : {}),
         payload: { sessionId: session.id, sessionPath: session.path, status: undefined },
       });
       if (decision.closeSettings) {
@@ -158,12 +177,14 @@ export function useSessions({
     }
 
     setShowSettings(false);
-    const targetProjectId = activeProjectIdRef.current ?? undefined;
+    const targetProjectId = (web ? activeProjectId : activeProjectIdRef.current) ?? undefined;
     const targetCwd = config.workingDirectory;
+    const isCurrent = beginWebSelection(web);
 
     try {
       dispatch({ type: 'SWITCH_SESSION_START', targetProjectId, payload: { sessionPath: session.path } });
-      const result = await switchSessionPi(session.path);
+      const result = await switchSessionPi(session.path, web ? { workingDirectory: targetCwd } : undefined);
+      if (!isCurrent()) return;
 
       if (result.cancelled) {
         dispatch({ type: 'SWITCH_SESSION_CANCELLED', targetProjectId });
@@ -179,6 +200,12 @@ export function useSessions({
         return;
       }
 
+      if (web) {
+        if (result.sessionId !== session.id || !isSameProjectPath(result.sessionFile, session.path)) {
+          throw new Error('Selected session does not match the request');
+        }
+        rememberSession(result.sessionFile);
+      }
       const hydrated = hydrateChatMessages(result.messages || []);
       dispatch({
         type: 'SWITCH_SESSION_SUCCESS',
@@ -212,22 +239,26 @@ export function useSessions({
 
       // Synchronize persistence record
       recordSessionSwitched(
-        config.workingDirectory,
+        targetCwd,
         result.sessionId,
         result.sessionFile,
         hydrated.length > 0
       );
 
       // Refresh session list
-      void loadSessions();
-      requestFileTreeRefresh();
+      if (web) void loadSessions(targetCwd, targetProjectId ?? null);
+      else void loadSessions();
+      if (!web || (activeProjectIdRef.current === targetProjectId && configWorkingDirRef.current === targetCwd)) {
+        requestFileTreeRefresh();
+      }
 
       // SWITCH_SESSION_SUCCESS clears sessionStats; re-fetch them for the switched session.
-      const stats = await fetchSwitchedSessionStats(() => getSessionStatsPi({ workingDirectory: config.workingDirectory, sessionId: result.sessionId, sessionFile: result.sessionFile }), result.sessionId);
-      if (stats) {
+      const stats = await fetchSwitchedSessionStats(() => getSessionStatsPi({ workingDirectory: targetCwd, sessionId: result.sessionId, sessionFile: result.sessionFile }), result.sessionId);
+      if (stats && isCurrent()) {
         dispatch({ type: 'SET_SESSION_STATS', targetProjectId, payload: { stats, expectedSessionId: result.sessionId } });
       }
     } catch (err: unknown) {
+      if (!isCurrent()) return;
       const msg = err instanceof Error ? err.message : String(err);
       dispatch({
         type: 'SWITCH_SESSION_ERROR',
@@ -300,16 +331,19 @@ export function useSessions({
 
   // Reset conversation context atomically in Pi RPC and UI.
   const handleNewConversation = async () => {
-    if (!canStartNewConversation(isBusy, isConnecting, isResetting)) return;
+    if (!canStartNewConversation(isBusy, isConnecting, isResetting) || (isWebShim() && isSwitchingSession)) return;
     if (showSettings) setShowSettings(false);
     pinAndHide();
 
     if (isConnected) {
-      const originProjectId = activeProjectIdRef.current ?? undefined;
-      const originCwd = configWorkingDirRef.current;
+      const web = isWebShim();
+      const originProjectId = (web ? activeProjectId : activeProjectIdRef.current) ?? undefined;
+      const originCwd = web ? config.workingDirectory : configWorkingDirRef.current;
+      const isCurrent = beginWebSelection(web);
       dispatch({ type: 'NEW_CONVERSATION_START', targetProjectId: originProjectId });
       try {
         const res = await newSessionPi(originCwd);
+        if (!isCurrent()) return;
         const outcome = decideNewConversationOutcome(res);
 
         if (outcome.kind === 'cancelled') {
@@ -323,6 +357,7 @@ export function useSessions({
           });
         } else {
           if (outcome.shouldSaveRecord && outcome.sessionId && outcome.sessionFile) {
+            if (web) rememberSession(outcome.sessionFile);
             saveSessionRecord({
               sessionId: outcome.sessionId,
               sessionFile: outcome.sessionFile,
@@ -343,6 +378,7 @@ export function useSessions({
           }
         }
       } catch (err: unknown) {
+        if (!isCurrent()) return;
         const msg = err instanceof Error ? err.message : String(err);
         // Fail closed: initial RPC failed or timed out; mutation status is uncertain
         dispatch({
@@ -365,28 +401,42 @@ export function useSessions({
   // Load all earlier messages when the session was windowed
   const handleLoadOlderMessages = async () => {
     if (!sessionFile) return;
-    dispatch({ type: 'LOAD_OLDER_MESSAGES_START' });
+    const web = isWebShim();
+    if (web && (isSwitchingSession || isResetting)) return;
+    const target = web ? { targetProjectId: activeProjectId ?? undefined } : {};
+    const owner = sessionOwners.current.get(ownerKey);
+    if (web && owner?.file !== sessionFile) return;
+    const isCurrent = () => !web || sessionOwners.current.get(ownerKey) === owner;
+    dispatch({ type: 'LOAD_OLDER_MESSAGES_START', ...target });
     try {
-      const result = await switchSessionPi(sessionFile, { loadAll: true });
+      const result = await loadSessionMessagesPi(sessionFile, { loadAll: true, workingDirectory: config.workingDirectory });
+      if (!isCurrent()) return;
       if (result.error) {
         dispatch({
           type: 'LOAD_OLDER_MESSAGES_ERROR',
+          ...target,
           payload: { error: result.error },
         });
         return;
       }
+      if (web && (result.sessionId !== sessionId || !result.sessionFile || !isSameProjectPath(result.sessionFile, sessionFile))) {
+        throw new Error('History does not match the requested session');
+      }
       const hydrated = hydrateChatMessages(result.messages || []);
       dispatch({
         type: 'LOAD_OLDER_MESSAGES_SUCCESS',
+        ...target,
         payload: {
           messages: hydrated,
           hasMore: false,
         },
       });
     } catch (err: unknown) {
+      if (!isCurrent()) return;
       const msg = err instanceof Error ? err.message : String(err);
       dispatch({
         type: 'LOAD_OLDER_MESSAGES_ERROR',
+        ...target,
         payload: { error: msg },
       });
     }

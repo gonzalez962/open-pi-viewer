@@ -15,7 +15,8 @@ import {
   setActiveSessionId,
   getActiveModel,
 } from './state';
-import { piRpc, getOrCreatePiRpc, sessionPool } from './rpc';
+import { piRpc, getOrCreatePiRpc, resolveTurnTarget, sessionPool } from './rpc';
+import { normalizeProjectCwd } from './resource-activation';
 
 export { isSessionPathAllowed } from './paths';
 
@@ -523,9 +524,15 @@ export function handleListSessions(args: any = {}) {
 }
 
 export async function handleSwitchSession(args: any = {}) {
-  const sessionPath = args.payload?.sessionPath || args.sessionPath;
-  const loadAll = Boolean(args.payload?.loadAll ?? args.loadAll);
-  const limit = args.payload?.limit ?? args.limit ?? (loadAll ? undefined : 60);
+  const payload = args.payload ?? {};
+  const readOnly = payload.readOnly === true;
+  const requestedPath = payload.sessionPath || args.sessionPath;
+  const target = readOnly || payload.workingDirectory !== undefined
+    ? resolveTurnTarget({ cwd: payload.workingDirectory, sessionFile: requestedPath })
+    : null;
+  const sessionPath = target?.file ?? requestedPath;
+  const loadAll = Boolean(payload.loadAll ?? args.loadAll);
+  const limit = payload.limit ?? args.limit ?? (loadAll ? undefined : 60);
 
   if (!sessionPath || !fs.existsSync(sessionPath)) {
     return {
@@ -546,14 +553,22 @@ export async function handleSwitchSession(args: any = {}) {
     };
   }
 
-  setActiveSessionFile(sessionPath);
-  setActiveSessionId(parsed.id);
+  const activeCwd = getActiveCwd();
+  const targetCwd = target?.cwd ?? activeCwd;
+  if (!readOnly && (!target || normalizeProjectCwd(targetCwd) === normalizeProjectCwd(activeCwd))) {
+    setActiveSessionFile(sessionPath);
+    setActiveSessionId(parsed.id);
+  }
 
-  const targetCwd = getActiveCwd();
-  const live = sessionPool.get(path.resolve(sessionPath));
-  const snapshot = live?.isAlive() ? await live.snapshot() : null;
-  // Warm target session process in pool without killing or aborting other sessions!
-  void getOrCreatePiRpc(targetCwd, sessionPath).catch(() => {});
+  const candidate = readOnly ? undefined : sessionPool.get(path.resolve(sessionPath));
+  const live = candidate?.isAlive() && (!target || (candidate.sessionId === parsed.id &&
+    candidate.sessionFile && path.resolve(candidate.sessionFile) === target.file &&
+    normalizeProjectCwd(candidate.cwd) === normalizeProjectCwd(targetCwd))) ? candidate : undefined;
+  const snapshot = live ? await live.snapshot() : null;
+  if (!readOnly) {
+    // Warm only the selected session, never during a history read.
+    void getOrCreatePiRpc(targetCwd, sessionPath).catch(() => {});
+  }
 
   const totalCount = snapshot?.messages ? snapshot.messages.filter(isConversationMessage).length : parsed.messageCount;
   const allMsgs = snapshot?.messages ?? parsed.messages ?? [];
@@ -573,9 +588,10 @@ export async function handleSwitchSession(args: any = {}) {
     status: getSessionStatus(sessionPath),
     activity: snapshot?.activity,
     activeJobs: snapshot?.activeJobs,
-    canonicalCwd: targetCwd,
+    ...(!readOnly || target?.cwd ? { canonicalCwd: targetCwd } : {}),
+    ...(snapshot && live?.isAlive() ? { runtimeId: live.runtimeId } : {}),
     gentleMode: live && live.sessionId === parsed.id && live.sessionFile &&
-      path.resolve(live.sessionFile) === path.resolve(parsed.path) && path.resolve(live.cwd) === path.resolve(targetCwd)
+      path.resolve(live.sessionFile) === path.resolve(parsed.path) && normalizeProjectCwd(live.cwd) === normalizeProjectCwd(targetCwd)
       ? snapshot?.gentleMode ?? null : null,
     pendingExtensionPrompts: snapshot?.pendingExtensionPrompts,
     error: null,
@@ -618,7 +634,7 @@ export function handleNewSession(args: any = {}) {
   };
   fs.writeFileSync(filePath, JSON.stringify(header) + '\n', 'utf8');
 
-  if (path.resolve(activeCwd) === path.resolve(getActiveCwd())) {
+  if (normalizeProjectCwd(activeCwd) === normalizeProjectCwd(getActiveCwd())) {
     piRpc.sessionId = id;
     piRpc.sessionFile = filePath;
   }

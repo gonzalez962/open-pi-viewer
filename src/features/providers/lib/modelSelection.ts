@@ -5,6 +5,7 @@ import {
   setModelPi,
   getAvailableThinkingLevelsPi,
   setThinkingLevelPi,
+  type WebTurnTarget,
 } from '@infra/bridge';
 import { resolveModelSelectionOutcome } from '../providers';
 
@@ -12,6 +13,8 @@ export interface ExecuteModelSelectionParams {
   provider: string;
   modelId: string;
   targetProjectId?: string;
+  target?: WebTurnTarget;
+  isCurrent?: () => boolean;
   availableModels: ModelInfo[];
   modelThinkingLevels?: ModelThinkingLevelsMap;
   dispatch: React.Dispatch<ChatAction & { targetProjectId?: string }>;
@@ -34,13 +37,15 @@ export async function executeModelSelection(
     provider,
     modelId,
     targetProjectId,
+    target,
+    isCurrent,
     availableModels,
     modelThinkingLevels = {},
     dispatch,
-    setModelFn = setModelPi,
+    setModelFn = (provider, modelId) => setModelPi(provider, modelId, undefined, target),
     getAvailableThinkingLevelsFn = getAvailableThinkingLevelsPi,
     getModelThinkingLevelsFn = getModelThinkingLevelsPi,
-    setThinkingLevelFn = setThinkingLevelPi,
+    setThinkingLevelFn = (level) => setThinkingLevelPi(level, undefined, target),
     onThinkingLevelsFetched,
   } = params;
 
@@ -49,6 +54,7 @@ export async function executeModelSelection(
 
     const thinkingLevels = await getModelThinkingLevelsFn().catch(() => modelThinkingLevels);
     onThinkingLevelsFetched?.(thinkingLevels);
+    if (isCurrent && !isCurrent()) throw new Error('Model selection is no longer current');
 
     const updatedModel = await setModelFn(provider, modelId);
     const levels = await getAvailableThinkingLevelsFn();
@@ -70,21 +76,30 @@ export async function executeModelSelection(
       thinkingLevels
     );
 
+    if (isCurrent && !isCurrent()) throw new Error('Model selection is no longer current');
     if (outcome.supportsReasoning) {
+      let thinkingLevel: ThinkingLevel | undefined;
+      let effortFailure: unknown;
       try {
         await setThinkingLevelFn(outcome.defaultThinkingLevel);
+        thinkingLevel = outcome.defaultThinkingLevel;
       } catch (err) {
-        console.warn('Failed to set thinking level for selected model:', err);
+        if (target) effortFailure = err;
+        else {
+          console.warn('Failed to set thinking level for selected model:', err);
+          thinkingLevel = outcome.defaultThinkingLevel;
+        }
       }
       dispatch({
         type: 'MODEL_CHANGE_SUCCESS',
         targetProjectId,
         payload: {
           model: outcome.fullModel,
-          thinkingLevel: outcome.defaultThinkingLevel,
+          thinkingLevel,
           availableThinkingLevels: levels,
         },
       });
+      if (effortFailure !== undefined) throw effortFailure;
     } else {
       dispatch({
         type: 'MODEL_CHANGE_SUCCESS',
