@@ -16,7 +16,9 @@ import { worktreeCache } from '@features/projects/worktree-cache';
 import type { ThinkingLevel } from '@core/types/models';
 import { mapProvidersToArray, resolveModelDefaultThinkingLevel } from '@features/providers/providers';
 import { isConfigReady, validateConnectConfig } from '@features/settings/config';
-import { canRetryConnection, shouldShowHeaderStatus } from '@features/settings/connection';
+import { canRetryConnection, shouldShowHeaderStatus, StartupManager } from '@features/settings/connection';
+import { ChatTranscript, WebChatPane } from './WebChatPane';
+import { openWebChatLayout, projectIdInSlot, resolveWebChatLayout, WEB_CHAT_SLOTS } from './web-chat-layout';
 import {
   formatLocalizedDiagnostic,
   formatLocalizedStatus,
@@ -27,18 +29,8 @@ import {
   computeWorkAnimationStyles,
   type AppearancePreferences,
 } from '@infra/preferences';
-import { ThinkingCard, ToolCard, ActivityBlocksScrollContainer } from '@features/chat/ActivityBlocks';
-import type { ReportedAssistantModel, ThinkingBlock, ToolCallBlock } from '@core/types/messages';
-import { MessageSpeechButton } from '@features/chat/components/MessageSpeechButton';
 import { PromptMicButton } from '@features/chat/components/PromptMicButton';
-import { MessageImageThumbnails } from '@features/chat/components/MessageImageThumbnails';
 import { PendingAttachments } from '@features/chat/components/PendingAttachments';
-import { UserMessageContent } from '@features/chat/components/UserMessageContent';
-import {
-  MarkdownContent,
-  shouldRenderAsMarkdown,
-} from '@features/chat/MarkdownContent';
-import { groupMessagesByDay } from '@features/chat/message-days';
 import { restoreTurnDurations, saveTurnDurations, turnOwner } from '@features/chat/turn-duration';
 import { PromptControls } from '@features/chat/PromptControls';
 import { TodoPanel } from '@features/chat/TodoPanel';
@@ -46,7 +38,6 @@ import { SubagentActivityModal } from '@features/chat/SubagentActivityModal';
 import { SubagentActivityEntry, createSubagentActivityController } from '@features/chat/subagent-activity-modal';
 import { parseTodo, todoFromHistory } from '@core/todo';
 import {
-  isMessageEmpty,
   calculateContextMetrics,
   buildInsertCodeDraft,
 } from '@core/prompt-controls-utils';
@@ -54,6 +45,7 @@ import {
   multiProjectChatReducer,
   createInitialMultiProjectState,
   getActiveProjectState,
+  INITIAL_STATE,
 } from '@core/reducer';
 import { getSubagentDetails } from '@core/agent-activity';
 import { convertRpcMessageToChatMessage, hydrateChatMessages } from '@core/session';
@@ -61,7 +53,6 @@ import { SessionSidebar } from '@features/sessions/SessionSidebar';
 import { FileTree } from '@features/workspace/FileTree';
 import {
   applyProfileRuntime,
-  qualifyProfileModelId,
   resolveProfileModel,
   PROFILE_ACTIVATED_EVENT,
   PROFILE_CLEARED_EVENT,
@@ -153,9 +144,9 @@ import { WebPushInvitation } from '@features/settings/components/WebPushInvitati
 import '@features/settings/components/web-push-invitation.css';
 import { isWebShim } from '@infra/web-oauth-access';
 import { DEFAULT_NOTIFICATION_PREFERENCES } from '@core/notifications';
-import { useConnection } from '@features/settings/hooks/useConnection';
+import { useConnection, type UseConnectionOptions } from '@features/settings/hooks/useConnection';
 import { computeWallpaperStyles } from '@features/settings/wallpaper';
-import { useProjects } from '@features/projects/hooks/useProjects';
+import { useProjects, type WebChatSplitLayout } from '@features/projects/hooks/useProjects';
 import {
   findProjectByCwd,
   isSameProjectPath,
@@ -167,7 +158,7 @@ import {
   wasProjectPathRemoved,
 } from '@features/projects/projects';
 import { useSessions } from '@features/sessions/hooks/useSessions';
-import { usePromptState } from '@features/chat/hooks/usePromptState';
+import { usePromptDrafts, usePromptState } from '@features/chat/hooks/usePromptState';
 import { useConversationExport } from '@features/chat/hooks/useConversationExport';
 import { ExportToast } from '@features/chat/components/ExportToast';
 import { resolveExportTitle } from '@features/chat/conversation-export';
@@ -202,16 +193,6 @@ function isProjectVisibleForRanking(path: string): boolean {
   return worktreeCache.classify(path).kind !== 'missing';
 }
 
-function formatReportedModels(models: readonly ReportedAssistantModel[]): string {
-  const labels = models.map(({ provider, model }) => qualifyProfileModelId(provider, model));
-  const counts = new Map<string, number>();
-  for (const label of labels) counts.set(label, (counts.get(label) ?? 0) + 1);
-  // Quote the original components only when the ordinary slash label is ambiguous.
-  return models.map(({ provider, model }, index) => counts.get(labels[index]) === 1
-    ? labels[index]
-    : `${JSON.stringify(provider)}/${JSON.stringify(model)}`).join(', ');
-}
-
 export const App: React.FC = () => {
   const [multiProjectState, multiDispatch] = useReducer(
     multiProjectChatReducer,
@@ -220,6 +201,18 @@ export const App: React.FC = () => {
   );
   const state = getActiveProjectState(multiProjectState);
   const dispatch = multiDispatch;
+  const [splitLayout, setSplitLayout] = useState<WebChatSplitLayout | null>(null);
+  const [webSidebarOpen, setWebSidebarOpen] = useState(true);
+  const draftsState = usePromptDrafts();
+  const paneStartups = useRef(new Map<string, StartupManager>());
+  const paneStartupOptions = useRef<UseConnectionOptions | null>(null);
+  useEffect(() => {
+    const startups = paneStartups.current;
+    return () => {
+      startups.forEach(manager => manager.cancel());
+      startups.clear();
+    };
+  }, []);
 
   // Moved up from its original position (still right after useChatScroll in behavior
   // terms - these are plain derived consts, not hooks, so relocating them earlier has no
@@ -283,7 +276,7 @@ export const App: React.FC = () => {
     retryConnection,
     applyConfig,
     applyWorkingDirectory,
-  } = useConnection({
+  } = useConnection(paneStartupOptions.current = {
     onConnectStart: (cfg: ConnectConfig) => {
       const matched = cfg.workingDirectory
         ? findProjectByCwd(projectsRegistryRef.current.projects, cfg.workingDirectory)
@@ -404,19 +397,6 @@ export const App: React.FC = () => {
     },
   });
 
-  const {
-    viewingFile,
-    openFile,
-    closeFile,
-    fileTreeRefreshTrigger,
-    requestFileTreeRefresh,
-    gitChangesCount,
-    handleGitStatusChange,
-  } = useWorkspaceView({
-    workingDirectory: config.workingDirectory,
-    refreshInterval: config.fileTreeRefreshInterval,
-  });
-
   // settingsDraft's initial value depends on `config`, now sourced from useConnection above.
   const [settingsDraft, setSettingsDraft] = useState<ConnectConfig>(config);
 
@@ -490,6 +470,24 @@ export const App: React.FC = () => {
     [dispatch]
   );
 
+  // Per-project attempts use the same resume/persistence logic as the legacy shell.
+  // Focusing an already visible slot never invokes an attempt.
+  const getPaneStartup = useCallback((projectId: string) => {
+    let manager = paneStartups.current.get(projectId);
+    if (!manager) {
+      manager = new StartupManager();
+      paneStartups.current.set(projectId, manager);
+    }
+    const callbacks = paneStartupOptions.current;
+    if (callbacks) manager.updateOptions({ onStart: callbacks.onConnectStart, onSuccess: callbacks.onConnectSuccess, onError: callbacks.onConnectError });
+    return manager;
+  }, []);
+  const ensurePaneProject = useCallback((project: ProjectItem) => {
+    const state = multiProjectStateRef.current.projects[project.id];
+    if (state?.connectionStatus === 'connecting' || state?.connectionStatus === 'connected' && state.isHydrated) return;
+    if (isConfigReady(config)) void getPaneStartup(project.id).start({ ...config, workingDirectory: project.path });
+  }, [config, getPaneStartup]);
+
   const {
     projectsRegistry,
     projectOrder,
@@ -506,7 +504,25 @@ export const App: React.FC = () => {
     isBusy,
     applyWorkingDirectory,
     onActivateProject: handleActivateProject,
+    webChatSplit: splitLayout ? { layout: splitLayout, onChange: setSplitLayout, onAssign: ensurePaneProject } : undefined,
   });
+
+  const layout = resolveWebChatLayout(splitLayout, projectsRegistry.activeProjectId, projectsRegistry.projects);
+  const chatCwd = isWebShim() ? projectsRegistry.projects.find(project => project.id === projectsRegistry.activeProjectId)?.path ?? config.workingDirectory : config.workingDirectory;
+  const contextConfig = useMemo(() => chatCwd === config.workingDirectory ? config : { ...config, workingDirectory: chatCwd }, [config, chatCwd]);
+  const { viewingFile, openFile, closeFile, fileTreeRefreshTrigger, requestFileTreeRefresh, gitChangesCount, handleGitStatusChange } = useWorkspaceView({
+    workingDirectory: chatCwd, refreshInterval: config.fileTreeRefreshInterval,
+  });
+  const fileOwnerCwd = useRef(chatCwd);
+  useEffect(() => {
+    if (fileOwnerCwd.current !== chatCwd) {
+      closeFile();
+      fileOwnerCwd.current = chatCwd;
+    }
+  }, [chatCwd, closeFile]);
+  useEffect(() => {
+    if (splitLayout && !layout) setSplitLayout(null);
+  }, [splitLayout, layout]);
 
   const webPush = useWebPush({
     preferences: preferences.notifications ?? DEFAULT_NOTIFICATION_PREFERENCES,
@@ -767,6 +783,7 @@ export const App: React.FC = () => {
   const messagesWithDurations = useMemo(() => restoreTurnDurations(durationOwner, state.messages), [durationOwner, state.messages]);
   useEffect(() => { saveTurnDurations(durationOwner, state.messages); }, [durationOwner, state.messages]);
   const {
+    router: extensionDialogs,
     activeDialog,
     pendingCount: dialogPendingCount,
     pendingForProject,
@@ -902,7 +919,8 @@ export const App: React.FC = () => {
   const requestRetry = (): ReloadRequest => {
     if (isConnecting || state.isResetting) return { status: 'busy' };
     dispatch({ type: 'CLEAR_ERROR' });
-    return { status: 'started', result: retryConnection(config) };
+    const projectId = projectsRegistry.activeProjectId;
+    return { status: 'started', result: layout && projectId ? getPaneStartup(projectId).retry(contextConfig) : retryConnection(contextConfig) };
   };
 
   const handleRetry = () => {
@@ -923,7 +941,7 @@ export const App: React.FC = () => {
   } = useSessions({
       activeProjectId: projectsRegistry.activeProjectId,
       connectionStatus: state.connectionStatus,
-      config,
+      config: contextConfig,
       isBusy,
       isConnected,
       isConnecting,
@@ -931,6 +949,7 @@ export const App: React.FC = () => {
       isSwitchingSession: state.isSwitchingSession,
       sessionId: state.sessionId,
       sessionFile: state.sessionFile,
+      runtimeId: state.runtimeId,
       showSettings,
       setShowSettings,
       dispatch,
@@ -939,7 +958,9 @@ export const App: React.FC = () => {
       restoreExtensionPrompts,
       pinAndHide,
       scrollToBottomNextFrame,
-      startConnection,
+      startConnection: layout && projectsRegistry.activeProjectId ? async (target, options) => {
+        await getPaneStartup(projectsRegistry.activeProjectId!).start(target, options);
+      } : startConnection,
     });
 
   const handleLoadOlderMessages = useCallback(async () => {
@@ -987,6 +1008,8 @@ export const App: React.FC = () => {
     handleAbort,
     handleKeyDown,
   } = usePromptState({
+    draftsState,
+    globalShortcuts: !layout,
     projectId: projectsRegistry.activeProjectId,
     sessionId: state.sessionId,
     turnTarget: isWebShim() && state.sessionFile && (activeDialogCwd || config.workingDirectory)
@@ -1024,7 +1047,7 @@ export const App: React.FC = () => {
   // the draft to "/<name> "; whether that command then runs client-side or is forwarded to
   // Pi as-is is decided by the dispatcher wired into handleSend.
   const commandPalette = useCommandPalette({
-    prompt,
+    prompt: layout ? '' : prompt,
     setPrompt,
     commands: visibleCommandCatalog,
   });
@@ -1034,8 +1057,8 @@ export const App: React.FC = () => {
   // no TTS synthesis is dispatched, saving Wyoming voice processing.
   useAutoSpeech({
     messages: state.messages,
-    agentActivity: state.agentActivity,
-    sessionId: state.sessionId,
+    agentActivity: layout ? 'idle' : state.agentActivity,
+    sessionId: layout ? null : state.sessionId,
     preferences: preferences.speech,
   });
 
@@ -1112,10 +1135,10 @@ export const App: React.FC = () => {
     handleRefreshModels,
     isSessionInitialized,
   } = useModels({
-    connectionStatus: state.connectionStatus,
+    connectionStatus: layout ? 'disconnected' : state.connectionStatus,
     sessionId: state.sessionId,
     projectId: projectsRegistry.activeProjectId ?? undefined,
-    cwd: activeDialogCwd || config.workingDirectory,
+    cwd: chatCwd,
     sessionFile: state.sessionFile,
     runtimeId: state.runtimeId,
     modelInfo: state.modelInfo,
@@ -1157,24 +1180,24 @@ export const App: React.FC = () => {
   const globalMcp = useMcpServers();
 
   // Project MCP servers with global defaults & project overrides for the chat prompt bar
-  const projectMcp = useMcpServers({ cwd: config.workingDirectory });
+  const projectMcp = useMcpServers({ cwd: chatCwd });
 
   // Global Pi resources managed exclusively in Settings (~/.pi/agent/settings.json)
   const globalPiResources = usePiResources();
 
   // Project Pi resources with global defaults & project overrides for the chat prompt bar
-  const projectPiResources = usePiResources({ cwd: config.workingDirectory });
+  const projectPiResources = usePiResources({ cwd: chatCwd });
 
   // Profiles hook for project-scoped profile selector & global settings
   const profilesHook = useProfiles({
-    cwd: config.workingDirectory,
+    cwd: chatCwd,
     availableModels: state.availableModels,
   });
 
   const profileRuntime = useProfileRuntime({
-    cwd: config.workingDirectory,
+    cwd: chatCwd,
     sessionId: state.sessionId,
-    isConnected,
+    isConnected: isConnected && !layout,
     isBusy,
     isSessionInitialized,
     isProfilesLoaded: profilesHook.isProfilesLoaded,
@@ -1187,8 +1210,8 @@ export const App: React.FC = () => {
 
   const effectiveModelInfo = useMemo(() => {
     if (state.modelInfo) return state.modelInfo;
-    if (config.workingDirectory && state.sessionId) {
-      const snap = loadSessionProfileSnapshot(config.workingDirectory, state.sessionId).snapshot;
+    if (chatCwd && state.sessionId) {
+      const snap = loadSessionProfileSnapshot(chatCwd, state.sessionId).snapshot;
       if (snap?.modelId) {
         return {
           id: snap.modelId,
@@ -1198,41 +1221,28 @@ export const App: React.FC = () => {
       }
     }
     return null;
-  }, [state.modelInfo, config.workingDirectory, state.sessionId]);
+  }, [state.modelInfo, chatCwd, state.sessionId]);
 
-  const handleManualSelectModel = useCallback(
-    async (provider: string, modelId: string) => {
+  const applyManualSetting = async (apply: () => Promise<void>, patch: Parameters<typeof updateSessionProfileSnapshotManualSelection>[2]) => {
+    const web = isWebShim();
+    const { sessionId, conversationEpoch, runtimeId } = state;
+    const projectId = projectsRegistry.activeProjectId;
+    const persist = () => {
       profileRuntime.recordManualSelection();
-      if (config.workingDirectory && state.sessionId) {
-        updateSessionProfileSnapshotManualSelection(
-          config.workingDirectory,
-          state.sessionId,
-          { provider, modelId }
-        );
-      }
-      try {
-        await handleSelectModel(provider, modelId);
-      } catch (err) {
-        console.warn('Manual model selection failed:', err);
-      }
-    },
-    [profileRuntime, handleSelectModel, config.workingDirectory, state.sessionId]
-  );
-
-  const handleManualSelectThinkingLevel = useCallback(
-    async (level: ThinkingLevel) => {
-      profileRuntime.recordManualSelection();
-      if (config.workingDirectory && state.sessionId) {
-        updateSessionProfileSnapshotManualSelection(
-          config.workingDirectory,
-          state.sessionId,
-          { reasoningEffort: level }
-        );
-      }
-      await handleSelectThinkingLevel(level);
-    },
-    [profileRuntime, handleSelectThinkingLevel, config.workingDirectory, state.sessionId]
-  );
+      if (chatCwd && sessionId) updateSessionProfileSnapshotManualSelection(chatCwd, sessionId, patch);
+    };
+    if (!web) persist();
+    try {
+      await apply();
+      if (web && projectId && isConversationCurrent(projectId, sessionId, conversationEpoch ?? 0, runtimeId)) persist();
+    } catch (err) {
+      console.warn('Manual runtime setting rejected:', err);
+    }
+  };
+  const handleManualSelectModel = (provider: string, modelId: string) =>
+    applyManualSetting(() => handleSelectModel(provider, modelId), { provider, modelId });
+  const handleManualSelectThinkingLevel = (level: ThinkingLevel) =>
+    applyManualSetting(() => handleSelectThinkingLevel(level), { reasoningEffort: level });
 
   // Engram project detection for current working directory
   const {
@@ -1259,7 +1269,7 @@ export const App: React.FC = () => {
   // PromptControls and Settings ProfilesView and live-apply default_model and
   // default_effort to the connected session without restart.
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    if (typeof window === 'undefined' || layout) return;
 
     const onProfileActivated = async (e: Event) => {
       const customEvent = e as CustomEvent<ProfileActivationEventDetail>;
@@ -1336,6 +1346,7 @@ export const App: React.FC = () => {
   }, [
     isConnected,
     isBusy,
+    layout,
     config.workingDirectory,
     state.availableModels,
     handleSelectModel,
@@ -1553,6 +1564,7 @@ export const App: React.FC = () => {
     const validConfig = validation.config;
 
     if (validConfig.workingDirectory !== config.workingDirectory) {
+      setSplitLayout(null);
       addProjectForPath(validConfig.workingDirectory, { promote: true });
     }
 
@@ -1589,6 +1601,25 @@ export const App: React.FC = () => {
     closeWorktrees();
   }, [handleAddProject, closeWorktrees]);
   const activeProjectName = activeProject ? getProjectDisplayName(activeProject) : undefined;
+  const eligibleSplitProjects = projectsRegistry.projects.filter(project => classify(project.path).kind !== 'missing');
+  const canOpenSplit = Boolean(activeProject && openWebChatLayout(activeProject, eligibleSplitProjects));
+  const focusPane = (project: ProjectItem) => {
+    if (projectsRegistry.activeProjectId !== project.id) handleSelectProject(project, { promote: false });
+  };
+  const toggleSplit = () => {
+    if (layout) { setSplitLayout(null); return; }
+    if (!activeProject) return;
+    const next = openWebChatLayout(activeProject, eligibleSplitProjects);
+    if (!next) return;
+    setSplitLayout(next);
+    const secondary = eligibleSplitProjects.find(project => project.id === next.rightProjectId);
+    if (secondary) ensurePaneProject(secondary);
+  };
+  const sidebarOpen = isWebShim() ? webSidebarOpen : state.isSidebarOpen;
+  const toggleSidebar = () => {
+    if (isWebShim()) setWebSidebarOpen(open => !open);
+    else dispatch({ type: 'TOGGLE_SIDEBAR' });
+  };
   const kanbanCwd = activeProject?.path ?? config.workingDirectory;
 
   const terminal = useTerminal({
@@ -1651,10 +1682,10 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="btn-sidebar-toggle"
-            onClick={() => dispatch({ type: 'TOGGLE_SIDEBAR' })}
+            onClick={toggleSidebar}
             title={t('sidebar.toggle')}
             aria-label={t('sidebar.toggle')}
-            aria-expanded={state.isSidebarOpen}
+            aria-expanded={sidebarOpen}
           >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
@@ -1786,7 +1817,7 @@ export const App: React.FC = () => {
       </header>
 
       {/* Workspace Layout: Navigation Drawer + Main Content */}
-      <div className="app-workspace">
+      <div className={`app-workspace${layout ? ' has-web-chat-split' : ''}`}>
         <MobileNavigation
           isOpen={isMobileNavOpen}
           onClose={handleCloseMobileNav}
@@ -1819,9 +1850,9 @@ export const App: React.FC = () => {
             footerControl={webLogoutControl}
           />
 
-          {(state.isSidebarOpen || isMobileNavOpen) && (
+          {(sidebarOpen || isMobileNavOpen) && (
             <SessionSidebar
-              projectIdentity={JSON.stringify([projectsRegistry.activeProjectId, normalizeWorkspaceKey(config.workingDirectory || '')])}
+              projectIdentity={JSON.stringify([projectsRegistry.activeProjectId, normalizeWorkspaceKey(chatCwd || '')])}
               projectName={activeProjectName}
               isSecondaryWorktree={Boolean(activeProject && isSecondary(activeProject.path))}
               onOpenWorktrees={() => setWorktreesOpen(true)}
@@ -1831,6 +1862,7 @@ export const App: React.FC = () => {
               error={state.sessionsError}
               activeSessionId={state.sessionId}
               activeSessionFile={state.sessionFile}
+              contextualSelection={Boolean(layout)}
               onSelectSession={(session) => {
                 setShowDocker(false);
                 handleCloseMobileNav();
@@ -1847,15 +1879,15 @@ export const App: React.FC = () => {
                 if (isMobileNavOpen) {
                   handleCloseMobileNav();
                 } else {
-                  dispatch({ type: 'TOGGLE_SIDEBAR', payload: { isOpen: false } });
+                  toggleSidebar();
                 }
               }}
               locale={preferences.language}
               filesChangesCount={gitChangesCount}
               filesPanel={
                 <FileTree
-                  key={config.workingDirectory ? normalizeWorkspaceKey(config.workingDirectory) : 'empty'}
-                  workingDirectory={config.workingDirectory}
+                  key={chatCwd ? normalizeWorkspaceKey(chatCwd) : 'empty'}
+                  workingDirectory={chatCwd}
                   locale={preferences.language}
                   onOpenFile={openFile}
                   refreshInterval={config.fileTreeRefreshInterval}
@@ -1893,6 +1925,20 @@ export const App: React.FC = () => {
               </svg>
               <span>{t('zen.exit_button')}</span>
             </button>
+          )}
+          {isWebShim() && !showSettings && !showDocker && (
+            <div className="web-chat-layout-bar">
+              <button type="button" className="btn btn-secondary btn-sm" onClick={toggleSplit} disabled={!layout && !canOpenSplit}
+                aria-pressed={Boolean(layout)}>{t(layout ? 'chat.close_split' : 'chat.open_split')}</button>
+              {layout && <div className="web-chat-switcher" role="group" aria-label={t('chat.panes')}>
+                {WEB_CHAT_SLOTS.map(slot => {
+                  const project = projectsRegistry.projects.find(item => item.id === projectIdInSlot(layout, slot));
+                  if (!project) return null;
+                  return <button key={slot} type="button" className="btn btn-secondary btn-sm"
+                    aria-pressed={layout.focusedPane === slot} onClick={() => focusPane(project)}>{getProjectDisplayName(project)}</button>;
+                })}
+              </div>}
+            </div>
           )}
           {showDocker && isWebShim() ? <DockerViewAdapter locale={preferences.language} /> : showSettings ? (
             <React.Suspense fallback={<div className="settings-loading-pane">{t('settings.loading')}</div>}>
@@ -2065,7 +2111,7 @@ export const App: React.FC = () => {
         )}
 
         {/* Error Diagnostics Banner */}
-        {state.lastError && (
+        {!layout && state.lastError && (
           <aside className="error-banner" role="alert">
             <div className="error-banner-content">
               <strong>{t('error.prefix')}</strong> {state.lastError}
@@ -2106,290 +2152,32 @@ export const App: React.FC = () => {
           </aside>
         )}
 
+        {layout ? (
+          <div className="web-chat-layout">
+            {WEB_CHAT_SLOTS.map(slot => {
+              const project = projectsRegistry.projects.find(item => item.id === projectIdInSlot(layout, slot));
+              if (!project) return null;
+              const paneState = multiProjectState.projects[project.id] ?? INITIAL_STATE;
+              const paneConfig = { ...config, workingDirectory: project.path };
+              const focused = layout.focusedPane === slot;
+              return <WebChatPane key={project.id} project={project} config={paneConfig} state={paneState}
+                focused={focused} hidden={isMobile && !focused} compact={isMobile} dispatch={dispatch}
+                draftsState={draftsState} isConversationCurrent={isConversationCurrent} dialogs={extensionDialogs}
+                language={preferences.language} workStyles={runtimeWorkStyles} commands={commandCatalog} helpCommands={visibleCommandCatalog}
+                restoreExtensionPrompts={restoreExtensionPrompts} requestFileTreeRefresh={requestFileTreeRefresh}
+                startConnection={async (target, options) => { await getPaneStartup(project.id).start(target, options); }}
+                requestRetry={() => paneState.connectionStatus === 'connecting' || paneState.isResetting ? { status: 'busy' }
+                  : { status: 'started', result: getPaneStartup(project.id).retry(paneConfig) }}
+                onFocus={() => focusPane(project)} onOpenSettings={handleOpenSettings} onToggleZen={handleToggleZenMode}
+                onOpenSubagent={(id, trigger) => subagentController.current?.onClick(id, trigger)} t={t} />;
+            })}
+          </div>
+        ) : (
         <div className="chat-file-drop-zone" data-file-drop-zone>
-        {/* Chat History Viewport */}
-        <div className="chat-container">
-          <section
-            ref={chatViewportRef}
-            onScroll={handleViewportScroll}
-            className={`chat-viewport ${state.messages.length === 0 ? 'is-empty' : 'has-messages'}`}
-            aria-label={t('empty.history_label')}
-            tabIndex={0}
-          >
-          {state.messages.length === 0 ? (
-            <div className="empty-state">
-              <div className="empty-state-icon" aria-hidden="true">
-                <svg
-                  width="48"
-                  height="48"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.5"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                >
-                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-                </svg>
-              </div>
-              <h3 className="empty-state-title">
-                {isConnected
-                  ? t('empty.connected_title')
-                  : isConnecting
-                    ? t('empty.connecting_title')
-                    : state.connectionStatus === 'error'
-                      ? t('empty.error_title')
-                      : t('empty.offline_title')}
-              </h3>
-              <p className="empty-state-description">
-                {isConnected
-                  ? t('empty.connected_desc')
-                  : isConnecting
-                    ? t('empty.connecting_desc')
-                    : state.connectionStatus === 'error'
-                      ? state.lastError || t('empty.error_desc_fallback')
-                      : t('empty.offline_desc')}
-              </p>
-              {canRetryConnection(state.connectionStatus) && (
-                <div className="empty-state-actions">
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={handleRetry}
-                    disabled={isConnecting}
-                  >
-                    {t('empty.retry_button')}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-secondary"
-                    onClick={handleOpenSettings}
-                  >
-                    {t('empty.configure_button')}
-                  </button>
-                </div>
-              )}
-              <div className="empty-state-meta">
-                <span className="meta-badge">{t('empty.meta_strict_lf')}</span>
-                <span className="meta-badge">{t('empty.meta_direct_argv')}</span>
-                <span className="meta-badge">{t('empty.meta_plain_text')}</span>
-                <span className="meta-badge">{t('empty.meta_auto_lifecycle')}</span>
-              </div>
-            </div>
-          ) : (
-            <ul className="message-list">
-              {state.hasMoreMessages && (
-                <li className="load-older-messages-item">
-                  <button
-                    type="button"
-                    className="load-older-messages-btn"
-                    onClick={handleLoadOlderMessages}
-                    disabled={state.isLoadingOlderMessages}
-                    aria-label={t('chat.load_older_messages')}
-                  >
-                    {state.isLoadingOlderMessages ? (
-                      <span className="load-older-spinner" aria-hidden="true" />
-                    ) : null}
-                    <span>
-                      {state.isLoadingOlderMessages
-                        ? t('chat.loading_older_messages')
-                        : t('chat.load_older_messages')}
-                    </span>
-                  </button>
-                </li>
-              )}
-              {groupMessagesByDay(
-                messagesWithDurations.filter((msg) => !isMessageEmpty(msg))
-              ).map(({ message: msg, divider }) => (
-                <React.Fragment key={msg.id}>
-                {divider && (
-                  <li className="message-date-divider">
-                    <time dateTime={divider.day}>
-                      {divider.date.toLocaleDateString(preferences.language, { dateStyle: 'long' })}
-                    </time>
-                  </li>
-                )}
-                <li
-                  className={`message-item message-${msg.role}${msg.isCancelled ? ' message-cancelled' : ''}`}
-                >
-                  <div className="message-header">
-                    <span className="message-role">
-                      {msg.role === 'user'
-                        ? t('message.role_user')
-                        : msg.role === 'assistant'
-                          ? t('message.role_assistant')
-                          : t('message.role_system')}
-                    </span>
-                    {msg.isCancelled && (
-                      <span className="message-badge-cancelled">
-                        {t('message.status_cancelled')}
-                      </span>
-                    )}
-                    {msg.isQueued && (
-                      <span className="message-badge-queued">
-                        {t('message.status_queued')}
-                      </span>
-                    )}
-                    <span className="message-time">
-                      {msg.timestamp}
-                      {msg.role === 'assistant' && (
-                        Boolean(msg.reportedModels?.length) ||
-                        (msg.turnDurationMs !== undefined && !msg.isCancelled && !msg.isStreaming)
-                      ) && (
-                        <span className="message-metadata">
-                          <button
-                            type="button"
-                            className="message-metadata-trigger"
-                            aria-label={t('message.response_details')}
-                            aria-describedby={`response-details-${msg.id}`}
-                            onClick={event => event.currentTarget.focus()}
-                          >
-                            <span className="message-metadata-icon" aria-hidden="true" />
-                          </button>
-                          <span id={`response-details-${msg.id}`} role="tooltip" className="message-metadata-tooltip">
-                            {msg.reportedModels?.length ? (
-                              <span>{t('message.reported_models', { models: formatReportedModels(msg.reportedModels) })}</span>
-                            ) : null}
-                            {msg.turnDurationMs !== undefined && !msg.isCancelled && !msg.isStreaming ? (
-                              <span>{t('message.turn_duration', { seconds: Math.round(msg.turnDurationMs / 100) / 10 })}</span>
-                            ) : null}
-                          </span>
-                        </span>
-                      )}
-                    </span>
-                  </div>
-                  <div className={`message-content message-content-${msg.role}`}>
-                    {msg.role === 'assistant' && msg.blocks && msg.blocks.length > 0 ? (
-                      (() => {
-                        type BlockGroup =
-                          | { type: 'activity'; blocks: (ThinkingBlock | ToolCallBlock)[]; key: string }
-                          | { type: 'text'; text: string; key: string };
-
-                        const groups: BlockGroup[] = [];
-                        let currentActivity: (ThinkingBlock | ToolCallBlock)[] = [];
-                        let activityKey = '';
-
-                        for (let i = 0; i < msg.blocks.length; i++) {
-                          const block = msg.blocks[i];
-                          if (block.type === 'thinking' || block.type === 'tool_call') {
-                            if (currentActivity.length === 0) {
-                              activityKey = `act-${i}`;
-                            }
-                            currentActivity.push(block);
-                          } else if (block.type === 'text') {
-                            if (currentActivity.length > 0) {
-                              groups.push({ type: 'activity', blocks: currentActivity, key: activityKey });
-                              currentActivity = [];
-                            }
-                            groups.push({ type: 'text', text: block.text, key: `text-${i}` });
-                          }
-                        }
-                        if (currentActivity.length > 0) {
-                          groups.push({ type: 'activity', blocks: currentActivity, key: activityKey });
-                        }
-
-                        return groups.map((g) => {
-                          if (g.type === 'activity') {
-                            return (
-                              <ActivityBlocksScrollContainer key={g.key} blocksCount={g.blocks.length}>
-                                {g.blocks.map((b, idx) => {
-                                  if (b.type === 'thinking') {
-                                    return (
-                                      <ThinkingCard
-                                        key={`thinking-${g.key}-${idx}`}
-                                        block={b}
-                                        t={t}
-                                      />
-                                    );
-                                  }
-                                  return (
-                                    <ToolCard
-                                      key={b.id || `tool-${g.key}-${idx}`}
-                                      block={b}
-                                      t={t}
-                                    />
-                                  );
-                                })}
-                              </ActivityBlocksScrollContainer>
-                            );
-                          }
-                          return (
-                            <div key={g.key} style={{ display: 'flex', flexDirection: 'column' }}>
-                              <MarkdownContent
-                                content={g.text}
-                                workingDirectory={config.workingDirectory}
-                                t={t}
-                                onInsertCode={insertCodeIntoPrompt}
-                              />
-                              {preferences.speech?.ttsEnabled && (
-                                <div style={{ marginTop: '4px', alignSelf: 'flex-start' }}>
-                                  <MessageSpeechButton text={g.text} preferences={preferences.speech} messageId={msg.id} />
-                                </div>
-                              )}
-                            </div>
-                          );
-                        });
-                      })()
-                    ) : shouldRenderAsMarkdown(msg.role) ? (
-                      <div style={{ display: 'flex', flexDirection: 'column' }}>
-                        <MarkdownContent content={msg.content} workingDirectory={config.workingDirectory} t={t} onInsertCode={insertCodeIntoPrompt} />
-                        {preferences.speech?.ttsEnabled && msg.role !== 'user' && (
-                          <div style={{ marginTop: '4px', alignSelf: 'flex-start' }}>
-                            <MessageSpeechButton text={msg.content} preferences={preferences.speech} messageId={msg.id} />
-                          </div>
-                        )}
-                      </div>
-                    ) : msg.role === 'user' ? (
-                      <>
-                        {msg.images && msg.images.length > 0 && (
-                          <MessageImageThumbnails images={msg.images} t={t} />
-                        )}
-                        <UserMessageContent content={msg.content} />
-                      </>
-                    ) : (
-                      <>
-                        {msg.images && msg.images.length > 0 && (
-                          <MessageImageThumbnails images={msg.images} t={t} />
-                        )}
-                        <div className="message-literal">{msg.content}</div>
-                      </>
-                    )}
-                    {msg.isStreaming && (
-                      <span
-                        className="streaming-dot"
-                        aria-label={t('message.generating')}
-                      />
-                    )}
-                    {msg.isCancelled && (
-                      <div className="message-cancelled-notice">
-                        <span aria-hidden="true">⏹</span>
-                        <span>{t('message.cancelled_note')}</span>
-                      </div>
-                    )}
-                  </div>
-                </li>
-                </React.Fragment>
-              ))}
-              <li className="scroll-anchor" aria-hidden="true" />
-            </ul>
-          )}
-        </section>
-
-        {showScrollBottom && state.messages.length > 0 && (
-          <button
-            type="button"
-            className="btn-scroll-bottom"
-            onClick={handleScrollToBottom}
-            title={t('chat.scroll_to_bottom')}
-            aria-label={t('chat.scroll_to_bottom')}
-          >
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <polyline points="6 9 12 15 18 9" />
-            </svg>
-          </button>
-        )}
-      </div>
-
+          <ChatTranscript state={state} cwd={chatCwd} language={preferences.language} speech={preferences.speech}
+            scroll={{ chatViewportRef, showScrollBottom, handleViewportScroll, handleScrollToBottom }} messagesWithDurations={messagesWithDurations}
+            handleRetry={handleRetry} handleOpenSettings={handleOpenSettings} handleLoadOlderMessages={handleLoadOlderMessages}
+            insertCodeIntoPrompt={insertCodeIntoPrompt} t={t} />
         <footer className="app-footer" role="contentinfo">
           {activeDialog ? (
             <ExtensionUiPromptBar
@@ -2578,6 +2366,7 @@ export const App: React.FC = () => {
           )}
       </footer>
         </div>
+        )}
             </>
           )}
         </main>
@@ -2604,7 +2393,7 @@ export const App: React.FC = () => {
       <React.Suspense fallback={null}>
         <FileViewerModal
           file={viewingFile}
-          workingDirectory={config.workingDirectory}
+          workingDirectory={fileOwnerCwd.current}
           onClose={closeFile}
           locale={preferences.language}
         />

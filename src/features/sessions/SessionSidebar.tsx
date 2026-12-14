@@ -13,6 +13,8 @@ export interface SessionSidebarProps {
   error: string | null;
   activeSessionId: string | null;
   activeSessionFile: string | null;
+  /** Split chat owns selection rather than inheriting the bridge foreground marker. */
+  contextualSelection?: boolean;
   onSelectSession: (session: SessionSummary) => void;
   onNewSession: () => void;
   onDeleteSession: (session: SessionSummary) => void;
@@ -108,6 +110,7 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
   error,
   activeSessionId,
   activeSessionFile,
+  contextualSelection = false,
   onSelectSession,
   onNewSession,
   onDeleteSession,
@@ -128,6 +131,12 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
   if (currentPage !== pageState) setPageState(currentPage);
   const [deletingPath, setDeletingPath] = useState<string | null>(null);
   const [editingPath, setEditingPath] = useState<string | null>(null);
+  const [editingIdentity, setEditingIdentity] = useState(projectIdentity);
+  if (editingIdentity !== projectIdentity) {
+    setEditingIdentity(projectIdentity);
+    setDeletingPath(null);
+    setEditingPath(null);
+  }
   const [editValue, setEditValue] = useState('');
 
   const t = (key: TranslationKey, params?: Record<string, string | number>) =>
@@ -326,9 +335,10 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
                   <ul className="sidebar-items-list" role="list">
                     {groupItems.map((session) => {
                       const isActive =
-                        session.isActive ||
-                        (activeSessionId && session.id === activeSessionId) ||
-                        (activeSessionFile && session.path === activeSessionFile);
+                        (!contextualSelection && session.isActive) ||
+                        (contextualSelection && activeSessionFile
+                          ? session.path === activeSessionFile
+                          : (activeSessionId && session.id === activeSessionId) || session.path === activeSessionFile);
 
                       const canDelete =
                         session.messageCount > 0 &&

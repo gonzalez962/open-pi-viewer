@@ -16,7 +16,7 @@ const projects = ['A', 'B'].map(letter => ({
   createdAt: stamp, lastOpenedAt: stamp,
 }));
 const [a, b] = projects;
-const registry = { projects, activeProjectId: a.id };
+const c = { id: 'C', path: '/split-fixture/C', customName: 'Workspace C', createdAt: stamp, lastOpenedAt: stamp };
 const config = { nodePath: '/fixture/node', piEntrypoint: '/fixture/pi.js', workingDirectory: a.path, fileTreeRefreshInterval: 0 };
 const preferences = { language: 'en', notifications: { enabled: false }, speech: { ttsEnabled: false } };
 const options = { timeout: 5_000 };
@@ -83,13 +83,14 @@ function gate() {
   return { wait, resolve };
 }
 
-async function fixture(t: TestContext, native = false) {
+async function fixture(t: TestContext, native = false, savedProjects = projects) {
+  const registry = { projects: savedProjects, activeProjectId: a.id };
   const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, serviceWorkers: 'block' });
   const page = await context.newPage();
   page.setDefaultTimeout(options.timeout);
   const diagnostics: string[] = [];
   const calls: Call[] = [];
-  const active = new Map(projects.map(project => [project.id, 'initial']));
+  const active = new Map(savedProjects.map(project => [project.id, 'initial']));
   const turns = new Map<string, number>();
   const sequences = new Map<string, number>();
   const completed = new Map<string, ReturnType<typeof assistant>[]>();
@@ -106,7 +107,7 @@ async function fixture(t: TestContext, native = false) {
   async function invoke({ cmd, args }: Call) {
     calls.push({ cmd, args });
     const payload = args.payload ?? {};
-    const project = projects.find(item => item.path === payload.workingDirectory || item.path === payload.cwd);
+    const project = savedProjects.find(item => item.path === payload.workingDirectory || item.path === payload.cwd);
     function owner() {
       assert.ok(project, `${cmd} must identify a fixture project: ${JSON.stringify(payload)}`);
       return project;
@@ -410,6 +411,44 @@ test('S4.2: one sidebar follows pane focus, ignores a delayed other-project list
     { cmd: 'switch_session', args: { payload: { workingDirectory: b.path, sessionPath: session(b, 'archive').sessionFile } } },
     { cmd: 'new_session', args: { payload: { workingDirectory: a.path } } },
   ]);
+});
+
+test('S4.1 and S5.1: a third project replaces the keyboard-focused slot and narrow screens retain both drafts', { timeout: 45_000 }, async t => {
+  const { page, calls, emit, cancelled } = await fixture(t, false, [a, b, c]);
+  await openSplit(page);
+  await pane(page, b).getByText(history(b), { exact: true }).waitFor();
+  await prompt(pane(page, a)).fill('Draft for A');
+  // Move focus using the pane switcher with the keyboard before choosing C.
+  const switcher = page.getByRole('group', { name: 'Chat panes', exact: true });
+  await switcher.getByRole('button', { name: b.customName, exact: true }).press('Enter');
+  await pane(page, b).getByText(history(b), { exact: true }).waitFor();
+  assert.equal(await dock(page, b).getAttribute('aria-current'), 'true');
+  await prompt(pane(page, b)).fill('B begins work');
+  await submit(page, () => prompt(pane(page, b)).press('Enter'));
+  await dock(page, c).click();
+  await pane(page, c).getByText(history(c), { exact: true }).waitFor();
+  assert.equal(await pane(page, b).count(), 0);
+  assert.equal(await prompt(pane(page, a)).inputValue(), 'Draft for A');
+  assert.equal(await sidebar(page).count(), 1);
+  await emit(b, { type: 'message_start', message: assistant('hidden-B', '') });
+  await emit(b, { type: 'message_end', message: assistant('hidden-B', 'B finished while replaced') });
+  await emit(b, { type: 'agent_settled' });
+  assert.deepEqual(cancelled(), []);
+
+  await prompt(pane(page, c)).fill('Draft for C');
+  await page.setViewportSize({ width: 390, height: 800 });
+  await pane(page, a).waitFor({ state: 'hidden' });
+  assert.equal(await main(page).locator('textarea[name="prompt"]:visible').count(), 1);
+  await switcher.getByRole('button', { name: a.customName, exact: true }).press('Enter');
+  await pane(page, a).waitFor();
+  assert.equal(await prompt(pane(page, a)).inputValue(), 'Draft for A');
+  await pane(page, c).waitFor({ state: 'hidden' });
+  await switcher.getByRole('button', { name: c.customName, exact: true }).press('Enter');
+  assert.equal(await prompt(pane(page, c)).inputValue(), 'Draft for C');
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await dock(page, b).click();
+  await pane(page, b).getByText('B finished while replaced', { exact: true }).waitFor();
+  assert.deepEqual(calls.filter(call => call.cmd === 'connect').map(call => call.args.payload?.workingDirectory), [a.path, b.path, c.path]);
 });
 
 // Mount the production approval bar with the same owner-scoped queues as the

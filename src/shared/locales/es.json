@@ -432,6 +432,9 @@
   "chat.scroll_to_bottom": "Ir al final",
   "chat.load_older_messages": "Cargar mensajes anteriores",
   "chat.loading_older_messages": "Cargando mensajes anteriores…",
+  "chat.open_split": "Dividir chat",
+  "chat.close_split": "Cerrar chat dividido",
+  "chat.panes": "Paneles de chat",
 
   "message.role_user": "usuario",
   "message.role_assistant": "asistente",
