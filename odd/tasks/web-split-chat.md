@@ -46,6 +46,8 @@ Trigger: size, risk items 2 (project binding), 3 (shared contracts), 4 (concurre
 - T4: `src/app/web-chat-layout.ts`, `src/features/projects/hooks/useProjects.ts`, `src/features/projects/ProjectDock.tsx`, `src/features/sessions/SessionSidebar.tsx`, `tests/app/web-chat-layout.test.ts`, `tests/features/sessions/sidebar.test.ts`, `tests/features/projects/projects.test.ts`
 - T5: `src/infra/bridge.ts`, `server/bridge/sessions.ts`, `tests/server/session-continuity.test.ts`, `src/features/chat/hooks/useExtensionUiDialog.ts`, `src/features/chat/components/ExtensionUiPromptBar.tsx`, `src/app/App.tsx`, `src/app/app.css`, `src/app/WebChatPane.tsx`, `src/app/web-chat-layout.ts`, `src/features/chat/PromptControls.tsx`, `src/features/chat/hooks/usePromptState.ts`, `src/features/sessions/SessionSidebar.tsx`, `src/features/sessions/hooks/useSessions.ts`, `src/features/projects/hooks/useProjects.ts`, `src/features/projects/ProjectDock.tsx`, `src/shared/locales/en.json`, `src/shared/locales/es.json`, `tests/app/web-split-chat.test.ts`, `tests/app/sidebar-independent.test.ts`, `docs/web-split-chat-plan.md`
 
+- T7: `src/infra/web-ipc-client.ts`, `src/features/sessions/hooks/useSessions.ts`, `tests/infra/web-session-reattach.test.ts`, `tests/server/session-continuity.test.ts`, `tests/features/sessions/new-session-project-binding.test.ts`
+
 ## Tasks
 
 | ID | Specs | Route | Status | Evidence |
@@ -55,7 +57,8 @@ Trigger: size, risk items 2 (project binding), 3 (shared contracts), 4 (concurre
 | T3 | S3 | worker isolated conversation events and input | done | RED 06e9c65; GREEN de990dd, 0c7e82b, fa059f1 |
 | T4 | S4.1 | worker dynamic slot transitions | done | RED ad28f35; GREEN 5b0e711 |
 | T5 | S4.2, S5 | worker web shell integration, browser checks and documentation | done | RED efca28e + 8724733; implementation 5924654, 64ed660, 3f1ff71, 8c6eef7, ab0f7fa; build passed |
-| T6 | S1, S2, S3, S4, S5 | independent verifier + mechanical scenario gate | in_progress | matrix pending |
+| T6 | S1, S2, S3, S4, S5 | independent verifier + mechanical scenario gate | blocked | 3/3 defects fixed; mechanical matrix and real viewer streaming unavailable |
+| T7 | S1.1, S2.1, S3.1, S4.2 | worker single correction batch | done | RED c94c462; GREEN ae38cfd |
 
 ## Log
 
@@ -83,3 +86,8 @@ Trigger: size, risk items 2 (project binding), 3 (shared contracts), 4 (concurre
 - L19. T5 supplemental tests-only boundary 8724733 (181 lines): exit 1, 5 intended RED failures (wrong rename, wrong live delete, crossed/stale mutations, Enter and Escape interception), 1 single-view pass in isolated fixtures. Production integration started.
 - L20. T5 worker exited without report. Recovered and checked working tree. Chromium+adjacent run 245/246, page.goto timed out before assertions; isolated Chromium 8/8 passed. Both typechecks passed. check:arch exit 1 (7/9), all five flagged imports confirmed at 8a86cd1; unrelated baseline code not changed. Separate build started. Review boundaries 5924654 session mutation, 64ed660 keyboard, 3f1ff71 pane extraction (560 lines), 8c6eef7 integration (752 incl. moved code), ab0f7fa docs. Only combined state checked. Tauri split deferred, no reload restoration of layout.
 - L21. Production pnpm build exited 0 with chunk size warning. T6 pending independent matrix, differential and real Pi evidence; check:arch baseline failures remain reported separately.
+- L22. T6 snapshot 3afd36ac-ae80-4262-9039-c3269f7f3c77 ready (gentle-sdd-snapshots-uKezaU; source before tracking-only 3fe11a5). Gate preparation exhausted two attempts; no Git metadata in snapshots, corrected scratch rejected by verifier policy. No matrix run. Independent non-Git comparison still in progress. No project-provided isolated live Pi provider fixture; production-start smoke alone does not exercise real chat. Do not start using the real user home or inherited credentials.
+- L23. Independent verifier reproduced three changes relative to base: lost switch response redirects unscoped abort to previous client target, deleting another archive cancels pending new-session generation leaving isResetting true, stale connect overwrites same-file attachment and drops fresh events. One correction batch T7 then one targeted recheck. Independent settings probe parse error; no gate matrix, no further Git prep allowed.
+- L24. T7 RED c94c462: 41 existing passed, 3 expected failures exit 1 on incorrect abort, stuck reset and lost event. One correction batch underway. Separate isolated CLI version 1.7.0 confirmed; no live-chat result yet.
+- L25. T7 ae38cfd: 46 targeted + 22 adjacent tests and standard app typecheck exit 0. One independent recheck pending. Supplemental smoke: two real isolated Pi 1.7.0 processes returned matching RPC IDs and distinct sessions; creating in A did not change B. No provider prompts or viewer E2E: policy blocked browser/network, no retry. Temporary smoke fixtures removed.
+- L26. Final build exit 0, Chromium 8/8 in series on ae38cfd. One independent targeted recheck on snapshot e71d6cbe-b6a9-41e9-8c52-3f647631e634 (gentle-sdd-snapshots-FOvDJh): all three probes exit 0. Only B2 aborted after lost reply, archive deletion preserved fresh and cleared reset, fresh event delivered once after late connect. Initial hook harness CJS import failed; plain Node bundle succeeded. No further correction cycle. T6 remains blocked on unavailable mechanical matrix and browser-to-real-Pi streaming. Architecture baseline 7/9; no full suite. No remote publication.
