@@ -619,6 +619,48 @@ test('S3.1 preserve: the one web composer shows and operates its project control
   await engramActions(page, scope, a);
 });
 
+test('S3.1 review: a delayed single web profile selection cannot change model or thinking while a turn is busy', { timeout: 45_000 }, async t => {
+  const { page, calls, holdProfile, releaseProfile, sent, cancelled, emit } = await fixture(t, false, projects, { projectControls: true });
+  const scope = main(page);
+  const message = 'Single web prompt while profile selection is pending';
+  assert.equal(await prompt(scope).count(), 1);
+  await button(toolbar(scope), baseModel.name).waitFor();
+  const profiles = page.getByRole('listbox', { name: 'Profiles', exact: true });
+  await openPopup(page, profileButton(scope), profiles);
+  holdProfile();
+  const [activation] = await Promise.all([
+    page.waitForRequest(req => ipcCommand(req, 'set_active_sdd_profile')),
+    profiles.getByRole('option', { name: profileName(a), exact: true }).click(),
+  ]);
+  assert.deepEqual(activation.postDataJSON().args, { cwd: a.path, scope: 'project', name: profileName(a) });
+
+  const beforeTurn = calls.length;
+  await prompt(scope).fill(message);
+  await submit(page, () => prompt(scope).press('Enter'));
+  const stop = button(toolbar(scope), 'Stop');
+  await stop.waitFor();
+  assert.equal(await prompt(scope).inputValue(), '');
+  const { cwd, sessionFile, runtimeId } = session(a);
+  assert.deepEqual(sent().map(({ id, ...payload }) => payload), [{ message, cwd, sessionFile, runtimeId }]);
+
+  releaseProfile();
+  assert.deepEqual(await (await activation.response())?.json(), { result: { success: true, message: 'Fixture profile selection updated' } });
+  // The selected profile is rendered after the activation and its runtime callback finish.
+  await profileButton(scope, profileName(a)).waitFor();
+  assert.equal(await stop.isVisible(), true, 'The same turn is still busy when profile activation finishes');
+  const busySettings = calls.slice(beforeTurn).filter(call => call.cmd === 'set_model' || call.cmd === 'set_thinking_level');
+
+  const reply = 'Single web turn completed after profile selection';
+  await emit(a, { type: 'message_start', message: assistant('review-single-reply', '') });
+  await emit(a, { type: 'message_end', message: assistant('review-single-reply', reply) });
+  await emit(a, { type: 'agent_settled' });
+  await scope.getByText(reply, { exact: true }).waitFor();
+  await stop.waitFor({ state: 'hidden' });
+  await assertSharedNavigation(page, a, b);
+  assert.deepEqual(cancelled(), []);
+  assert.deepEqual(busySettings, [], 'No set_model or set_thinking_level may reach Pi during the turn');
+});
+
 test('S3.1: both split toolbars retain project controls and actions keep their original project and runtime', { timeout: 60_000 }, async t => {
   const { page, calls, holdProfile, releaseProfile, cancelled, sent } = await fixture(t, false, projects, { projectControls: true });
   await splitReady(page);
@@ -935,6 +977,42 @@ for (const dismiss of ['Cancel', 'Escape'] as const) {
     }
   });
 }
+
+test('S2.1 review: the first Escape dismisses pane A close confirmation over an open profile list', { timeout: 45_000 }, async t => {
+  const { page, sent, cancelled } = await fixture(t, false, projects, { projectControls: true });
+  await preparePaneClose(page);
+  const left = pane(page, a);
+  const profiles = page.getByRole('listbox', { name: 'Profiles', exact: true });
+  await openPopup(page, profileButton(left), profiles, true);
+  await profiles.getByRole('option', { name: profileName(a), exact: true }).waitFor();
+
+  // Move from the toolbar back to the pane header without firing outside mousedown.
+  const close = closePane(page, a);
+  const closeIsFocused = () => close.evaluate(element => element === document.activeElement);
+  for (let step = 0; step < 20 && !(await closeIsFocused()); step++) {
+    await page.keyboard.press('Shift+Tab');
+  }
+  assert.equal(await closeIsFocused(), true, 'Keyboard navigation reaches pane A X');
+  assert.equal(await profiles.isVisible(), true, 'The profile list is still open when X is focused');
+  await assertSharedNavigation(page, a, b);
+  await page.keyboard.press('Enter');
+
+  const dialog = page.getByRole('alertdialog', { name: 'Close the pane for Workspace A?', exact: true });
+  await dialog.waitFor();
+  assert.equal(await button(dialog, 'Cancel').evaluate(element => element === document.activeElement), true);
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'hidden' });
+
+  assert.equal(await closeIsFocused(), true, 'Escape restores focus to pane A X');
+  assert.equal(await prompt(main(page)).count(), 2);
+  for (const p of projects) {
+    assert.equal(await pane(page, p).getByText(history(p), { exact: true }).isVisible(), true);
+    assert.equal(await prompt(pane(page, p)).inputValue(), draft(p));
+  }
+  await assertSharedNavigation(page, a, b);
+  assert.deepEqual(sent(), []);
+  assert.deepEqual(cancelled(), []);
+});
 
 for (const closing of ['inactive', 'focused'] as const) {
   test(`S2.2: confirming the ${closing} pane X keeps the survivor's draft, sidebar and Pi`, { timeout: 45_000 }, async t => {

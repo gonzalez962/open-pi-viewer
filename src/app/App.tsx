@@ -1194,15 +1194,20 @@ export const App: React.FC = () => {
     enabled: !layout || showSettings,
   });
 
-  const profileTarget = useRef({ layout, projectId: projectsRegistry.activeProjectId });
-  profileTarget.current = { layout, projectId: projectsRegistry.activeProjectId };
   const { sessionId: profileSessionId, conversationEpoch: profileEpoch, runtimeId: profileRuntimeId } = state;
   const profileProjectId = projectsRegistry.activeProjectId;
+  const currentProfileTarget = {
+    layout, projectId: profileProjectId, cwd: chatCwd,
+    ready: isWebShim() ? isReadyToSend : isConnected && !isBusy,
+  };
+  const profileTarget = useRef(currentProfileTarget);
+  profileTarget.current = currentProfileTarget;
   const isSingleProfileCurrent = useCallback(() => !isWebShim() || Boolean(!profileTarget.current.layout && profileProjectId &&
-    profileTarget.current.projectId === profileProjectId && isConversationCurrent(profileProjectId, profileSessionId, profileEpoch ?? 0, profileRuntimeId)),
-  [profileProjectId, profileSessionId, profileEpoch, profileRuntimeId, isConversationCurrent]);
-  const isSingleProfileReady = useCallback(() => isConnected && !isBusy && isSingleProfileCurrent(),
-    [isConnected, isBusy, isSingleProfileCurrent]);
+    profileTarget.current.projectId === profileProjectId && profileTarget.current.cwd === chatCwd &&
+    isConversationCurrent(profileProjectId, profileSessionId, profileEpoch ?? 0, profileRuntimeId)),
+  [chatCwd, profileProjectId, profileSessionId, profileEpoch, profileRuntimeId, isConversationCurrent]);
+  // A selection keeps its original conversation identity but may resolve after the composer becomes busy.
+  const isSingleProfileReady = useCallback(() => profileTarget.current.ready && isSingleProfileCurrent(), [isSingleProfileCurrent]);
   const profileRuntime = useProfileRuntime({
     cwd: chatCwd,
     sessionId: state.sessionId,
@@ -1278,20 +1283,17 @@ export const App: React.FC = () => {
       const activatedProfile = customEvent.detail?.profile;
       if (!activatedProfile) return;
 
-      if (isConnected && !isBusy) {
-        const { sessionId, conversationEpoch, runtimeId } = state;
-        const projectId = projectsRegistry.activeProjectId;
-        const web = isWebShim();
+      if (isSingleProfileReady()) {
         try {
           await applyComposerProfile(activatedProfile, {
             cwd: chatCwd,
-            sessionId,
-            isCurrent: () => !web || Boolean(projectId && isConversationCurrent(projectId, sessionId, conversationEpoch ?? 0, runtimeId)),
+            sessionId: profileSessionId,
+            isCurrent: isSingleProfileReady,
             resetManualSelection: profileRuntime.resetManualSelection,
             availableModels: state.availableModels,
             onSelectModel: handleSelectModel,
             onSelectThinkingLevel: handleSelectThinkingLevel,
-            persistBeforeApply: !web,
+            persistBeforeApply: !isWebShim(),
           });
         } catch (err) {
           console.warn('Profile activation failed to apply runtime model:', err);
@@ -1302,15 +1304,11 @@ export const App: React.FC = () => {
     };
 
     const onProfileCleared = async () => {
-      const { sessionId, conversationEpoch, runtimeId } = state;
-      const projectId = projectsRegistry.activeProjectId;
-      const web = isWebShim();
-      const isCurrent = () => !web || Boolean(projectId && isConversationCurrent(projectId, sessionId, conversationEpoch ?? 0, runtimeId));
       const data = await getSddProfilesPi(chatCwd).catch(() => null);
-      if (!isCurrent()) return;
+      if (!isSingleProfileCurrent()) return;
       await profilesHook.refreshProfiles();
 
-      if (isConnected && !isBusy && data) {
+      if (data && isSingleProfileReady()) {
         const globalName = data.globalActiveProfile;
         if (globalName) {
           const globalProf =
@@ -1319,13 +1317,13 @@ export const App: React.FC = () => {
           if (globalProf) {
             try {
               await applyProfileRuntime(globalProf, {
-                isConnected,
+                isConnected: true,
                 availableModels: state.availableModels,
                 onSelectModel: async (provider, modelId) => {
-                  if (isCurrent()) await handleSelectModel(provider, modelId);
+                  if (isSingleProfileReady()) await handleSelectModel(provider, modelId);
                 },
                 onSelectThinkingLevel: async level => {
-                  if (isCurrent()) await handleSelectThinkingLevel(level);
+                  if (isSingleProfileReady()) await handleSelectThinkingLevel(level);
                 },
               });
             } catch (err) {
@@ -1344,13 +1342,12 @@ export const App: React.FC = () => {
       window.removeEventListener(PROFILE_CLEARED_EVENT, onProfileCleared);
     };
   }, [
-    isConnected,
-    isBusy,
     layout,
     chatCwd,
-    state,
-    projectsRegistry.activeProjectId,
-    isConversationCurrent,
+    profileSessionId,
+    isSingleProfileCurrent,
+    isSingleProfileReady,
+    state.availableModels,
     handleSelectModel,
     handleSelectThinkingLevel,
     profileRuntime.resetManualSelection,
