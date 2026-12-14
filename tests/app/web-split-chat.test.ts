@@ -111,6 +111,7 @@ async function fixture(t: TestContext, native = false, savedProjects = projects,
   let pendingSpeech: ReturnType<typeof gate> | undefined;
   let recordings = 0;
   const selectedProfiles = new Set<string>();
+  const catalogProfiles: Array<{ name: string; scope: 'global'; agent_count: number; is_active: boolean }> = [];
   const disabledResources = new Map<string, Set<string>>();
   const enrolledProjects = new Set<string>();
   let storage = { version: 1, projects: registry, connectConfig: config, uiPreferences: fixturePreferences };
@@ -230,7 +231,7 @@ async function fixture(t: TestContext, native = false, savedProjects = projects,
         const selected = selectedProfiles.has(project.id);
         const name = profileName(project);
         return { profiles: [{ name, scope: 'project', agent_count: 0, is_active: selected,
-          default_model: `${profileModel.provider}/${profileModel.id}` }],
+          default_model: `${profileModel.provider}/${profileModel.id}` }, ...catalogProfiles],
           projectActiveProfile: selected ? name : null, effectiveActiveProfile: selected ? name : null,
           effectiveScope: selected ? 'project' : null };
       }
@@ -245,6 +246,16 @@ async function fixture(t: TestContext, native = false, savedProjects = projects,
           selectedProfiles.add(p.id);
         }
         return { success: true, message: 'Fixture profile selection updated' };
+      }
+      case 'save_sdd_profile': {
+        assert.ok(features.projectControls);
+        owner();
+        assert.equal(args.scope, 'global');
+        const profile = args.profile as { name: string; model_profiles: object };
+        assert.equal(typeof profile.name, 'string');
+        assert.deepEqual(profile.model_profiles, {});
+        catalogProfiles.push({ name: profile.name, scope: 'global', agent_count: 0, is_active: false });
+        return { success: true, profile, message: 'Fixture profile saved' };
       }
       case 'get_engram_project': return features.projectControls && project ? engramName(project) : null;
       case 'get_engram_cloud_status': {
@@ -346,7 +357,8 @@ async function fixture(t: TestContext, native = false, savedProjects = projects,
       for (const stream of streams) stream.onmessage?.(new MessageEvent('message', { data: JSON.stringify(frame) }));
     };
   })()`);
-  await page.goto(origin, { waitUntil: 'domcontentloaded' });
+  // The first navigation also waits for Vite's cold module transforms; keep the UI action timeout at 5s.
+  await page.goto(origin, { waitUntil: 'domcontentloaded', timeout: 15_000 });
   await main(page).getByText(history(a), { exact: true }).waitFor({ ...options, timeout: 15_000 });
   await sidebar(page).getByText(title(a), { exact: true }).waitFor();
   assert.deepEqual(diagnostics, []);
@@ -521,6 +533,34 @@ async function profileActions(page: Page, scope: Locator, p: Project, focusOther
   await profileButton(scope).waitFor();
 }
 
+test('S3.1: creating a profile in the second pane submits once with its originating project and refreshes the shared catalog', { timeout: 45_000 }, async t => {
+  const { page, calls } = await fixture(t, false, projects, { projectControls: true });
+  await splitReady(page);
+  const profiles = page.getByRole('listbox', { name: 'Profiles', exact: true });
+  await openPopup(page, profileButton(pane(page, b)), profiles);
+  await button(profiles, '+ Create profile').click();
+  const modal = page.getByRole('dialog', { name: 'Crear Nuevo Perfil de Modelos', exact: true });
+  await modal.getByRole('textbox', { name: /Nombre del perfil/ }).fill('Created in Workspace B');
+  const [saved] = await Promise.all([
+    page.waitForResponse(response => ipcCommand(response.request(), 'save_sdd_profile')),
+    button(modal, 'Crear Perfil').click(),
+  ]);
+  assert.equal(saved.ok(), true);
+  const { cwd, scope, profile } = saved.request().postDataJSON().args;
+  assert.equal(cwd, b.path);
+  assert.equal(scope, 'global');
+  assert.equal(profile.name, 'Created in Workspace B');
+  await modal.waitFor({ state: 'hidden' });
+  for (const p of [b, a]) {
+    await openPopup(page, profileButton(pane(page, p)), profiles);
+    await profiles.getByRole('option', { name: profile.name, exact: true }).waitFor();
+    await page.keyboard.press('Escape');
+    await profiles.waitFor({ state: 'hidden' });
+  }
+  assert.equal(calls.filter(call => call.cmd === 'save_sdd_profile').length, 1);
+  assert.deepEqual(calls.filter(call => call.cmd === 'set_active_sdd_profile' || call.cmd === 'set_model'), []);
+});
+
 async function resourceActions(page: Page, scope: Locator, p: Project) {
   for (const [kind, identity, label, trigger, popupName, disable, enable] of [
     ['mcp', mcpName(p), mcpName(p), mcpButton(scope), /^MCP Servers /, 'Disable server', 'Enable server'],
@@ -630,6 +670,7 @@ async function record(page: Page, owner: Locator, sequence: number, changeFocus:
     stop.click(),
   ]);
   await stop.waitFor({ state: 'hidden' });
+  await owner.getByRole('status').filter({ hasText: 'Transcribing recording…' }).waitFor();
   await changeFocus();
   release();
   const response = await request.response();
@@ -668,6 +709,34 @@ test('S3.2: both microphones are reachable and late speech results update only t
     await assertSharedNavigation(page, other, p);
   }
   assert.equal(calls.filter(call => call.cmd === 'transcribe_speech_stt').length, 2);
+  assert.deepEqual(sent(), []);
+});
+
+test('S3.2: a transcription still pending when its session is switched never enters either draft', { timeout: 45_000 }, async t => {
+  const { page, calls, holdSpeech, releaseSpeech, sent } = await fixture(t, false, projects, { speech: true });
+  await splitReady(page);
+  const left = pane(page, a);
+  const right = pane(page, b);
+  await prompt(right).fill(draft(b));
+  await prompt(left).fill(draft(a));
+  holdSpeech();
+  await mic(left).click();
+  const stop = stopRecording(left);
+  await stop.waitFor();
+  const [request] = await Promise.all([
+    page.waitForRequest(req => ipcCommand(req, 'transcribe_speech_stt')),
+    stop.click(),
+  ]);
+  await left.getByRole('status').filter({ hasText: 'Transcribing recording…' }).waitFor();
+  await sessionRow(page, a, 'archive').click();
+  await left.getByText(history(a, 'archive'), { exact: true }).waitFor();
+  await prompt(left).fill('Archive draft');
+  releaseSpeech();
+  assert.deepEqual(await (await request.response())?.json(), { result: { text: 'Fixture transcription 1' } });
+  assert.equal(await prompt(left).inputValue(), 'Archive draft');
+  assert.equal(await prompt(right).inputValue(), draft(b));
+  assert.equal(await mic(left).isEnabled(), true);
+  assert.equal(calls.filter(call => call.cmd === 'transcribe_speech_stt').length, 1);
   assert.deepEqual(sent(), []);
 });
 

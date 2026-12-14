@@ -150,9 +150,46 @@
   outline-offset: 1px;
 }
 
-.web-chat-pane .prompt-controls-bar { flex-wrap: wrap; }
-.web-chat-pane .prompt-popover { max-width: calc(100vw - 24px); }
+.web-chat-pane .prompt-controls-bar {
+  position: relative;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+/* Anchor to the toolbar instead of the trigger: a trigger near either pane edge
+   must not push its menu into the adjacent conversation. */
+.web-chat-pane .prompt-control-wrapper { position: static; }
+.web-chat-pane .prompt-popover {
+  inset-inline: 0;
+  width: auto;
+  min-width: 0;
+  max-width: min(100%, 400px);
+  max-height: min(360px, 40dvh);
+  box-sizing: border-box;
+  overflow-y: auto;
+}
+
+.web-chat-pane[data-compact-composer='true'] .prompt-secondary-controls:not([hidden]) {
+  display: flex;
+  align-items: center;
+  flex: 0 0 100%;
+  flex-wrap: wrap;
+  gap: inherit;
+}
+
+.web-chat-pane .prompt-gentle-mode { margin-inline-start: 0; }
 .web-chat-pane[hidden] { display: none; }
+
+.prompt-voice-status,
+.pane-profile-feedback {
+  display: block;
+  font-size: 0.75rem;
+  color: var(--fg-muted);
+  overflow-wrap: anywhere;
+}
+
+.prompt-voice-status { margin-inline-start: 40px; }
+
 
 @media (max-width: 768px) {
   .web-chat-layout { grid-template-columns: minmax(0, 1fr); }

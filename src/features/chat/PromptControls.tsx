@@ -44,6 +44,8 @@ export interface PromptControlsProps {
   onSend?: () => void;
   onAbort?: () => void;
   globalShortcuts?: boolean;
+  /** An inactive/hidden pane must not keep an overlay open above the focused pane. */
+  activePane?: boolean;
   onSelectModel: (provider: string, modelId: string) => Promise<void>;
   onSelectThinkingLevel: (level: ThinkingLevel) => Promise<void>;
   showProjectControls?: boolean;
@@ -97,6 +99,7 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
   onSend,
   onAbort,
   globalShortcuts = true,
+  activePane = true,
   onSelectModel,
   onSelectThinkingLevel,
   showProjectControls = true,
@@ -239,6 +242,14 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
     }
   }, [secondaryControlsHidden, closePopovers]);
 
+  useEffect(() => {
+    if (activePane) return;
+    closePopovers();
+    if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
+    confirmTimerRef.current = null;
+    setIsConfirmingCancel(false);
+  }, [activePane, closePopovers]);
+
   // Close menus on outside click or handle Escape cancellation
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -270,16 +281,21 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (e.key === 'Escape') {
         if (!secondaryControlsHidden && showEnrollConfirm) {
           setShowEnrollConfirm(false);
           setEnrollError(null);
+          e.preventDefault();
           return;
         }
         if (isStatsOpen || (!secondaryControlsHidden && (
           isModelOpen || isProfileOpen || isFileAttachOpen || isMcpOpen || isExtOpen || isThinkingOpen || isCloudPopoverOpen
         ))) {
+          const expanded = toolbarRef.current?.querySelector<HTMLButtonElement>('button[aria-haspopup][aria-expanded="true"]');
+          if (expanded && toolbarRef.current?.contains(document.activeElement)) expanded.focus();
           closePopovers();
+          e.preventDefault();
           return;
         }
       }
@@ -289,7 +305,7 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
 
       const hasOverlay =
         typeof document !== 'undefined' &&
-        Boolean(document.querySelector('.file-viewer-overlay, .settings-card, .subagent-modal'));
+        Boolean(document.querySelector('.file-viewer-overlay, .settings-card, .subagent-modal, [aria-modal="true"]'));
 
       handleDoubleEscCancel(e, {
         isBusy,
@@ -300,11 +316,12 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
       });
     };
 
+    if (!globalShortcuts) return;
     document.addEventListener('mousedown', handleClickOutside);
-    if (globalShortcuts) document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('keydown', handleKeyDown);
     return () => {
       document.removeEventListener('mousedown', handleClickOutside);
-      if (globalShortcuts) document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('keydown', handleKeyDown);
     };
   }, [
     globalShortcuts,
