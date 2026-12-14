@@ -155,7 +155,9 @@ test('web split S3.1: reattach reconciles the snapshot with newer events for its
     onmessage?: (event: { data: string }) => void;
     constructor() { sources.push(this); }
     close() {}
-    emit(payload: object) { this.onmessage?.({ data: JSON.stringify({ event: 'pi://event', payload }) }); }
+    emit(payload: object, runtime: { cwd: string; sessionFile: string; runtimeId: string; sequence: number }) {
+      this.onmessage?.({ data: JSON.stringify({ event: 'pi://event', payload, runtime }) });
+    }
   }
   const win: EventTarget & { __TAURI_INTERNALS__?: any } = new EventTarget();
   const a = { cwd: '/a', sessionFile: '/a/chat.jsonl', sessionId: 'a', runtimeId: 'runtime-a' };
@@ -184,9 +186,9 @@ test('web split S3.1: reattach reconciles the snapshot with newer events for its
   for (const owner of [a, b]) await ipc.invoke('connect', { payload: { workingDirectory: owner.cwd, sessionFile: owner.sessionFile } });
   const source = sources[0];
   source.onopen?.();
-  const delta = (owner: typeof a, sequence: number, text: string) => source.emit({
-    ...owner, type: 'message_update', sequence, assistantMessageEvent: { type: 'text_delta', delta: text },
-  });
+  const delta = ({ cwd, sessionFile, sessionId, runtimeId }: typeof a, sequence: number, text: string) => source.emit({
+    cwd, sessionFile, sessionId, type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: text },
+  }, { cwd, sessionFile, runtimeId, sequence });
   pending.get('b')!();
   await setImmediate();
   delta(a, 2, 'prefix a');
@@ -206,6 +208,48 @@ test('web split S3.1: reattach reconciles the snapshot with newer events for its
     ],
     reattach: [a, b].map(owner => ({ cmd: 'connect', cwd: owner.cwd, sessionFile: owner.sessionFile, liveOnly: true, reattach: true })),
   });
+});
+
+for (const command of ['connect', 'switch_session'] as const) test(`web split S3.1: ${command} delivers only events newer than its snapshot`, { timeout: 2000 }, async (t) => {
+  const originals = { window: globalThis.window, EventSource: globalThis.EventSource, fetch: globalThis.fetch };
+  t.after(() => { Object.assign(globalThis, originals); });
+  let source: FakeSource;
+  class FakeSource {
+    onmessage?: (event: { data: string }) => void;
+    constructor() { source = this; }
+    close() {}
+  }
+  const owner = { cwd: '/a', sessionId: 'a', sessionFile: '/a/chat.jsonl', runtimeId: 'runtime-a' };
+  const partial = { role: 'assistant', id: 'assistant-a', content: 'prefix' };
+  const win: EventTarget & { __TAURI_INTERNALS__?: any } = new EventTarget();
+  const received: string[] = [];
+  let completed!: () => void;
+  const replayed = new Promise<void>(resolve => { completed = resolve; });
+  Object.assign(globalThis, { window: win, EventSource: FakeSource, fetch: async () => {
+    for (const [sequence, delta] of [[2, 'prefix'], [3, ' next']] as const) source.onmessage?.({ data: JSON.stringify({
+      event: 'pi://event', payload: {
+        cwd: owner.cwd, sessionId: owner.sessionId, sessionFile: owner.sessionFile,
+        type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta },
+      }, runtime: { runtimeId: owner.runtimeId, sequence },
+    }) });
+    return Response.json({ result: {
+      canonicalCwd: owner.cwd, sessionFile: owner.sessionFile, sessionId: owner.sessionId, runtimeId: owner.runtimeId,
+      sequence: 2, streamingMessage: partial,
+    } });
+  } });
+  initWebIpcClient();
+  win.dispatchEvent(new Event('pi:web-auth-ready'));
+  const ipc = win.__TAURI_INTERNALS__;
+  const handler = ipc.transformCallback(({ payload }: { payload: { assistantMessageEvent: { delta: string } } }) => {
+    received.push(payload.assistantMessageEvent.delta);
+    if (payload.assistantMessageEvent.delta === ' next') completed();
+  });
+  await ipc.invoke('plugin:event|listen', { event: 'pi://event', handler });
+  const session = command === 'connect' ? { sessionFile: owner.sessionFile } : { sessionPath: owner.sessionFile };
+  const result = await ipc.invoke(command, { payload: { workingDirectory: owner.cwd, ...session } });
+  received.push(result.streamingMessage.content);
+  await replayed;
+  assert.deepEqual(received, ['prefix', ' next']);
 });
 
 test('S2.1 a late A selection and creation cannot redirect B or reattach A under B', async (t) => {

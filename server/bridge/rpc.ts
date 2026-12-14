@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { getBridgeConfig, getAgnosticExecEnv } from '../config';
 import { withGithubCredentials } from '../github-credentials';
-import { broadcastSse } from './sse';
+import { broadcastSse, type RuntimeEventMetadata } from './sse';
 import { isSessionPathAllowed, resolveCrossPlatformCwd } from './paths';
 import {
   materializeProjectMcpEnforcement,
@@ -67,6 +67,7 @@ export class PiRpcSession {
   private pending = new Map<string, {
     resolve: (val: any) => void; reject: (err: any) => void;
     type: string; timer: ReturnType<typeof setTimeout> | undefined; armTimeout: () => void;
+    capture?: (response: any) => unknown;
   }>();
   private stdoutBuffer = '';
   public readonly runtimeId = randomUUID();
@@ -80,30 +81,47 @@ export class PiRpcSession {
   private pendingPrompts = new Set<string>();
   public activeJobs: string[] = [];
   private gentleMode: string | null = null;
+  private sequence = 0;
+  private streamingMessage?: Record<string, any>;
+  private streamingKey?: string;
 
   public get activity(): 'idle' | 'busy' | 'waiting' {
     if (this.pendingExtensionPrompts.size) return 'waiting';
     return this.agentRunning || this.pendingPrompts.size ? 'busy' : 'idle';
   }
 
-  private publishActivity(handledPromptId?: string) {
-    broadcastSse('pi://event', {
-      type: 'web_runtime_activity', cwd: this.cwd, sessionFile: this.sessionFile,
-      sessionId: this.sessionId, activity: this.activity, handledPromptId,
+  private owner() {
+    return { cwd: this.cwd, sessionFile: this.sessionFile, sessionId: this.sessionId };
+  }
+
+  private publishEvent(event: Record<string, unknown>, durable = true,
+    correlation?: Pick<RuntimeEventMetadata, 'assistantMessageId' | 'requestId'>) {
+    const owner = this.owner();
+    broadcastSse('pi://event', { ...event, ...owner, cwd: event.cwd || owner.cwd }, undefined, {
+      cwd: owner.cwd, sessionFile: owner.sessionFile, runtimeId: this.runtimeId,
+      ...(durable ? { sequence: ++this.sequence } : {}), ...correlation,
     });
   }
 
+  private publishStatus(status: { state: 'error' | 'disconnected'; label: string; detail: string }) {
+    broadcastSse('pi://status-change', { ...status, ...this.owner() }, undefined, { runtimeId: this.runtimeId });
+  }
+
+  private publishActivity(handledPromptId?: string) {
+    this.publishEvent({ type: 'web_runtime_activity', activity: this.activity, handledPromptId });
+  }
+
   private publishGentleMode() {
-    const { cwd, sessionId, sessionFile, gentleMode } = this;
+    const { sessionId, sessionFile, gentleMode } = this;
     if (sessionId && sessionFile) {
-      broadcastSse('pi://event', { type: 'web_gentle_mode', cwd, sessionId, sessionFile, gentleMode });
+      this.publishEvent({ type: 'web_gentle_mode', gentleMode });
     }
   }
 
   private updateSessionStatus() {
     if (this.sessionFile) {
       setSessionStatus(this.sessionFile, this.activity === 'waiting' ? 'waiting'
-        : this.activity === 'busy' || this.activeJobs.length ? 'working' : 'completed', this.sessionId);
+        : this.activity === 'busy' || this.activeJobs.length ? 'working' : 'completed', this.sessionId, this);
     }
   }
 
@@ -162,15 +180,17 @@ export class PiRpcSession {
     if (!this.removeExtensionPrompt(id)) return;
     this.syncPromptTimeouts();
     this.updateSessionStatus();
-    broadcastSse('pi://event', {
-      type: 'web_extension_ui_expired', id, cwd: this.cwd,
-      sessionFile: this.sessionFile, sessionId: this.sessionId,
-    });
+    this.publishEvent({ type: 'web_extension_ui_expired', id });
     this.publishActivity();
   }
 
   public async snapshot() {
-    const response = await this.sendCommand({ type: 'get_messages' });
+    // Capture the boundary on the RPC response line, before later lines from
+    // the same stdout chunk can mutate the runtime projection.
+    return this.sendCommand({ type: 'get_messages' }, 15000, response => this.captureSnapshot(response));
+  }
+
+  private captureSnapshot(response: any) {
     if (response.success === false) throw new Error(response.error || 'Unable to read live messages');
     const now = Date.now();
     for (const [id, deadline] of this.dialogDeadlines) {
@@ -178,6 +198,8 @@ export class PiRpcSession {
     }
     return {
       messages: response.data?.messages || [],
+      sequence: this.sequence,
+      streamingMessage: this.streamingMessage,
       activeJobs: [...this.activeJobs],
       gentleMode: this.gentleMode,
       activity: this.activity,
@@ -202,7 +224,12 @@ export class PiRpcSession {
     this.clearExtensionPrompts();
     this.pendingPrompts.clear();
     this.agentRunning = false;
+    this.streamingMessage = undefined;
+    this.streamingKey = undefined;
     if (this.child) {
+      // Explicit termination also publishes ownership; the retired child's exit
+      // listener is intentionally ignored after the process is detached.
+      this.publishStatus({ state: 'disconnected', label: 'Disconnected', detail: 'Pi RPC process stopped' });
       try {
         this.child.kill();
       } catch {}
@@ -319,14 +346,7 @@ export class PiRpcSession {
       if (this.child !== childProc) return;
       this.gentleMode = null;
       console.warn('[Pi RPC subprocess error]:', err);
-      broadcastSse('pi://status-change', {
-        state: 'error',
-        label: 'Process Error',
-        detail: `Failed to spawn Pi RPC: ${err.message}`,
-        cwd: this.cwd,
-        sessionId: this.sessionId,
-        sessionFile: this.sessionFile,
-      });
+      this.publishStatus({ state: 'error', label: 'Process Error', detail: `Failed to spawn Pi RPC: ${err.message}` });
     });
 
     this.child.stdout?.on('data', (chunk) => {
@@ -363,23 +383,22 @@ export class PiRpcSession {
       this.gentleMode = null;
       this.pendingPrompts.clear();
       this.agentRunning = false;
+      this.streamingMessage = undefined;
+      this.streamingKey = undefined;
       console.log(`[Pi CLI exit] code: ${code}, signal: ${signal}`);
       if (this.sessionFile) {
         const norm = path.resolve(this.sessionFile);
         const currentStat = sessionStatusMap.get(norm);
         if (currentStat === 'working' || currentStat === 'waiting') {
-          setSessionStatus(this.sessionFile, 'completed', this.sessionId);
+          setSessionStatus(this.sessionFile, 'completed', this.sessionId, this);
         }
       }
       this.child = null;
       this.rejectPendingCommands();
-      broadcastSse('pi://status-change', {
+      this.publishStatus({
         state: code === 0 ? 'disconnected' : 'error',
         label: code === 0 ? 'Disconnected' : 'Process Error',
         detail: code === 0 ? 'Pi RPC process exited' : `Pi RPC process exited (${signal || code})`,
-        cwd: this.cwd,
-        sessionId: this.sessionId,
-        sessionFile: this.sessionFile,
       });
     });
 
@@ -392,7 +411,8 @@ export class PiRpcSession {
         this.sessionFile = stateRes.data.sessionFile || null;
         this.modelInfo = stateRes.data.model || null;
         if (stateRes.data.isStreaming) this.agentRunning = true;
-        // An extension may publish during startup, before get_state confirms the owner.
+        // Publish runtime identity only after the authoritative handshake.
+        if (this.sessionId && this.sessionFile) this.publishEvent({ type: 'web_runtime_ready' }, false);
         if (this.gentleMode !== null) this.publishGentleMode();
       }
     } catch (e) {
@@ -400,7 +420,7 @@ export class PiRpcSession {
     }
   }
 
-  public async sendCommand(cmd: any, timeoutMs = 15000): Promise<any> {
+  public async sendCommand(cmd: any, timeoutMs = 15000, capture?: (response: any) => unknown): Promise<any> {
     if (!this.isAlive() || !this.child?.stdin) {
       throw new Error('Pi CLI subprocess is not running');
     }
@@ -411,7 +431,7 @@ export class PiRpcSession {
 
     return new Promise((resolve, reject) => {
       const req = {
-        resolve, reject, type: cmd.type, timer: undefined as ReturnType<typeof setTimeout> | undefined,
+        resolve, reject, capture, type: cmd.type, timer: undefined as ReturnType<typeof setTimeout> | undefined,
         armTimeout: () => {
           req.timer = setTimeout(() => {
             this.pending.delete(id);
@@ -459,16 +479,16 @@ export class PiRpcSession {
           this.publishActivity(data.id);
         }
       }
-      p.resolve(data);
+      try { p.resolve(p.capture ? p.capture(data) : data); }
+      catch (error) { p.reject(error); }
       return;
     }
 
     // These fire-and-forget frames neither acknowledge prompts nor create dialogs.
     if (data.type === 'extension_ui_request') {
       if (data.method === 'notify') {
-        const owner = { cwd: this.cwd, sessionId: this.sessionId, sessionFile: this.sessionFile };
-        if (owner.sessionId && owner.sessionFile && typeof data.message === 'string' && data.message.trim()) {
-          broadcastSse('pi://event', { ...data, ...owner });
+        if (this.sessionId && this.sessionFile && typeof data.message === 'string' && data.message.trim()) {
+          this.publishEvent({ ...data, cwd: this.cwd }, false);
         }
         return;
       }
@@ -481,11 +501,34 @@ export class PiRpcSession {
 
     // 2. If it's an event (type: message_start, message_update, tool_*, agent_*, etc.), broadcast to SSE!
     if (data.type) {
-      if (!data.cwd) {
-        data.cwd = this.cwd;
+      const owner = this.owner();
+      data = { ...data, ...owner, cwd: data.cwd || owner.cwd };
+      let assistantMessageId: string | undefined;
+      let requestId: string | undefined;
+      if ((data.type === 'message_start' || data.type === 'message_update') && data.message?.role === 'assistant') {
+        this.streamingKey = data.message.id || this.streamingKey || randomUUID();
+        assistantMessageId = this.streamingKey;
+        this.streamingMessage = { ...data.message, id: assistantMessageId };
+      } else if (data.type === 'message_start' && data.message?.role === 'user' && typeof data.message.requestId === 'string') {
+        requestId = data.message.requestId;
+      } else if (data.type === 'message_update' && this.streamingMessage) {
+        const update = data.assistantMessageEvent;
+        const delta = update?.type === 'text_delta' && typeof update.delta === 'string' ? update.delta : '';
+        const thinking = update?.type === 'thinking_delta' && typeof update.delta === 'string' ? update.delta : '';
+        const content = this.streamingMessage.content;
+        const blocks = Array.isArray(content) ? [...content] : content ? [{ type: 'text', text: content }] : [];
+        const type = delta ? 'text' : 'thinking';
+        if (delta || thinking) {
+          const index = update?.contentIndex ?? Math.max(0, blocks.length - 1);
+          const previous = blocks[index]?.type === type ? blocks[index][type] : '';
+          blocks[index] = { type, [type]: (previous ?? '') + (delta || thinking) };
+          this.streamingMessage = { ...this.streamingMessage, content: blocks };
+        }
+      } else if (data.type === 'message_end' && data.message?.role === 'assistant') {
+        assistantMessageId = this.streamingKey;
+        this.streamingMessage = undefined;
+        this.streamingKey = undefined;
       }
-      data.sessionFile = this.sessionFile;
-      data.sessionId = this.sessionId;
 
       const jobChange = parseJobChange(data);
       if (jobChange) {
@@ -516,24 +559,20 @@ export class PiRpcSession {
       if (data.type === 'agent_start' || data.type === 'message_end' || data.type === 'tool_execution_end' || (data.type === 'extension_ui_request' && data.method === 'setWidget')) {
         dispatchPushNotificationHooks(data);
       }
-      broadcastSse('pi://event', data);
+      this.publishEvent(data, true, { assistantMessageId, requestId });
 
       // When Pi CLI finishes a turn (agent_end without willRetry), also emit agent_settled
       // so the frontend reducer transitions agentActivity from 'busy' back to 'idle'.
       if (data.type === 'agent_settled' || (data.type === 'agent_end' && !data.willRetry)) {
         this.agentRunning = false;
+        this.streamingMessage = undefined;
+        this.streamingKey = undefined;
         this.clearExtensionPrompts();
         this.syncPromptTimeouts();
         this.updateSessionStatus();
         if (this.sessionFile) invalidateSessionParseCache(this.sessionFile);
         if (data.type === 'agent_settled') return;
-        broadcastSse('pi://event', {
-          type: 'agent_settled',
-          messages: data.messages,
-          cwd: this.cwd,
-          sessionFile: this.sessionFile,
-          sessionId: this.sessionId,
-        });
+        this.publishEvent({ type: 'agent_settled', messages: data.messages });
         dispatchPushNotificationHooks({
           type: 'agent_settled',
           messages: data.messages,
@@ -795,7 +834,7 @@ export function handleStopSession(args: any = {}) {
   const rpc = requireLiveTurnTarget(target.file, target.rpc);
   rpc.kill();
   sessionPool.delete(target.file);
-  setSessionStatus(target.file, 'completed', rpc.sessionId);
+  setSessionStatus(target.file, 'completed', rpc.sessionId, rpc);
   return null;
 }
 

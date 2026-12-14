@@ -413,7 +413,7 @@ test('S1.2 an old runtime identity cannot command a replacement at the same sess
   assert.deepEqual(await sendPromptPi('current-send', 'Current runtime', invoke, undefined, undefined,
     { ...stale, runtimeId: replacement.runtimeId }), { id: 'current-send' });
   assert.equal(first.commands.some(command => command.id === 'current-send'), false);
-  assert.equal(second.commands.at(-1)?.id, 'current-send');
+  assert.equal(second.commands[second.commands.length - 1]?.id, 'current-send');
 });
 
 test('S1–S2 projects owned Pi notify and Gentle setStatus without replaying notices', async (t) => {

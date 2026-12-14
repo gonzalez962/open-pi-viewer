@@ -23,8 +23,25 @@ export function initWebIpcClient(): void {
   let nextCallbackId = 1;
   const callbacks = new Map<number, (payload: any) => void>();
   const eventListeners = new Map<string, Set<number>>();
-  const attachedSessions = new Map<string, { payload: { workingDirectory: string; sessionFile: string }; sessionId?: string }>();
+  type Attachment = { payload: { workingDirectory: string; sessionFile: string }; sessionId?: string; runtimeId?: string; sequence?: number };
+  type Frame = { event: string; payload: any };
+  const attachedSessions = new Map<string, Attachment>();
+  const reattaching = new Map<string, { attachment: Attachment; frames: Frame[] }>();
+  // Ordinary connect/switch can race the existing SSE stream too. Buffer only
+  // its cwd while the RPC settles, then replay after the caller applies hydration.
+  const selecting = new Map<string, { frames: Frame[]; overflowed: boolean }>();
   const attachmentKey = (cwd: string, file: string) => JSON.stringify([cwd, file]);
+  const rememberAttachment = (next: Attachment) => {
+    const key = attachmentKey(next.payload.workingDirectory, next.payload.sessionFile);
+    const previous = attachedSessions.get(key);
+    // A second selection of the same running session is not a new attachment.
+    if (previous?.sessionId === next.sessionId && previous?.runtimeId === next.runtimeId && previous) {
+      previous.payload = next.payload;
+      if (next.sequence !== undefined) previous.sequence = Math.max(previous.sequence ?? 0, next.sequence);
+    } else {
+      attachedSessions.set(key, next);
+    }
+  };
   let foreground: { cwd: string; sessionFile: string } | null = null;
   let foregroundSelection = 0;
   let connectRequest = 0;
@@ -32,9 +49,54 @@ export function initWebIpcClient(): void {
     eventListeners.get(event)?.forEach((id) => callbacks.get(id)?.({ event, id, payload }));
   };
 
+  const acceptFrame = ({ event, payload }: Frame) => {
+    if (event === 'viewer://storage_updated' && payload) {
+      window.dispatchEvent(new CustomEvent(event, { detail: payload }));
+    }
+    if ((event === 'pi://event' || event === 'pi://status-change') && payload?.cwd && payload.sessionFile && payload.runtimeId) {
+      const selection = selecting.get(payload.cwd);
+      if (selection && !selection.overflowed) {
+        if (selection.frames.length < 2000) {
+          selection.frames.push({ event, payload });
+          return;
+        }
+        selection.overflowed = true;
+        for (const frame of selection.frames.splice(0)) acceptFrame(frame);
+      }
+      const key = attachmentKey(payload.cwd, payload.sessionFile);
+      const attachment = attachedSessions.get(key);
+      if (attachment && (!attachment.sessionId || attachment.sessionId === payload.sessionId)) {
+        if (attachment.runtimeId && attachment.runtimeId !== payload.runtimeId) return;
+        const reattach = reattaching.get(key);
+        if (reattach?.attachment === attachment) {
+          if (reattach.frames.length < 2000) {
+            reattach.frames.push({ event, payload });
+            return;
+          }
+          // Do not let a stalled snapshot retain unbounded streaming data.
+          // Abandon it and deliver the live frames rather than overwriting them later.
+          reattaching.delete(key);
+          reattach.frames.forEach(acceptFrame);
+        }
+        if (event === 'pi://status-change' && (payload.state === 'disconnected' || payload.state === 'error')) {
+          attachedSessions.delete(key);
+        } else {
+          attachment.runtimeId ??= payload.runtimeId;
+          if (Number.isSafeInteger(payload.sequence)) {
+            if (attachment.sequence !== undefined && payload.sequence <= attachment.sequence) return;
+            attachment.sequence = payload.sequence;
+          }
+        }
+      }
+    }
+    publish(event, payload);
+  };
+
   // Reconnect after authorization so the stream adopts the new HttpOnly session.
   let sse: EventSource | null = null;
   const closeEvents = (): void => {
+    selecting.clear();
+    reattaching.clear();
     if (sse) {
       sse.close();
       sse = null;
@@ -42,45 +104,68 @@ export function initWebIpcClient(): void {
   };
 
   const connectEvents = (ready?: () => void): void => {
-    sse?.close();
+    closeEvents();
     const stream = new EventSource('/api/events');
     sse = stream;
     stream.onopen = () => {
+      if (sse !== stream) return;
       ready?.();
       // Refresh live state and pending dialogs; transient notices are never replayed.
       for (const [key, attachment] of attachedSessions.entries()) {
-        const { payload, sessionId } = attachment;
+        const { payload, sessionId, runtimeId } = attachment;
+        const previous = reattaching.get(key);
+        const request = { attachment, frames: previous?.attachment === attachment ? previous.frames : [] };
+        reattaching.set(key, request);
+        const finish = () => {
+          if (sse !== stream || reattaching.get(key) !== request) return false;
+          reattaching.delete(key);
+          return attachedSessions.get(key) === attachment;
+        };
         void win.__TAURI_INTERNALS__.invoke('connect', { payload: { ...payload, liveOnly: true }, __reattach: true }).then((snapshot: any) => {
-          if (sse !== stream || attachedSessions.get(key) !== attachment) return;
+          if (!finish()) return;
           const sameLocation = snapshot.canonicalCwd === payload.workingDirectory && snapshot.sessionFile === payload.sessionFile;
-          const replaced = sameLocation && sessionId && typeof snapshot.sessionId === 'string' &&
-            snapshot.sessionId.trim() && snapshot.sessionId !== sessionId;
-          if (snapshot.unavailable || replaced) {
+          const replaced = sameLocation && (
+            (sessionId && snapshot.sessionId && snapshot.sessionId !== sessionId) ||
+            (runtimeId && snapshot.runtimeId && snapshot.runtimeId !== runtimeId));
+          if (sameLocation && (snapshot.unavailable || replaced)) {
             attachedSessions.delete(key);
-            publish('pi://status-change', { state: 'disconnected', cwd: payload.workingDirectory, sessionFile: payload.sessionFile, sessionId, label: 'Disconnected', detail: snapshot.unavailable ? 'Session is no longer running' : 'Session has been replaced' });
+            publish('pi://status-change', { state: 'disconnected', cwd: payload.workingDirectory, sessionFile: payload.sessionFile, sessionId,
+              ...(runtimeId ? { runtimeId } : {}), label: 'Disconnected', detail: snapshot.unavailable ? 'Session is no longer running' : 'Session has been replaced' });
             return;
           }
-          if (!sameLocation || (sessionId && snapshot.sessionId !== sessionId)) return;
-          publish('pi://event', { ...snapshot, type: 'runtime_snapshot', cwd: snapshot.canonicalCwd });
-        }).catch((error: unknown) => console.warn('[Web IPC reattach]', error));
+          if (sameLocation && (!sessionId || snapshot.sessionId === sessionId) &&
+              (!runtimeId || snapshot.runtimeId === runtimeId) &&
+              (attachment.sequence === undefined || snapshot.sequence >= attachment.sequence)) {
+            attachment.runtimeId ??= snapshot.runtimeId;
+            if (Number.isSafeInteger(snapshot.sequence)) attachment.sequence = snapshot.sequence;
+            publish('pi://event', { ...snapshot, type: 'runtime_snapshot', cwd: snapshot.canonicalCwd });
+          }
+          // Snapshot covers durable conversation frames only. Notices and status
+          // changes are live-only; they must not be replayed by the snapshot itself.
+          request.frames.forEach(acceptFrame);
+        }).catch((error: unknown) => {
+          if (!finish()) return;
+          request.frames.forEach(acceptFrame);
+          console.warn('[Web IPC reattach]', error);
+        });
       }
     };
     sse.onmessage = (e) => {
       try {
         const msg = JSON.parse(e.data);
         if (!msg || !msg.event) return;
-        if (msg.event === 'viewer://storage_updated' && msg.payload) {
-          window.dispatchEvent(new CustomEvent('viewer://storage_updated', { detail: msg.payload }));
-        }
-        const set = eventListeners.get(msg.event);
-        if (set && set.size > 0) {
-          set.forEach((handlerId) => {
-            const cb = callbacks.get(handlerId);
-            if (cb) {
-              cb({ event: msg.event, id: handlerId, payload: msg.payload });
-            }
-          });
-        }
+        if (sse !== stream) return;
+        const { event, payload, runtime } = msg;
+        if ((event === 'pi://event' || event === 'pi://status-change') && typeof runtime?.runtimeId === 'string') {
+          // Keep wire payloads backward compatible; only the web shim projects
+          // authoritative envelope identity and ordering onto viewer events.
+          acceptFrame({ event, payload: {
+            ...payload, cwd: runtime.cwd ?? payload?.cwd, sessionFile: runtime.sessionFile ?? payload?.sessionFile,
+            runtimeId: runtime.runtimeId, sequence: runtime.sequence, requestId: runtime.requestId,
+            ...(runtime.assistantMessageId && payload?.message?.role === 'assistant' && !payload.message.id
+              ? { message: { ...payload.message, id: runtime.assistantMessageId } } : {}),
+          } });
+        } else acceptFrame({ event, payload });
       } catch {}
     };
     sse.onerror = () => {
@@ -192,53 +277,81 @@ export function initWebIpcClient(): void {
         args = { ...args, payload: { ...payload, ...foreground } };
       }
 
-      const res = await fetch('/api/ipc', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ cmd, args: args || {} }),
-      });
+      const openingCwd = connection !== undefined ? requestedCwd : selectionCwd;
+      const opening = openingCwd ? { frames: selecting.get(openingCwd)?.frames ?? [], overflowed: false } : undefined;
+      if (openingCwd && opening) selecting.set(openingCwd, opening);
+      const finishOpening = () => {
+        if (!openingCwd || !opening) return;
+        if (opening.frames.length === 0) {
+          if (selecting.get(openingCwd) === opening) selecting.delete(openingCwd);
+          return;
+        }
+        // Let the awaiting caller enqueue SESSION_READY before replaying deltas.
+        setTimeout(() => {
+          if (selecting.get(openingCwd) !== opening) return;
+          selecting.delete(openingCwd);
+          opening.frames.forEach(acceptFrame);
+        }, 0);
+      };
+      try {
+        const unknownDelivery = (error: unknown) => {
+          if (cmd !== 'send_prompt') throw error;
+          const unknown = new Error(error instanceof Error ? error.message : String(error));
+          unknown.name = 'WebIpcDeliveryUnknown';
+          throw unknown;
+        };
+        const res = await fetch('/api/ipc', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ cmd, args: args || {} }),
+        }).catch(unknownDelivery);
 
-      if (!res.ok) {
-        if (res.status === 401) {
-          closeEvents();
-          if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
-            const authRequiredEvent =
-              typeof CustomEvent !== 'undefined'
-                ? new CustomEvent('pi:web-auth-required')
-                : new Event('pi:web-auth-required');
-            window.dispatchEvent(authRequiredEvent);
+        if (!res.ok) {
+          if (res.status === 401) {
+            closeEvents();
+            if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+              const authRequiredEvent =
+                typeof CustomEvent !== 'undefined'
+                  ? new CustomEvent('pi:web-auth-required')
+                  : new Event('pi:web-auth-required');
+              window.dispatchEvent(authRequiredEvent);
+            }
+          }
+          const error = new Error(`Web IPC HTTP error ${res.status}`);
+          if (res.status >= 500) unknownDelivery(error);
+          throw error;
+        }
+
+        const data = await res.json().catch(unknownDelivery);
+        if (data.error) {
+          throw new Error(data.error);
+        }
+        if (connection !== undefined && data.result?.sessionFile && !data.result?.unavailable) {
+          if (connection === connectRequest) foreground = { cwd: data.result.canonicalCwd, sessionFile: data.result.sessionFile };
+          rememberAttachment({
+            payload: { ...(args as any)?.payload, sessionFile: data.result.sessionFile, workingDirectory: data.result.canonicalCwd },
+            sessionId: data.result.sessionId, runtimeId: data.result.runtimeId, sequence: data.result.sequence,
+          });
+        }
+        if (cmd === 'stop_session' && (args as any)?.payload?.sessionFile) {
+          const file = (args as any).payload.sessionFile;
+          for (const [key, attached] of attachedSessions) {
+            if ((attached.payload as any)?.sessionFile === file) attachedSessions.delete(key);
           }
         }
-        throw new Error(`Web IPC HTTP error ${res.status}`);
-      }
-
-      const data = await res.json();
-      if (data.error) {
-        throw new Error(data.error);
-      }
-      if (connection !== undefined && data.result?.sessionFile && !data.result?.unavailable) {
-        if (connection === connectRequest) foreground = { cwd: data.result.canonicalCwd, sessionFile: data.result.sessionFile };
-        attachedSessions.set(attachmentKey(data.result.canonicalCwd, data.result.sessionFile), {
-          payload: { ...(args as any)?.payload, sessionFile: data.result.sessionFile, workingDirectory: data.result.canonicalCwd },
-          sessionId: data.result.sessionId,
-        });
-      }
-      if (cmd === 'stop_session' && (args as any)?.payload?.sessionFile) {
-        const file = (args as any).payload.sessionFile;
-        for (const [key, attached] of attachedSessions) {
-          if ((attached.payload as any)?.sessionFile === file) attachedSessions.delete(key);
+        if (selectsSession && data.result?.sessionFile && !data.result?.error && !data.result?.cancelled) {
+          const cwd = data.result.canonicalCwd || selectionCwd;
+          if (cwd) {
+            const selected = { cwd, sessionFile: data.result.sessionFile };
+            rememberAttachment({ payload: { workingDirectory: cwd, sessionFile: selected.sessionFile }, sessionId: data.result.sessionId, runtimeId: data.result.runtimeId, sequence: data.result.sequence });
+            if (foreground === selectionOrigin && selectionRequest === foregroundSelection &&
+              selectionOrigin && isSameProjectPath(selectionOrigin.cwd, cwd)) foreground = selected;
+          }
         }
+        return data.result;
+      } finally {
+        finishOpening();
       }
-      if (selectsSession && data.result?.sessionFile && !data.result?.error && !data.result?.cancelled) {
-        const cwd = data.result.canonicalCwd || selectionCwd;
-        if (cwd) {
-          const selected = { cwd, sessionFile: data.result.sessionFile };
-          attachedSessions.set(attachmentKey(cwd, selected.sessionFile), { payload: { workingDirectory: cwd, sessionFile: selected.sessionFile }, sessionId: data.result.sessionId });
-          if (foreground === selectionOrigin && selectionRequest === foregroundSelection &&
-            selectionOrigin && isSameProjectPath(selectionOrigin.cwd, cwd)) foreground = selected;
-        }
-      }
-      return data.result;
     },
   };
 
