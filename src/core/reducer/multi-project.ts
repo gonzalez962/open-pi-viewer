@@ -1,17 +1,29 @@
 import { chatReducer, type ChatAction } from './index';
 import { INITIAL_STATE } from './initial-state';
 import type { ChatSessionState } from '../types/chat-state';
+import { isSameProjectPath } from '../project-registry';
 
 export interface MultiProjectChatState {
   activeProjectId: string | null;
   projects: Record<string, ChatSessionState>;
 }
 
+export interface ConversationScope {
+  sessionId?: string | null;
+  sessionFile?: string | null;
+  runtimeId?: string;
+  epoch?: number;
+  /** A verified live event can bind a previously cold session. */
+  bindRuntime?: boolean;
+}
+
+export type ProjectChatAction = ChatAction & { targetProjectId?: string; conversation?: ConversationScope };
+
 export type MultiProjectAction =
   | { type: 'SET_ACTIVE_PROJECT'; payload: { projectId: string } }
   | { type: 'REMOVE_PROJECT_STATE'; payload: { projectId: string } }
   | { type: 'INIT_PROJECT_STATE'; payload: { projectId: string; state?: ChatSessionState } }
-  | (ChatAction & { targetProjectId?: string });
+  | ProjectChatAction;
 
 /**
  * Creates the initial multi-project chat state.
@@ -98,7 +110,24 @@ export function multiProjectChatReducer(
   }
 
   const prevProjectState = state.projects[targetId] ?? INITIAL_STATE;
-  const nextProjectState = chatReducer(prevProjectState, action as ChatAction);
+  const scope = action.conversation;
+  if (scope && (!action.targetProjectId || !state.projects[targetId] ||
+      (scope.sessionId !== undefined && scope.sessionId !== prevProjectState.sessionId) ||
+      (scope.sessionFile !== undefined && scope.sessionFile !== prevProjectState.sessionFile &&
+        (!scope.sessionFile || !prevProjectState.sessionFile || !isSameProjectPath(scope.sessionFile, prevProjectState.sessionFile))) ||
+      (scope.runtimeId && prevProjectState.runtimeId && scope.runtimeId !== prevProjectState.runtimeId) ||
+      (scope.bindRuntime && scope.runtimeId && !prevProjectState.runtimeId && prevProjectState.connectionStatus !== 'connected') ||
+      (scope.epoch !== undefined && scope.epoch !== (prevProjectState.conversationEpoch ?? 0)))) return state;
+
+  const owned = scope?.bindRuntime && scope.runtimeId && !prevProjectState.runtimeId
+    ? { ...prevProjectState, runtimeId: scope.runtimeId } : prevProjectState;
+  let nextProjectState = chatReducer(owned, action);
+  if (nextProjectState.sessionId !== prevProjectState.sessionId || nextProjectState.sessionFile !== prevProjectState.sessionFile ||
+      (prevProjectState.runtimeId && prevProjectState.runtimeId !== nextProjectState.runtimeId) ||
+      (prevProjectState.connectionStatus === 'connected' && nextProjectState.connectionStatus !== 'connected') ||
+      action.type === 'SWITCH_SESSION_SUCCESS' || action.type === 'NEW_SESSION_SUCCESS' || action.type === 'NEW_CONVERSATION_SUCCESS') {
+    nextProjectState = { ...nextProjectState, conversationEpoch: (prevProjectState.conversationEpoch ?? 0) + 1 };
+  }
 
   if (nextProjectState === prevProjectState) {
     return state;

@@ -28,8 +28,9 @@ import {
   isSupportedDialogExtensionUiRequest,
   type ExtensionUiDialogAdapter,
 } from '@core/protocol';
-import type { ChatAction } from '@core/reducer';
-import { hydrateChatMessages, normalizeWorkingDirectory, updateSessionHasMessages } from '@core/session';
+import type { ChatAction, ConversationScope, ProjectChatAction } from '@core/reducer';
+import { convertRpcMessageToChatMessage, hydrateChatMessages, loadSessionRecord, normalizeWorkingDirectory, updateSessionHasMessages } from '@core/session';
+import { isSameProjectPath } from '@core/project-registry';
 import { TurnDurationTracker, turnOwner } from './turn-duration';
 import { parseQuestionStepInfo } from '@features/chat/hooks/useExtensionUiDialog';
 import type {
@@ -43,6 +44,7 @@ import type {
 import type { ConnectConfig } from '@core/types/connection';
 import type { SessionPersistenceStatus } from '@core/types/sessions';
 import type { SessionStats } from '@core/types/models';
+import type { ChatSessionState } from '@core/types/chat-state';
 
 export interface ProjectAttentionEvent {
   projectId: string;
@@ -55,7 +57,8 @@ export interface SessionEventControllerOptions {
   getCurrentSessionId: () => string | null;
   /** Resolve the selected conversation of the event's project, not the active dock item. */
   getProjectSessionId?: (projectId: string) => string | null;
-  dispatch: (action: ChatAction & { targetProjectId?: string }) => void;
+  getProjectConversation?: (projectId: string) => Pick<ChatSessionState, 'sessionId' | 'sessionFile' | 'runtimeId' | 'conversationEpoch'> | undefined;
+  dispatch: (action: ProjectChatAction) => void;
   resolveTargetProjectId?: (cwd?: string) => string | undefined;
   checkPersistenceFn?: () => Promise<SessionPersistenceStatus>;
   refreshSessionStatsFn?: (owner: { workingDirectory: string; sessionId?: string; sessionFile?: string }) => Promise<SessionStats | null>;
@@ -90,8 +93,8 @@ interface QuestionTool {
   args: unknown;
 }
 
-function dialogRequestKey(cwd: string | undefined, owner: string | null | undefined, id: string): string {
-  return `${normalizeWorkingDirectory(cwd ?? '')}\0${owner ?? ''}\0${id}`;
+function dialogRequestKey(cwd: string | undefined, owner: string | null | undefined, id: string, runtimeId?: string): string {
+  return JSON.stringify([normalizeWorkingDirectory(cwd ?? ''), owner, runtimeId, id]);
 }
 
 interface PendingDialogRequest {
@@ -99,6 +102,16 @@ interface PendingDialogRequest {
   cwd?: string;
   method?: string;
   sessionFile?: string;
+  runtimeId?: string;
+}
+
+type WebDialogOwner = Parameters<NonNullable<ExtensionUiDialogAdapter['retireWebDialogs']>>[0];
+
+function webDialogOwner(event: { cwd?: unknown; sessionFile?: unknown; sessionId?: unknown; runtimeId?: unknown }): WebDialogOwner | undefined {
+  if (typeof event.cwd !== 'string' || !event.cwd.trim() || typeof event.sessionFile !== 'string' || !event.sessionFile.trim() ||
+      typeof event.runtimeId !== 'string' || !event.runtimeId.trim()) return;
+  return { cwd: event.cwd, sessionFile: event.sessionFile, runtimeId: event.runtimeId,
+    sessionId: typeof event.sessionId === 'string' ? event.sessionId : undefined };
 }
 
 function isQuestionTool(name: unknown): name is QuestionToolName {
@@ -109,6 +122,7 @@ export interface PendingPromptSnapshot {
   cwd?: string;
   sessionId?: string;
   sessionFile?: string;
+  runtimeId?: string;
   messages?: unknown[];
   pendingExtensionPrompts?: ExtensionUiRequest[];
 }
@@ -176,6 +190,23 @@ export class SessionEventController {
     return this.options.resolveTargetProjectId
       ? this.options.resolveTargetProjectId(cwd)
       : undefined;
+  }
+
+  private retireWebDialogs(owner: WebDialogOwner, pendingIds?: ReadonlySet<string>) {
+    for (const [key, req] of this.pendingDialogRequests) {
+      if (req.runtimeId === owner.runtimeId && req.cwd && isSameProjectPath(req.cwd, owner.cwd) &&
+          req.sessionFile && isSameProjectPath(req.sessionFile, owner.sessionFile) && !pendingIds?.has(req.id)) {
+        this.pendingDialogRequests.delete(key);
+      }
+    }
+    this.dialogAdapter.retireWebDialogs?.(owner, pendingIds);
+  }
+
+  private rememberWebHistory(cwd: string, sessionId: string, sessionFile: string) {
+    const { record } = loadSessionRecord(cwd);
+    if (!record || record.hasMessages || record.sessionId !== sessionId || !isSameProjectPath(record.sessionFile, sessionFile)) return;
+    const result = (this.options.updateSessionMarkerFn ?? updateSessionHasMessages)(cwd, true);
+    if (!result.success && result.error) this.options.onStorageWarning?.(result.error);
   }
 
   private observeQuestionTool(event: RpcEventBase): void {
@@ -252,6 +283,31 @@ export class SessionEventController {
    */
   public handleEvent(event: RpcEventBase): void {
     const eventType = event.type;
+    const web = isWebShim();
+    const targetProjectId = this.resolveTargetProjectId(event.cwd);
+    const selected = targetProjectId ? this.options.getProjectConversation?.(targetProjectId) : undefined;
+    const eventSessionId = typeof event.sessionId === 'string' ? event.sessionId : undefined;
+    const eventSessionFile = typeof event.sessionFile === 'string' ? event.sessionFile : undefined;
+    const owner = web ? webDialogOwner({ ...event, sessionFile: eventSessionFile, sessionId: eventSessionId }) : undefined;
+    const currentSessionId = targetProjectId && this.options.getProjectSessionId
+      ? this.options.getProjectSessionId(targetProjectId) : this.options.getCurrentSessionId();
+    const isCurrentSession = !eventSessionId || !currentSessionId || eventSessionId === currentSessionId;
+    const scoped = web && eventType !== 'session_status_changed';
+    if (web && this.options.resolveTargetProjectId && (!targetProjectId || !event.cwd?.trim())) return;
+    if (scoped && (!event.cwd?.trim() || !eventSessionId?.trim() || !eventSessionFile?.trim() ||
+        (this.options.resolveTargetProjectId && !targetProjectId))) return;
+    if (eventType === 'web_runtime_ready') {
+      if (owner && targetProjectId && eventSessionId) this.options.dispatch({ type: 'WEB_RUNTIME_READY', targetProjectId,
+        conversation: { sessionId: eventSessionId, sessionFile: owner.sessionFile, runtimeId: owner.runtimeId, bindRuntime: true } });
+      return;
+    }
+    if (selected && scoped && isCurrentSession && selected.sessionId &&
+        (!selected.sessionFile || !eventSessionFile || !isSameProjectPath(selected.sessionFile, eventSessionFile) ||
+          (selected.runtimeId && selected.runtimeId !== owner?.runtimeId))) return;
+    const conversation: ConversationScope | undefined = scoped && targetProjectId && eventSessionId && eventSessionFile
+      ? { sessionId: eventSessionId, sessionFile: eventSessionFile, runtimeId: owner?.runtimeId, bindRuntime: true } : undefined;
+    const dispatch = (action: ProjectChatAction) => this.options.dispatch(
+      conversation ? { ...action, conversation } : action);
     this.observeQuestionTool(event);
     const notificationCwd = typeof event.cwd === 'string' && event.cwd.trim()
       ? event.cwd.trim()
@@ -274,7 +330,6 @@ export class SessionEventController {
     };
     const outcome = this.outcomeTracker.observe({ ...event, cwd: notificationCwd });
     const notificationEvent = this.completions.observe({ ...event, cwd: notificationCwd }, outcome);
-    const targetProjectId = this.resolveTargetProjectId(event.cwd as string | undefined);
     const attentionSessionId = typeof event.sessionId === 'string' ? event.sessionId : undefined;
     const attentionKey = JSON.stringify([targetProjectId ?? '', attentionSessionId ?? event.sessionFile ?? '']);
     if (eventType === 'agent_start') this.attentionTurns.delete(attentionKey);
@@ -297,7 +352,6 @@ export class SessionEventController {
     if (jobChange && jobSessionId) {
       this.options.dispatch({ type: 'JOB_CHANGE', payload: { sessionId: jobSessionId, change: jobChange }, targetProjectId });
     }
-    const web = isWebShim();
     if (eventType === 'web_gentle_mode' || (web && eventType === 'extension_ui_request' && event.method === 'notify')) {
       if (!web || !targetProjectId || typeof event.cwd !== 'string' || !event.cwd.trim() ||
           typeof event.sessionId !== 'string' || !event.sessionId.trim() ||
@@ -305,12 +359,12 @@ export class SessionEventController {
       const owner = { sessionId: event.sessionId, sessionFile: event.sessionFile };
       if (eventType === 'web_gentle_mode') {
         if (event.gentleMode === null || (typeof event.gentleMode === 'string' && event.gentleMode.trim())) {
-          this.options.dispatch({ type: 'WEB_GENTLE_MODE', targetProjectId, payload: { ...owner, gentleMode: event.gentleMode } });
+          dispatch({ type: 'WEB_GENTLE_MODE', targetProjectId, payload: { ...owner, gentleMode: event.gentleMode } });
         }
       } else if (typeof event.message === 'string' && event.message.trim()) {
         // Suppress the exact routine info notice, not warnings or unclassified output.
         if (event.notifyType === 'info' && /^Skill registry refreshed \([0-9]+ skills\)$/.test(event.message)) return;
-        this.options.dispatch({ type: 'WEB_COMMAND_NOTICE', targetProjectId, payload: { ...owner, content: event.message } });
+        dispatch({ type: 'WEB_COMMAND_NOTICE', targetProjectId, payload: { ...owner, content: event.message } });
       }
       return;
     }
@@ -325,7 +379,9 @@ export class SessionEventController {
         this.options.dispatch({ type: 'JOB_SNAPSHOT', payload: { sessionId: event.sessionId, jobs: event.activeJobs as string[] }, targetProjectId });
       }
       if (!selected || !event.sessionId || selected === event.sessionId) {
-        this.options.dispatch({
+        const streaming = web && event.streamingMessage && typeof event.streamingMessage === 'object'
+          ? convertRpcMessageToChatMessage(event.streamingMessage as Record<string, unknown>, -1) : null;
+        dispatch({
           type: 'SESSION_READY', targetProjectId,
           payload: {
             sessionId: event.sessionId as string,
@@ -336,9 +392,11 @@ export class SessionEventController {
             activeJobs: Array.isArray(event.activeJobs) ? event.activeJobs as string[] : undefined,
             ...(web ? {
               liveSnapshot: true,
+              runtimeId: owner?.runtimeId,
+              ...(streaming ? { streamingMessage: { ...streaming, isStreaming: true } } : {}),
               gentleMode: typeof event.gentleMode === 'string' && event.gentleMode.trim() ? event.gentleMode : null,
             } : {}),
-            hasMore: Boolean(event.hasMore),
+            hasMore: typeof event.hasMore === 'boolean' ? event.hasMore : undefined,
           },
         });
       }
@@ -346,28 +404,21 @@ export class SessionEventController {
       return;
     }
 
-    const currentSessionId = targetProjectId && this.options.getProjectSessionId
-      ? this.options.getProjectSessionId(targetProjectId)
-      : this.options.getCurrentSessionId();
-    const eventSessionId = typeof event.sessionId === 'string' ? event.sessionId : undefined;
-    const isCurrentSession = !eventSessionId || !currentSessionId || eventSessionId === currentSessionId;
-
     // A sibling session can finish while another is selected. Only an explicit
     // bridge owner can assign a report; never substitute the selected session.
-    const eventSessionFile = typeof event.sessionFile === 'string' ? event.sessionFile : undefined;
     if (eventSessionId?.trim() && eventSessionFile?.trim() && (!this.options.resolveTargetProjectId || targetProjectId)) {
       const report = eventType === 'tool_execution_end' && typeof event.toolCallId === 'string' && event.toolCallId
         ? parseSubagentReport(event.toolName, event.result, event.isError)
         : eventType === 'message_end'
           ? parseSubagentCompletion(event.message)
           : undefined;
-      if (report) this.options.dispatch({ type: 'REPORT_SUBAGENT_TASK', payload: { sessionId: eventSessionId, sessionFile: eventSessionFile, report }, targetProjectId });
+      if (report) (isCurrentSession ? dispatch : this.options.dispatch)({ type: 'REPORT_SUBAGENT_TASK', payload: { sessionId: eventSessionId, sessionFile: eventSessionFile, report }, targetProjectId });
     }
 
     if (eventType === 'session_status_changed') {
       const payload = event as any;
       if (payload.status) {
-        this.options.dispatch({
+        dispatch({
           type: 'UPDATE_SESSION_STATUS',
           payload: {
             sessionPath: payload.sessionPath,
@@ -382,9 +433,11 @@ export class SessionEventController {
 
     if (eventType === 'web_extension_ui_expired') {
       if (typeof event.id === 'string' && typeof event.cwd === 'string' && eventSessionFile) {
-        const key = dialogRequestKey(event.cwd, eventSessionFile, event.id.trim());
+        const key = dialogRequestKey(event.cwd, eventSessionFile, event.id.trim(), owner?.runtimeId);
         this.pendingDialogRequests.delete(key);
         this.rememberExpiredWebDialog(key);
+        if (owner) this.dialogAdapter.retireWebDialogs?.(owner,
+          new Set([...this.pendingDialogRequests.values()].filter(req => req.runtimeId === owner.runtimeId).map(req => req.id)));
       }
       return;
     }
@@ -396,7 +449,7 @@ export class SessionEventController {
           (this.options.resolveTargetProjectId ? targetProjectId :
             normalizeWorkingDirectory(event.cwd) === normalizeWorkingDirectory(this.options.getCurrentConfig().workingDirectory)) &&
           (activity === 'idle' || activity === 'busy' || activity === 'waiting')) {
-        this.options.dispatch({
+        dispatch({
           type: 'WEB_RUNTIME_ACTIVITY', targetProjectId,
           payload: { sessionId: eventSessionId, sessionFile: eventSessionFile, activity,
             handledPromptId: typeof handledPromptId === 'string' ? handledPromptId : undefined },
@@ -406,8 +459,9 @@ export class SessionEventController {
     }
 
     if (!isCurrentSession) {
+      const dispatch = this.options.dispatch;
       if (eventType === 'message_start' || eventType === 'message_update') {
-        this.options.dispatch({
+        dispatch({
           type: 'UPDATE_SESSION_STATUS',
           payload: {
             sessionPath: (event as any).sessionFile,
@@ -417,7 +471,7 @@ export class SessionEventController {
           targetProjectId,
         });
       } else if (eventType === 'agent_end' || eventType === 'agent_settled') {
-        this.options.dispatch({
+        dispatch({
           type: 'UPDATE_SESSION_STATUS',
           payload: {
             sessionPath: (event as any).sessionFile,
@@ -429,7 +483,7 @@ export class SessionEventController {
       } else if (eventType === 'extension_ui_request') {
         const req = event as unknown as ExtensionUiRequest;
         if (req && req.method !== 'setWidget' && isSupportedDialogExtensionUiRequest(req)) {
-          this.options.dispatch({
+          dispatch({
             type: 'UPDATE_SESSION_STATUS',
             payload: {
               sessionPath: (event as any).sessionFile,
@@ -444,16 +498,16 @@ export class SessionEventController {
       return;
     }
 
-    const owner = turnOwner(event.cwd, eventSessionId, eventSessionFile);
-    const duration = owner && (!this.options.resolveTargetProjectId || targetProjectId)
-      ? this.turnDurations.observe(event, owner) : undefined;
+    const durationOwner = turnOwner(event.cwd, eventSessionId, eventSessionFile);
+    const duration = durationOwner && (!this.options.resolveTargetProjectId || targetProjectId)
+      ? this.turnDurations.observe(event, durationOwner) : undefined;
 
     if (eventType === 'message_start') {
       const msg = event.message as AuthoritativeMessage;
       if (msg) {
-        this.options.dispatch({
+        dispatch({
           type: 'EVENT_MESSAGE_START',
-          payload: { message: msg },
+          payload: { message: msg, ...(owner ? { web: true, requestId: typeof event.requestId === 'string' ? event.requestId : undefined } : {}) },
           targetProjectId,
         });
       }
@@ -461,7 +515,7 @@ export class SessionEventController {
       const deltaObj = event.assistantMessageEvent as AssistantMessageDelta;
       const textDelta = extractChatTextDelta(deltaObj);
       if (textDelta) {
-        this.options.dispatch({
+        dispatch({
           type: 'EVENT_MESSAGE_UPDATE',
           payload: {
             delta: textDelta,
@@ -472,7 +526,7 @@ export class SessionEventController {
       }
       const thinkingDelta = extractThinkingDelta(deltaObj);
       if (thinkingDelta) {
-        this.options.dispatch({
+        dispatch({
           type: 'EVENT_THINKING_UPDATE',
           payload: { delta: thinkingDelta },
           targetProjectId,
@@ -482,7 +536,7 @@ export class SessionEventController {
       const toolCallId = typeof event.toolCallId === 'string' ? event.toolCallId : '';
       const toolName = typeof event.toolName === 'string' ? event.toolName : '';
       if (toolCallId) {
-        this.options.dispatch({
+        dispatch({
           type: 'EVENT_TOOL_EXECUTION_START',
           payload: {
             toolCallId,
@@ -496,7 +550,7 @@ export class SessionEventController {
       const toolCallId = typeof event.toolCallId === 'string' ? event.toolCallId : '';
       if (toolCallId) {
         const output = extractToolOutput(event.partialResult);
-        this.options.dispatch({
+        dispatch({
           type: 'EVENT_TOOL_EXECUTION_UPDATE',
           payload: { toolCallId, output },
           targetProjectId,
@@ -507,9 +561,9 @@ export class SessionEventController {
       if (toolCallId) {
         const result = event.result as { details?: { gentleTodo?: unknown; error?: unknown } } | undefined;
         const todo = event.toolName === 'todo' && !event.isError && !result?.details?.error ? parseTodo(result?.details?.gentleTodo) : null;
-        if (todo) this.options.dispatch({ type: 'UPDATE_TODO', payload: { todo }, targetProjectId });
+        if (todo) dispatch({ type: 'UPDATE_TODO', payload: { todo }, targetProjectId });
         const output = extractToolOutput(event.result);
-        this.options.dispatch({
+        dispatch({
           type: 'EVENT_TOOL_EXECUTION_END',
           payload: {
             toolCallId,
@@ -522,7 +576,7 @@ export class SessionEventController {
     } else if (eventType === 'message_end') {
       const msg = event.message as AuthoritativeMessage;
       if (msg) {
-        this.options.dispatch({
+        dispatch({
           type: 'EVENT_MESSAGE_END',
           payload: { message: msg },
           targetProjectId,
@@ -530,23 +584,24 @@ export class SessionEventController {
 
         // Trigger native persistence check and stats refresh only when an assistant message completed
         if (msg.role === 'assistant') {
-          void this.verifyAndPersistCurrentSession();
-          void this.refreshSessionStats(event.cwd as string | undefined, currentSessionId, event.sessionFile as string | undefined);
+          if (owner && eventSessionId) this.rememberWebHistory(owner.cwd, eventSessionId, owner.sessionFile);
+          else if (!web || !this.options.getProjectConversation) void this.verifyAndPersistCurrentSession();
+          void this.refreshSessionStats(event.cwd, currentSessionId, eventSessionFile, owner?.runtimeId);
         }
       }
     } else if (eventType === 'agent_end') {
-      this.options.dispatch({
+      dispatch({
         type: 'EVENT_AGENT_END',
         payload: { willRetry: Boolean(event.willRetry) },
         targetProjectId,
       });
     } else if (eventType === 'agent_settled') {
-      this.options.dispatch(duration && owner && eventSessionId && eventSessionFile
-        ? { type: 'EVENT_AGENT_SETTLED', payload: { duration: { ...duration, owner, sessionId: eventSessionId, sessionFile: eventSessionFile } }, targetProjectId }
+      dispatch(duration && durationOwner && eventSessionId && eventSessionFile
+        ? { type: 'EVENT_AGENT_SETTLED', payload: { duration: { ...duration, owner: durationOwner, sessionId: eventSessionId, sessionFile: eventSessionFile } }, targetProjectId }
         : { type: 'EVENT_AGENT_SETTLED', targetProjectId });
       // When agent settled, run verification to ensure any completed turns are persisted and stats updated
-      void this.verifyAndPersistCurrentSession();
-      void this.refreshSessionStats(event.cwd as string | undefined, currentSessionId, event.sessionFile as string | undefined);
+      if (!web || !this.options.getProjectConversation) void this.verifyAndPersistCurrentSession();
+      void this.refreshSessionStats(event.cwd, currentSessionId, eventSessionFile, owner?.runtimeId);
 
     } else if (eventType === 'extension_ui_request') {
       const req = event as unknown as ExtensionUiRequest;
@@ -562,7 +617,7 @@ export class SessionEventController {
               const parsed = JSON.parse(firstLine);
               const activeTasks = parseSubagentSnapshot(parsed);
               if (activeTasks !== null) {
-                this.options.dispatch({
+                dispatch({
                   type: 'UPDATE_SUBAGENT_ACTIVITY',
                   payload: { tasks: activeTasks, sessionFile: eventSessionFile },
                   targetProjectId,
@@ -602,6 +657,16 @@ export class SessionEventController {
    * Handle incoming Pi bridge status changes.
    */
   public handleStatusChange(status: BridgeStatusPayload): void {
+    const targetProjectId = this.resolveTargetProjectId(status.cwd ?? undefined);
+    const web = isWebShim();
+    const scoped = web && Boolean(status.sessionFile);
+    if (web && (!status.cwd || !targetProjectId)) return;
+    const owner = web ? webDialogOwner(status) : undefined;
+    const selected = targetProjectId ? this.options.getProjectConversation?.(targetProjectId) : undefined;
+    if (owner && (status.state === 'disconnected' || status.state === 'error')) this.retireWebDialogs(owner);
+    if (owner && selected?.sessionId === status.sessionId && selected?.runtimeId && selected.runtimeId !== owner.runtimeId) return;
+    const dispatch = (action: ProjectChatAction) => this.options.dispatch(owner && status.sessionId
+      ? { ...action, conversation: { sessionId: status.sessionId, sessionFile: owner.sessionFile, runtimeId: owner.runtimeId } } : action);
     if (status.state !== 'connected') this.turnDurations.reset(turnOwner(status.cwd, status.sessionId, status.sessionFile));
     if (status.state === 'disconnected' || status.state === 'error') {
       const cwd = status.cwd ? normalizeWorkingDirectory(status.cwd) : undefined;
@@ -611,10 +676,7 @@ export class SessionEventController {
       }
       this.completions.clear({ type: 'disconnect', cwd: status.cwd ?? this.options.getCurrentConfig().workingDirectory, sessionId: status.sessionId, sessionFile: status.sessionFile });
     }
-    const targetProjectId = this.resolveTargetProjectId(status.cwd ?? undefined);
-    const webScoped = isWebShim() && Boolean(status.sessionFile);
-    if (webScoped && (!status.cwd || !targetProjectId)) return;
-    if (status.state === 'error') {
+    if (status.state === 'error' && (!owner || !selected || selected.sessionId === status.sessionId)) {
       const key = JSON.stringify([targetProjectId ?? '', status.sessionId ?? '']);
       this.emitAttention(targetProjectId, status.sessionId ?? undefined, key, 'error', `status:${status.detail ?? ''}`);
     }
@@ -632,29 +694,29 @@ export class SessionEventController {
       return;
     }
     if (status.state === 'connected') {
-      this.options.dispatch({
+      dispatch({
         type: 'CONNECT_SUCCESS',
         payload: { model: status.model, detail: status.detail },
         targetProjectId,
       });
     } else if (status.state === 'connecting') {
-      this.options.dispatch({
+      dispatch({
         type: 'CONNECT_START',
         payload: { detail: status.detail },
         targetProjectId,
       });
     } else if (status.state === 'disconnected') {
-      this.cancelPendingDialogRequests(status.cwd ?? undefined);
-      this.options.dispatch({
+      if (!owner) this.cancelPendingDialogRequests(status.cwd ?? undefined);
+      dispatch({
         type: 'DISCONNECT',
-        payload: { detail: status.detail, sessionId: status.sessionId ?? undefined, ...(webScoped && status.sessionFile ? { sessionFile: status.sessionFile } : {}) },
+        payload: { detail: status.detail, sessionId: status.sessionId ?? undefined, ...(scoped && status.sessionFile ? { sessionFile: status.sessionFile } : {}) },
         targetProjectId,
       });
     } else if (status.state === 'error') {
-      this.cancelPendingDialogRequests(status.cwd ?? undefined);
-      this.options.dispatch({
+      if (!owner) this.cancelPendingDialogRequests(status.cwd ?? undefined);
+      dispatch({
         type: 'PROCESS_EXIT',
-        payload: { error: status.detail, sessionId: status.sessionId ?? undefined, ...(webScoped && status.sessionFile ? { sessionFile: status.sessionFile } : {}) },
+        payload: { error: status.detail, sessionId: status.sessionId ?? undefined, ...(scoped && status.sessionFile ? { sessionFile: status.sessionFile } : {}) },
         targetProjectId,
       });
     }
@@ -707,6 +769,7 @@ export class SessionEventController {
         cancelled: true,
         ...(req.sessionFile ? { sessionFile: req.sessionFile } : {}),
         ...(req.cwd ? { cwd: req.cwd } : {}),
+        ...(req.runtimeId ? { runtimeId: req.runtimeId } : {}),
       }).catch(() => {});
     }
 
@@ -721,14 +784,19 @@ export class SessionEventController {
 
   /** Restore pending dialogs using only the raw history from their snapshot, not the live cache. */
   public restorePendingExtensionPrompts(snapshot: PendingPromptSnapshot): void {
-    const { cwd, sessionId, sessionFile, pendingExtensionPrompts } = snapshot;
+    const { cwd, sessionId, sessionFile, runtimeId, pendingExtensionPrompts } = snapshot;
+    const owner = isWebShim() ? webDialogOwner(snapshot) : undefined;
+    if (owner && pendingExtensionPrompts) this.retireWebDialogs(owner, new Set(pendingExtensionPrompts.map(request => request.id.trim())));
     if (!pendingExtensionPrompts?.length) return;
     const questionTools = snapshotQuestionTools(snapshot);
     for (const request of pendingExtensionPrompts) {
       const ownedRequest = {
         ...request, cwd: request.cwd ?? cwd,
         sessionId: request.sessionId ?? sessionId, sessionFile: request.sessionFile ?? sessionFile,
+        ...(runtimeId ? { runtimeId } : {}),
       };
+      if (owner && (ownedRequest.sessionId !== sessionId || !ownedRequest.cwd || !isSameProjectPath(ownedRequest.cwd, owner.cwd) ||
+          typeof ownedRequest.sessionFile !== 'string' || !isSameProjectPath(ownedRequest.sessionFile, owner.sessionFile))) continue;
       const sameFile = typeof sessionFile === 'string' && !!sessionFile.trim() && ownedRequest.sessionFile === sessionFile;
       void this.showExtensionUiRequest(ownedRequest, sameFile ? questionTools : []);
     }
@@ -763,15 +831,18 @@ export class SessionEventController {
     const currentSession = targetProjectId && this.options.getProjectSessionId
       ? this.options.getProjectSessionId(targetProjectId)
       : (!reqCwd || (activeCwd && normalizeWorkingDirectory(reqCwd) === normalizeWorkingDirectory(activeCwd)) ? this.options.getCurrentSessionId() : null);
-    const originSessionId = request.sessionId ?? (!request.sessionFile ? currentSession ?? undefined : undefined);
+    const requestSessionId = typeof request.sessionId === 'string' ? request.sessionId : undefined;
+    const originSessionId = requestSessionId ?? (!request.sessionFile ? currentSession ?? undefined : undefined);
     const descriptions = this.descriptionsFor(request, questionTools);
     const { optionDescriptions: _untrustedDescriptions, ...trustedRequest } = request;
     const dialogRequest = { ...trustedRequest, cwd: originCwd, sessionId: originSessionId, ...(descriptions ? { optionDescriptions: descriptions } : {}) };
     const web = isWebShim();
     const requestFile = typeof request.sessionFile === 'string' ? request.sessionFile : undefined;
-    const requestSessionId = typeof request.sessionId === 'string' ? request.sessionId : undefined;
     const owner = web ? requestFile ?? requestSessionId : requestSessionId ?? requestFile;
-    const key = dialogRequestKey(reqCwd, owner, id);
+    const runtimeId = web ? request.runtimeId : undefined;
+    if (web && this.options.getProjectConversation && (!requestFile || !reqCwd || !targetProjectId)) return;
+    const requestEpoch = targetProjectId ? this.options.getProjectConversation?.(targetProjectId)?.conversationEpoch : undefined;
+    const key = dialogRequestKey(reqCwd, owner, id, runtimeId);
     const deadline = web && typeof request.timeout === 'number' && Number.isFinite(request.timeout) && request.timeout > 0
       ? Date.now() + request.timeout : undefined;
     const expired = () => {
@@ -784,7 +855,8 @@ export class SessionEventController {
     if (this.expiredWebDialogs.has(key) || this.pendingDialogRequests.has(key)) {
       return;
     }
-    this.pendingDialogRequests.set(key, { id, cwd: reqCwd, method: request.method, sessionFile: requestFile });
+    const pending = { id, cwd: reqCwd, method: request.method, sessionFile: requestFile, runtimeId };
+    this.pendingDialogRequests.set(key, pending);
 
     try {
       let responsePayload: ExtensionUiResponsePayload;
@@ -850,11 +922,12 @@ export class SessionEventController {
       }
 
       // Check if session was disconnected while dialog was awaiting user input
-      if (!this.pendingDialogRequests.has(key) || expired()) {
+      if (this.pendingDialogRequests.get(key) !== pending || expired()) {
         return;
       }
       this.pendingDialogRequests.delete(key);
-      const payload = { ...responsePayload, ...(requestFile !== undefined ? { sessionFile: requestFile } : {}) };
+      const payload = { ...responsePayload, ...(requestFile !== undefined ? { sessionFile: requestFile } : {}),
+        ...(runtimeId ? { runtimeId } : {}) };
       if (web) {
         try {
           // Never let an unowned web reply fall back to whichever session is active.
@@ -862,16 +935,20 @@ export class SessionEventController {
         } catch {
           // Report the rejection below without sending a replacement reply.
         }
-        this.options.dispatch({
-          type: 'ADD_SYSTEM_MESSAGE',
-          payload: { content: 'Could not send the extension dialog reply to the originating Pi session.' },
-        });
+        const content = 'Could not send the extension dialog reply to the originating Pi session.';
+        if (targetProjectId && originSessionId && requestFile) {
+          this.options.dispatch({ type: 'WEB_COMMAND_NOTICE', targetProjectId,
+            conversation: { sessionId: originSessionId, sessionFile: requestFile, runtimeId, epoch: requestEpoch },
+            payload: { sessionId: originSessionId, sessionFile: requestFile, content } });
+        } else if (!this.options.resolveTargetProjectId && !runtimeId) {
+          this.options.dispatch({ type: 'ADD_SYSTEM_MESSAGE', payload: { content } });
+        }
       } else {
         await this.sendExtensionUiResponseFn(payload);
       }
     } catch {
       // Only a request still awaiting dialog interaction can be cancelled here.
-      if (this.pendingDialogRequests.has(key) && !expired()) {
+      if (this.pendingDialogRequests.get(key) === pending && !expired()) {
         this.pendingDialogRequests.delete(key);
         try {
           await this.sendExtensionUiResponseFn({
@@ -880,6 +957,7 @@ export class SessionEventController {
             cancelled: true,
             ...(typeof request.sessionFile === 'string' ? { sessionFile: request.sessionFile } : {}),
             ...(reqCwd ? { cwd: reqCwd } : {}),
+            ...(runtimeId ? { runtimeId } : {}),
           });
         } catch {
           // Best-effort cancellation attempted
@@ -900,15 +978,14 @@ export class SessionEventController {
     };
   }
 
-  /**
-   * Refresh session token and context statistics from Pi RPC.
-   */
-  public async refreshSessionStats(cwd?: string, sessionId?: string | null, sessionFile?: string): Promise<void> {
+  /** Refresh session token and context statistics for the originating conversation. */
+  public async refreshSessionStats(cwd?: string, sessionId?: string | null, sessionFile?: string, runtimeId?: string): Promise<void> {
     if (!this.options.refreshSessionStatsFn) return;
     const workingDirectory = cwd || this.options.getCurrentConfig().workingDirectory;
     const targetProjectId = this.resolveTargetProjectId(workingDirectory);
     const expectedSessionId = sessionId ?? (targetProjectId && this.options.getProjectSessionId
       ? this.options.getProjectSessionId(targetProjectId) : this.options.getCurrentSessionId());
+    const epoch = targetProjectId ? this.options.getProjectConversation?.(targetProjectId)?.conversationEpoch : undefined;
     try {
       const stats = await this.options.refreshSessionStatsFn({ workingDirectory, sessionId: expectedSessionId ?? undefined, sessionFile });
       const currentSessionId = targetProjectId && this.options.getProjectSessionId
@@ -917,6 +994,7 @@ export class SessionEventController {
           (targetProjectId || normalizeWorkingDirectory(this.options.getCurrentConfig().workingDirectory) === normalizeWorkingDirectory(workingDirectory))) {
         this.options.dispatch({
           type: 'SET_SESSION_STATS', targetProjectId,
+          ...(runtimeId && targetProjectId ? { conversation: { sessionId: expectedSessionId, sessionFile, runtimeId, epoch } } : {}),
           payload: { stats },
         });
       }

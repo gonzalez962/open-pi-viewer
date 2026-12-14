@@ -17,7 +17,8 @@ export type MessagingAction =
     }
   | { type: 'PROMPT_ACCEPTED'; payload: { id: string } }
   | { type: 'WEB_RUNTIME_ACTIVITY'; payload: { sessionId: string; sessionFile: string; activity: 'idle' | 'busy' | 'waiting'; handledPromptId?: string } }
-  | { type: 'PROMPT_REJECTED'; payload: { id: string; error: string } }
+  | { type: 'PROMPT_REJECTED'; payload: { id: string; error: string; recoverable?: boolean } }
+  | { type: 'WEB_PROMPT_UNKNOWN'; payload: { id: string } }
   | {
       type: 'PROMPT_QUEUED';
       payload: { id: string; message: string; images?: ImageContent[] };
@@ -25,7 +26,7 @@ export type MessagingAction =
   | { type: 'QUEUED_PROMPT_REJECTED'; payload: { id: string; error: string } }
   | {
       type: 'EVENT_MESSAGE_START';
-      payload: { message: AuthoritativeMessage };
+      payload: { message: AuthoritativeMessage; web?: boolean; requestId?: string };
     }
   | {
       type: 'EVENT_MESSAGE_UPDATE';
@@ -51,7 +52,7 @@ export type MessagingAction =
  * Insert `newMessage` before any trailing run of queued user messages, so a newly started
  * assistant message never renders after a steering prompt that Pi hasn't echoed yet.
  */
-function insertBeforeTrailingQueued(
+export function insertBeforeTrailingQueued(
   messages: ChatMessage[],
   newMessage: ChatMessage
 ): ChatMessage[] {
@@ -130,6 +131,13 @@ export function messagingReducer(
       };
     }
 
+    case 'WEB_PROMPT_UNKNOWN': {
+      const { id } = action.payload;
+      if (state.pendingPromptId !== id && !state.messages.some(message => message.id === id && message.isQueued)) return state;
+      const detail = 'Prompt delivery is unknown. Reconnect to verify before retrying.';
+      return { ...state, lastError: detail, statusDetail: detail };
+    }
+
     case 'PROMPT_REJECTED': {
       // Must have an active pending prompt and require explicit matching ID
       if (
@@ -147,6 +155,7 @@ export function messagingReducer(
         agentActivity: 'idle',
         pendingPromptId: null,
         lastError: action.payload.error,
+        ...(action.payload.recoverable ? { messages: state.messages.filter(message => message.id !== action.payload.id) } : {}),
         statusLabel: isConnected ? 'Connected' : state.statusLabel,
         statusDetail: isConnected
           ? `Prompt rejected: ${action.payload.error}`
@@ -211,8 +220,11 @@ export function messagingReducer(
         const content = extractTextFromContent(msg.content);
         const msgImages = extractImagesFromMessage(msg);
 
+        const { web, requestId } = action.payload;
         const targetIndex = state.messages.findIndex((m) => {
-          if (m.role !== 'user' || !m.isQueued) return false;
+          if (m.role !== 'user') return false;
+          if (web) return requestId === m.id && (m.isQueued || state.pendingPromptId === m.id);
+          if (!m.isQueued) return false;
 
           const imagesMatch =
             msgImages.length > 0 &&

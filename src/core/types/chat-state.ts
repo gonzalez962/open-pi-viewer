@@ -26,6 +26,9 @@ export interface ChatSessionState {
   lastError: string | null;
   sessionId: string | null;
   sessionFile: string | null;
+  runtimeId?: string;
+  /** Selection epoch, unaffected by focus or live hydration of the same owner. */
+  conversationEpoch?: number;
   gentleMode?: string | null;
   isHydrated: boolean;
   isResetting: boolean;

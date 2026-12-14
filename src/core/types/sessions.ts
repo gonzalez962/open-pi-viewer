@@ -39,6 +39,9 @@ export interface SessionSummary {
 }
 
 export interface SwitchSessionResult {
+  runtimeId?: string;
+  sequence?: number;
+  streamingMessage?: unknown;
   cancelled: boolean;
   sessionId?: string;
   sessionFile?: string;

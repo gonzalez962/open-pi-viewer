@@ -68,6 +68,8 @@ export interface RpcResponse {
 export interface RpcEventBase {
   type: string;
   cwd?: string;
+  runtimeId?: string;
+  sequence?: number;
   [key: string]: unknown;
 }
 
@@ -140,6 +142,7 @@ export interface ExtensionUiRequest extends RpcEventBase {
 
 export interface ExtensionUiResponsePayload {
   id: string;
+  runtimeId?: string;
   sessionFile?: string;
   method?: 'select' | 'input' | 'confirm' | string;
   value?: string;
