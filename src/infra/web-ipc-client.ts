@@ -117,6 +117,23 @@ export function initWebIpcClient(): void {
     closeEvents();
   });
 
+  // A backgrounded tab, a sleeping device or a network change can kill the stream
+  // without an error event, so missed events (such as the end of a turn) never
+  // arrive. Reopen it when the page comes back: its onopen refreshes every attached
+  // session from a live snapshot. A stream closed for re-authentication stays closed.
+  const resyncEvents = (): void => {
+    if (sse) connectEvents();
+  };
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') resyncEvents();
+    });
+  }
+  window.addEventListener('pageshow', (event) => {
+    if ((event as PageTransitionEvent).persisted) resyncEvents();
+  });
+  window.addEventListener('online', resyncEvents);
+
   window.addEventListener('pi:oauth-authorized', (event) => {
     const ready = (event as CustomEvent<{ ready?: () => void }>).detail?.ready;
     connectEvents(ready);
@@ -173,8 +190,16 @@ export function initWebIpcClient(): void {
       const creationForeground = cmd === 'new_session' ? foreground : null;
       const requestedCwd = (args as any)?.payload?.workingDirectory;
       const creationCwd = typeof requestedCwd === 'string' && requestedCwd ? requestedCwd : creationForeground?.cwd;
-      if (cmd === 'send_prompt' && foreground) {
-        args = { ...args, payload: { ...(args?.payload as object), ...foreground } };
+      if (cmd === 'send_prompt') {
+        const requested = (args as any)?.payload;
+        if (typeof requested?.sessionFile === 'string' && requested.sessionFile) {
+          // The UI names the session on screen; use its canonical project path when attached.
+          const attached = [...attachedSessions.values()].find(entry => (entry.payload as any)?.sessionFile === requested.sessionFile);
+          const cwd = (attached?.payload as any)?.workingDirectory || requested.cwd;
+          if (cwd) args = { ...args, payload: { ...requested, cwd } };
+        } else if (foreground) {
+          args = { ...args, payload: { ...requested, ...foreground } };
+        }
       }
 
       const res = await fetch('/api/ipc', {

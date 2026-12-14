@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import {
   abortPi,
   sendPromptPi,
+  type PromptSessionTarget,
 } from '@infra/bridge';
 import { generatePromptRequestId } from '@core/protocol';
 import { buildCopyAllCodeText, getLastAssistantCodeBlocks } from '@core/markdown';
@@ -60,6 +61,16 @@ export interface UsePromptStateOptions {
    * idle send; the two are mutually exclusive since `isReadyToSend` requires `!isBusy`.
    */
   canQueue: boolean;
+  /**
+   * True when the session is offline but a reconnect can be started (not already
+   * connecting or resetting). A prompt sent in this state reconnects first, then sends.
+   */
+  canReconnect?: boolean;
+  /**
+   * The session shown on screen. Prompts and aborts are aimed at it explicitly so a
+   * connect made for another project cannot redirect them.
+   */
+  sessionTarget?: PromptSessionTarget | null;
   pendingPromptId: string | null;
   dispatch: React.Dispatch<ChatAction>;
   /**
@@ -109,7 +120,7 @@ export interface UsePromptStateOptions {
 }
 
 export interface PromptDispatchPlan {
-  action: 'client_command' | 'send_prompt' | 'blocked';
+  action: 'client_command' | 'send_prompt' | 'reconnect_then_send' | 'blocked';
   commandId?: string;
   args?: string;
 }
@@ -118,7 +129,8 @@ export interface PromptDispatchPlan {
  * Pure decision planner for prompt submission dispatch:
  * - Rejects empty inputs.
  * - Recognizes '/export' locally regardless of attached files (preserving drafts).
- * - Enforces standard readiness guards (blocked offline; permitted when idle ready or busy with queueing).
+ * - Enforces standard readiness guards (permitted when idle ready or busy with queueing).
+ * - Offline, a prompt reconnects first when a reconnect can start; client commands stay blocked.
  * - Preserves existing dispatch behavior for all other commands and messages.
  */
 export function planPromptDispatch({
@@ -126,12 +138,14 @@ export function planPromptDispatch({
   hasAttachments,
   isReadyToSend,
   canQueue,
+  canReconnect = false,
   commands = COMMANDS,
 }: {
   prompt: string;
   hasAttachments: boolean;
   isReadyToSend: boolean;
   canQueue: boolean;
+  canReconnect?: boolean;
   commands?: readonly CommandSpec[];
 }): PromptDispatchPlan {
   const trimmed = prompt.trim();
@@ -158,7 +172,7 @@ export function planPromptDispatch({
   }
 
   if (!isReadyToSend && !canQueue) {
-    return { action: 'blocked' };
+    return { action: canReconnect ? 'reconnect_then_send' : 'blocked' };
   }
 
   return { action: 'send_prompt' };
@@ -173,6 +187,8 @@ export function usePromptState({
   isReadyToSend,
   isBusy,
   canQueue,
+  canReconnect = false,
+  sessionTarget = null,
   pendingPromptId,
   dispatch,
   pinAndJumpToBottom,
@@ -344,11 +360,42 @@ export function usePromptState({
       hasAttachments,
       isReadyToSend,
       canQueue,
+      canReconnect,
       commands,
     });
 
     if (plan.action === 'blocked') {
       return;
+    }
+
+    // Offline: reconnect the same way Retry does, then send. The draft stays until the
+    // reconnect succeeds, and nothing is dispatched earlier because the session hydration
+    // that follows a reconnect replaces the transcript.
+    let target: PromptSessionTarget | null = sessionTarget;
+    if (plan.action === 'reconnect_then_send') {
+      const notify = (notice: ReloadNotice) =>
+        dispatch({
+          type: 'ADD_SYSTEM_MESSAGE',
+          payload: { content: translate(language, notice.key, notice.params) },
+        });
+      const request = onReload();
+      if (request.status === 'busy') {
+        notify(describeReloadOutcome(request));
+        return;
+      }
+      const outcome = await request.result.catch(
+        (err: unknown): ReloadOutcome => ({
+          status: 'error',
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+      if (outcome.status !== 'success') {
+        notify(describeReloadOutcome(outcome));
+        return;
+      }
+      // The reconnect re-pinned the bridge to the reconnected session; a target captured
+      // before it may name a session that no longer runs.
+      target = null;
     }
 
     if (plan.action === 'client_command' && plan.commandId) {
@@ -410,7 +457,8 @@ export function usePromptState({
         messageToSend,
         imageAttachments.length > 0 ? imageAttachments : undefined,
         undefined,
-        queuing ? 'steer' : undefined
+        queuing ? 'steer' : undefined,
+        target
       );
       if (!res?.id) {
         throw new Error('Backend response missing required request ID');
@@ -437,7 +485,7 @@ export function usePromptState({
     const targetPromptId = pendingPromptId;
     dispatch({ type: 'ABORT_CLICKED' });
     try {
-      await abortPi();
+      await abortPi(undefined, sessionTarget);
     } catch {
       // Ignored
     } finally {

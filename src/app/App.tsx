@@ -233,6 +233,9 @@ export const App: React.FC = () => {
   // Separate readiness for queuing a follow-up while the agent is busy: same connection/
   // hydration/reset guards as isReadyToSend, but requires isBusy instead of excluding it.
   const canQueue = isConnected && state.isHydrated && isBusy && !state.isResetting;
+  // Offline with nothing in flight: sending a prompt reconnects first (same flow as Retry).
+  const canReconnectOnSend = (state.connectionStatus === 'disconnected' || state.connectionStatus === 'error')
+    && !state.isResetting;
   const { isHighContext } = calculateContextMetrics(state.sessionStats, state.modelInfo, state.availableModels);
 
   // Separate Settings draft state for connection configuration. settingsDraft's initial
@@ -965,6 +968,7 @@ export const App: React.FC = () => {
   // command dispatcher it now owns needs onReload (handleRetry) and onNewConversation
   // (useSessions.handleNewConversation), both declared just above. `pinAndJumpToBottom` is
   // T5a's scroll primitive, injected here rather than imported by the hook itself.
+  const promptCanReconnect = canReconnectOnSend && isConfigReady(config);
   const {
     prompt,
     setPrompt,
@@ -980,6 +984,10 @@ export const App: React.FC = () => {
     isReadyToSend,
     isBusy,
     canQueue,
+    canReconnect: promptCanReconnect,
+    sessionTarget: config.workingDirectory && state.sessionFile
+      ? { cwd: config.workingDirectory, sessionFile: state.sessionFile }
+      : null,
     pendingPromptId: state.pendingPromptId,
     dispatch,
     pinAndJumpToBottom,
@@ -2437,7 +2445,9 @@ export const App: React.FC = () => {
                         ? t('prompt.hint_hydrating')
                         : isConnecting
                           ? t('prompt.hint_connecting')
-                          : t('prompt.hint_disabled')}
+                          : promptCanReconnect
+                            ? t('prompt.hint_reconnect_on_send')
+                            : t('prompt.hint_disabled')}
                 </span>
               )}
             </div>
@@ -2468,16 +2478,18 @@ export const App: React.FC = () => {
                       ? t('prompt.placeholder_resetting')
                       : !state.isHydrated && isConnected
                         ? t('prompt.placeholder_hydrating')
-                        : state.connectionStatus === 'error'
-                          ? t('prompt.placeholder_error')
-                          : !isConnected
-                            ? t('prompt.placeholder_offline')
-                            : isBusy
-                              ? t('prompt.placeholder_busy')
-                              : t('prompt.hint_ready')
+                        : promptCanReconnect
+                          ? t('prompt.placeholder_reconnect_on_send')
+                          : state.connectionStatus === 'error'
+                            ? t('prompt.placeholder_error')
+                            : !isConnected
+                              ? t('prompt.placeholder_offline')
+                              : isBusy
+                                ? t('prompt.placeholder_busy')
+                                : t('prompt.hint_ready')
                 }
-                disabled={!isReadyToSend && !canQueue}
-                aria-disabled={!isReadyToSend && !canQueue}
+                disabled={!isReadyToSend && !canQueue && !promptCanReconnect}
+                aria-disabled={!isReadyToSend && !canQueue && !promptCanReconnect}
                 aria-describedby={isReadyToSend ? undefined : "prompt-status-hint"}
                 rows={3}
               />
@@ -2527,7 +2539,7 @@ export const App: React.FC = () => {
               isHighContext={isHighContext}
               isConnected={isConnected}
               isBusy={isBusy}
-              canSend={(isReadyToSend || canQueue) && (prompt.trim().length > 0 || attachedFiles.length > 0)}
+              canSend={(isReadyToSend || canQueue || promptCanReconnect) && (prompt.trim().length > 0 || attachedFiles.length > 0)}
               attachedFiles={attachedFiles}
               onAttachFiles={addAttachedFiles}
               onAbort={handleAbort}

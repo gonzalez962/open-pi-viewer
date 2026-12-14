@@ -3368,3 +3368,10 @@ test('SessionEventController: refreshes session stats on assistant message_end a
   assert.strictEqual(statsRefreshedCount, 2);
 });
 
+
+test('buildSendPromptArgs: pins the prompt to an explicit session target when given', () => {
+  const args = buildSendPromptArgs('prompt-3', 'Hi', undefined, undefined, { cwd: '/work/a', sessionFile: '/work/a/s.jsonl' });
+  assert.deepStrictEqual(args, {
+    payload: { id: 'prompt-3', message: 'Hi', cwd: '/work/a', sessionFile: '/work/a/s.jsonl' },
+  });
+});
