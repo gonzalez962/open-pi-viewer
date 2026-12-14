@@ -175,3 +175,68 @@ test('an explicit prompt target wins over a foreground moved by another project 
     assert.deepEqual(calls[3], { cmd: 'abort', args: { payload: { sessionFile: 'C:\\a/s.jsonl' } } });
   } finally { Object.assign(globalThis, originals); }
 });
+
+test('returning to the tab reopens the event stream and refreshes attached sessions', async () => {
+  const originals = { window: globalThis.window, document: (globalThis as any).document, EventSource: globalThis.EventSource, fetch: globalThis.fetch };
+  const sources: any[] = [];
+  const calls: any[] = [];
+  const winListeners = new Map<string, Set<EventListener>>();
+  const docListeners = new Map<string, Set<EventListener>>();
+  const on = (map: Map<string, Set<EventListener>>) => (name: string, cb: EventListener) => {
+    if (!map.has(name)) map.set(name, new Set());
+    map.get(name)!.add(cb);
+  };
+  const fire = (map: Map<string, Set<EventListener>>, event: Event) => map.get(event.type)?.forEach(cb => cb(event));
+  const win: any = { addEventListener: on(winListeners), dispatchEvent(event: Event) { fire(winListeners, event); return true; } };
+  const doc: any = { visibilityState: 'visible', addEventListener: on(docListeners) };
+  class FakeSource {
+    onopen?: () => void;
+    closed = false;
+    constructor(_url: string) { sources.push(this); }
+    close() { this.closed = true; }
+  }
+  Object.assign(globalThis, { window: win, document: doc, EventSource: FakeSource, fetch: async (_url: string, options: any) => {
+    const call = JSON.parse(options.body);
+    calls.push(call);
+    return { ok: true, json: async () => ({ result: { canonicalCwd: '/work', sessionFile: '/work/a.jsonl', sessionId: 'a', activity: 'idle', messages: [] } }) };
+  } });
+  try {
+    initWebIpcClient();
+    const ipc = win.__TAURI_INTERNALS__;
+    // Before authorization there is no stream, and becoming visible must not open one.
+    doc.visibilityState = 'visible';
+    fire(docListeners, new Event('visibilitychange'));
+    assert.equal(sources.length, 0);
+
+    win.dispatchEvent(new Event('pi:web-auth-ready'));
+    await ipc.invoke('connect', { payload: { workingDirectory: '/work' } });
+    const snapshots: any[] = [];
+    await ipc.invoke('plugin:event|listen', { event: 'pi://event', handler: ipc.transformCallback((e: any) => snapshots.push(e.payload)) });
+
+    doc.visibilityState = 'hidden';
+    fire(docListeners, new Event('visibilitychange'));
+    assert.equal(sources.length, 1, 'hiding the tab keeps the current stream');
+
+    doc.visibilityState = 'visible';
+    fire(docListeners, new Event('visibilitychange'));
+    assert.equal(sources.length, 2, 'returning to the tab opens a fresh stream');
+    assert.equal(sources[0].closed, true);
+
+    const before = calls.length;
+    sources[1].onopen();
+    await setImmediate();
+    assert.deepEqual(calls.slice(before), [
+      { cmd: 'connect', args: { payload: { workingDirectory: '/work', sessionFile: '/work/a.jsonl', liveOnly: true }, __reattach: true } },
+    ]);
+    assert.deepEqual(snapshots.map(({ type, sessionFile, activity }) => ({ type, sessionFile, activity })), [
+      { type: 'runtime_snapshot', sessionFile: '/work/a.jsonl', activity: 'idle' },
+    ]);
+
+    win.dispatchEvent(new Event('online'));
+    assert.equal(sources.length, 3, 'coming back online also reopens the stream');
+
+    win.dispatchEvent(new Event('pi:web-auth-required'));
+    fire(docListeners, new Event('visibilitychange'));
+    assert.equal(sources.length, 3, 'a stream closed for re-authentication stays closed');
+  } finally { Object.assign(globalThis, originals); }
+});

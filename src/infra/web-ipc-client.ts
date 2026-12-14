@@ -117,6 +117,23 @@ export function initWebIpcClient(): void {
     closeEvents();
   });
 
+  // A backgrounded tab, a sleeping device or a network change can kill the stream
+  // without an error event, so missed events (such as the end of a turn) never
+  // arrive. Reopen it when the page comes back: its onopen refreshes every attached
+  // session from a live snapshot. A stream closed for re-authentication stays closed.
+  const resyncEvents = (): void => {
+    if (sse) connectEvents();
+  };
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') resyncEvents();
+    });
+  }
+  window.addEventListener('pageshow', (event) => {
+    if ((event as PageTransitionEvent).persisted) resyncEvents();
+  });
+  window.addEventListener('online', resyncEvents);
+
   window.addEventListener('pi:oauth-authorized', (event) => {
     const ready = (event as CustomEvent<{ ready?: () => void }>).detail?.ready;
     connectEvents(ready);
