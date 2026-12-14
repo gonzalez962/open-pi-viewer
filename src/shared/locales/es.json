@@ -540,6 +540,12 @@
   "agent_working_status.phase_closing": "Cerrando",
 
   "prompt.label": "Mensaje",
+  "prompt.voice_start": "Grabar voz",
+  "prompt.voice_stop": "Detener grabación de voz",
+  "prompt.voice_transcribing": "Transcribiendo la grabación…",
+  "prompt.voice_in_use": "Otro panel está usando el micrófono.",
+  "prompt.voice_unavailable": "No se pudo iniciar el micrófono.",
+  "prompt.voice_transcription_failed": "No se pudo transcribir la grabación.",
   "prompt.hint_busy": "El agente está generando una respuesta (Detener disponible)",
   "prompt.hint_resetting": "Restableciendo contexto de la conversación...",
   "prompt.hint_hydrating": "Cargando historial de la conversación...",
