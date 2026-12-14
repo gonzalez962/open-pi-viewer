@@ -36,6 +36,9 @@ export interface UseSessionsOptions {
   isSwitchingSession: boolean;
   sessionId: string | null;
   sessionFile: string | null;
+  runtimeId?: string;
+  /** Split panes own their session handlers; the shell still renders only one sidebar. */
+  enabled?: boolean;
   /** Settings-panel state (settings cluster); read and written here as a cross-feature need. */
   showSettings: boolean;
   setShowSettings: (value: boolean) => void;
@@ -81,6 +84,8 @@ export function useSessions({
   isSwitchingSession,
   sessionId,
   sessionFile,
+  runtimeId,
+  enabled = true,
   showSettings,
   setShowSettings,
   dispatch,
@@ -95,6 +100,7 @@ export function useSessions({
   const configWorkingDirRef = useRef(config.workingDirectory);
   configWorkingDirRef.current = config.workingDirectory;
   const selections = useRef(new Map<string, number>());
+  const requests = useRef(new Map<string, symbol>());
   const sessionOwners = useRef(new Map<string, { file: string | null }>());
   const ownerKey = activeProjectId ?? config.workingDirectory;
   const rememberSession = (file: string | null) => {
@@ -113,15 +119,20 @@ export function useSessions({
     async (cwd?: string, projectId?: string | null) => {
       const targetCwd = cwd || configWorkingDirRef.current;
       const targetPid = projectId === undefined ? activeProjectIdRef.current ?? undefined : projectId ?? undefined;
+      const key = targetPid ?? targetCwd;
+      const request = Symbol();
+      requests.current.set(key, request);
       try {
         dispatch({ type: 'LOAD_SESSIONS_START', targetProjectId: targetPid });
         const list = await listSessionsPi(targetCwd);
+        if (isWebShim() && requests.current.get(key) !== request) return;
         dispatch({
           type: 'LOAD_SESSIONS_SUCCESS',
           targetProjectId: targetPid,
           payload: { sessions: list },
         });
       } catch (err: unknown) {
+        if (isWebShim() && requests.current.get(key) !== request) return;
         const msg = err instanceof Error ? err.message : String(err);
         dispatch({
           type: 'LOAD_SESSIONS_ERROR',
@@ -134,20 +145,18 @@ export function useSessions({
   );
 
   useEffect(() => {
-    if (isConnected) {
-      void loadSessions();
-    }
-  }, [isConnected, activeProjectId, config.workingDirectory, loadSessions]);
+    if (enabled && isConnected) void loadSessions();
+  }, [enabled, isConnected, activeProjectId, config.workingDirectory, loadSessions]);
 
   // Refresh sessions when an assistant response completes (e.g. first turn in a new
   // session or updated message count).
   const prevBusyRef = useRef(isBusy);
   useEffect(() => {
-    if (shouldReloadSessionsOnIdle(prevBusyRef.current, isBusy, isConnected)) {
+    if (enabled && shouldReloadSessionsOnIdle(prevBusyRef.current, isBusy, isConnected)) {
       void loadSessions();
     }
     prevBusyRef.current = isBusy;
-  }, [isBusy, isConnected, loadSessions]);
+  }, [enabled, isBusy, isConnected, loadSessions]);
 
   const handleSelectSession = async (session: SessionSummary) => {
     const web = isWebShim();
@@ -279,16 +288,27 @@ export function useSessions({
     }
   };
 
+  const mutationOwner = (path: string) => isWebShim() ? {
+    cwd: config.workingDirectory,
+    ...(sessionFile && isSameProjectPath(path, sessionFile) && runtimeId ? { runtimeId } : {}),
+  } : undefined;
+  const mutationScope = isWebShim() ? { targetProjectId: activeProjectId ?? undefined } : {};
+
   const handleDeleteSession = async (session: SessionSummary) => {
     if (isBusy || isSwitchingSession) return;
+    const web = isWebShim();
+    const wasSelected = web && Boolean(sessionFile && isSameProjectPath(session.path, sessionFile));
+    const isCurrent = beginWebSelection(web);
+    const originCwd = config.workingDirectory;
 
     try {
-      const res = await deleteSessionPi(session.path);
+      const res = await deleteSessionPi(session.path, undefined, mutationOwner(session.path));
+      if (!isCurrent()) return;
       const outcome = decideDeleteOutcome(res);
 
       if (outcome.kind === 'failed') {
         dispatch({
-          type: 'LOAD_SESSIONS_ERROR',
+          type: 'LOAD_SESSIONS_ERROR', ...mutationScope,
           payload: { error: t('sidebar.delete_failed') },
         });
         return;
@@ -306,7 +326,7 @@ export function useSessions({
           });
         }
         dispatch({
-          type: 'NEW_CONVERSATION_SUCCESS',
+          type: 'NEW_CONVERSATION_SUCCESS', ...mutationScope,
           payload: {
             sessionId: outcome.sessionId,
             sessionFile: outcome.sessionFile,
@@ -314,12 +334,16 @@ export function useSessions({
         });
       }
 
-      void loadSessions();
+      if (wasSelected && outcome.kind !== 'active-replaced' && sessionOwners.current.get(ownerKey)?.file === sessionFile) {
+        await handleNewConversation();
+      } else if (web) void loadSessions(originCwd, activeProjectId ?? null);
+      else void loadSessions();
       requestFileTreeRefresh();
     } catch (err: unknown) {
+      if (!isCurrent()) return;
       const msg = err instanceof Error ? err.message : String(err);
       dispatch({
-        type: 'LOAD_SESSIONS_ERROR',
+        type: 'LOAD_SESSIONS_ERROR', ...mutationScope,
         payload: { error: `${t('sidebar.delete_failed')}: ${msg}` },
       });
     }
@@ -329,12 +353,14 @@ export function useSessions({
     if (isBusy || isSwitchingSession) return;
 
     try {
-      await renameSessionPi(sessionPath, name);
-      void loadSessions();
+      const renamed = await renameSessionPi(sessionPath, name, undefined, mutationOwner(sessionPath));
+      if (isWebShim() && 'success' in renamed && renamed.success === false) throw new Error(t('sidebar.rename_failed'));
+      if (isWebShim()) void loadSessions(config.workingDirectory, activeProjectId ?? null);
+      else void loadSessions();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       dispatch({
-        type: 'LOAD_SESSIONS_ERROR',
+        type: 'LOAD_SESSIONS_ERROR', ...mutationScope,
         payload: { error: `${t('sidebar.rename_failed')}: ${msg}` },
       });
     }
