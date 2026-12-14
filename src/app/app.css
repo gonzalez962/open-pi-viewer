@@ -174,7 +174,7 @@
   overflow-y: auto;
 }
 
-.web-chat-pane[data-compact-composer='true'] .prompt-secondary-controls:not([hidden]) {
+.web-chat-pane .prompt-secondary-controls:not([hidden]) {
   display: flex;
   align-items: center;
   flex: 0 0 100%;
