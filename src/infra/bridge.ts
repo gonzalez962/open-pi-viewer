@@ -198,6 +198,7 @@ export interface BridgeStatusPayload {
   cwd?: string | null;
   sessionId?: string | null;
   sessionFile?: string | null;
+  runtimeId?: string;
 }
 
 export interface BridgeErrorPayload {
@@ -231,7 +232,7 @@ export async function connectPi(
     | ConnectSessionOptions
     | (<T>(cmd: string, args?: Record<string, unknown>) => Promise<T>),
   invokeFnParam?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>
-): Promise<ConnectResult & { runtimeId?: string }> {
+): Promise<ConnectResult> {
   let sessionOptions: ConnectSessionOptions | undefined;
   let invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> =
     invoke;
@@ -270,7 +271,7 @@ export async function connectPi(
     payload.loadAll = sessionOptions.loadAll;
   }
 
-  return await invokeFn<ConnectResult & { runtimeId?: string }>('connect', { payload });
+  return await invokeFn<ConnectResult>('connect', { payload });
 }
 
 /**
@@ -404,7 +405,7 @@ export async function sendPromptPi(
  * Validates non-empty request ID and method-specific response shape.
  */
 export async function sendExtensionUiResponsePi(
-  payload: ExtensionUiResponsePayload & { runtimeId?: string },
+  payload: ExtensionUiResponsePayload,
   invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke
 ): Promise<SendExtensionUiResponseResult> {
   if (!isTauri() && invokeFn === invoke) {

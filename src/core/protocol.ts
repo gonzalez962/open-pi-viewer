@@ -373,6 +373,8 @@ export interface ExtensionUiDialogAdapter {
   input(request: ExtensionUiRequest): Promise<string | null> | string | null;
   confirm(request: ExtensionUiRequest): Promise<boolean | null> | boolean | null;
   cancelPending?(cwd?: string, activeCwd?: string): void;
+  /** Detach prompts from exactly one web runtime without sending a reply to Pi. */
+  retireWebDialogs?(owner: { cwd: string; sessionId?: string; sessionFile: string; runtimeId: string }, pendingIds?: ReadonlySet<string>): void;
 }
 
 /**

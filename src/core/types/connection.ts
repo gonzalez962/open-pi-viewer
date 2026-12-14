@@ -24,6 +24,9 @@ export interface ConnectSessionOptions {
 }
 
 export interface ConnectResult {
+  runtimeId?: string;
+  sequence?: number;
+  streamingMessage?: unknown;
   activity?: 'idle' | 'busy' | 'waiting';
   pendingExtensionPrompts?: ExtensionUiRequest[];
   activeJobs?: string[];

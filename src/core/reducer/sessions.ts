@@ -24,6 +24,7 @@ export type SessionsAction =
       payload: {
         sessionId: string;
         sessionFile: string;
+        runtimeId?: string;
         messages: ChatMessage[];
         hasMore?: boolean;
         todo?: TodoSnapshot | null;
@@ -77,6 +78,7 @@ export function sessionsReducer(
         isHydrated: true,
         sessionId: nextSessionId,
         sessionFile: nextSessionFile,
+        ...(state.runtimeId ? { runtimeId: undefined } : {}),
         messages: [],
         todo: null,
         hasMoreMessages: false,
@@ -172,6 +174,7 @@ export function sessionsReducer(
         isHydrated: true,
         sessionId: nextSessionId,
         sessionFile: nextSessionFile,
+        ...(action.payload.runtimeId || state.runtimeId ? { runtimeId: action.payload.runtimeId } : {}),
         messages: action.payload.messages,
         todo: action.payload.todo ?? null,
         hasMoreMessages: action.payload.hasMore ?? false,

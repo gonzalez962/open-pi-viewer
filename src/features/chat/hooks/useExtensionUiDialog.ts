@@ -1018,13 +1018,14 @@ export class ExtensionUiDialogQueue {
   }
 }
 
-export interface DialogOwner { cwd?: string; sessionId?: string | null; sessionFile?: string | null }
+export interface DialogOwner { cwd?: string; sessionId?: string | null; sessionFile?: string | null; runtimeId?: string }
 
 function ownerForRequest(request: ExtensionUiRequest): DialogOwner {
   return {
     cwd: request.cwd,
     sessionId: typeof request.sessionId === 'string' ? request.sessionId : undefined,
     sessionFile: typeof request.sessionFile === 'string' ? request.sessionFile : undefined,
+    runtimeId: request.runtimeId,
   };
 }
 
@@ -1036,7 +1037,8 @@ export class ScopedExtensionUiDialogs {
   public forOwner(owner: DialogOwner): ExtensionUiDialogQueue {
     const found = this.entries.find(entry => isSamePath(entry.owner.cwd, owner.cwd) &&
       (entry.owner.sessionId || '') === (owner.sessionId || '') &&
-      (entry.owner.sessionId ? true : (entry.owner.sessionFile || '') === (owner.sessionFile || '')));
+      entry.owner.runtimeId === owner.runtimeId &&
+      (Boolean(entry.owner.sessionId && !owner.runtimeId) || isSamePath(entry.owner.sessionFile ?? undefined, owner.sessionFile ?? undefined)));
     if (found) return found.queue;
     const queue = new ExtensionUiDialogQueue();
     this.entries.push({ owner: { ...owner }, queue });
@@ -1063,12 +1065,23 @@ export class ScopedExtensionUiDialogs {
     }
   }
 
+  private retireWebDialogs(owner: { cwd: string; sessionId?: string; sessionFile: string; runtimeId: string }, pendingIds?: ReadonlySet<string>): void {
+    for (const entry of this.entries) {
+      if (entry.owner.runtimeId !== owner.runtimeId || !isSamePath(entry.owner.cwd, owner.cwd) ||
+          !isSamePath(entry.owner.sessionFile ?? undefined, owner.sessionFile) ||
+          (owner.sessionId && entry.owner.sessionId !== owner.sessionId)) continue;
+      if (!pendingIds) entry.queue.cancelPending();
+      else for (const item of entry.queue.getQueue()) if (!pendingIds.has(item.id)) entry.queue.cancelByItemKey(item.itemKey);
+    }
+  }
+
   public asAdapter(): ExtensionUiDialogAdapter {
     return {
       select: request => this.forOwner(ownerForRequest(request)).asAdapter().select(request),
       input: request => this.forOwner(ownerForRequest(request)).asAdapter().input(request),
       confirm: request => this.forOwner(ownerForRequest(request)).asAdapter().confirm(request),
       cancelPending: (cwd, activeCwd) => this.cancelPending(cwd, activeCwd),
+      retireWebDialogs: (owner, pendingIds) => this.retireWebDialogs(owner, pendingIds),
     };
   }
 }
