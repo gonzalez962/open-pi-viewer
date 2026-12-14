@@ -199,6 +199,84 @@ test('S2.2 model and effort changes acknowledge only A and propagate Pi rejectio
   });
 });
 
+test('S4.2 sidebar rename notifies the selected A runtime, not foreground B', async (t) => {
+  const { a, b, children, childA, childB, invoke } = await twoProjects(t);
+  const before = children.map(child => child.commands.length);
+  const bytesB = fs.readFileSync(b.sessionFile, 'utf8');
+  const name = 'Renamed in sidebar A';
+  const result = await invoke('rename_session', { payload: {
+    sessionPath: a.sessionFile, cwd: a.cwd, runtimeId: a.runtimeId, name,
+  } });
+  const listed = await invoke<{ id: string; customTitle?: string }[]>('list_sessions', { payload: { workingDirectory: a.cwd } });
+  assert.deepEqual({
+    result, title: listed.find(row => row.id === 'chat-a')?.customTitle,
+    commands: [childA, childB].map((child, i) => child.commands.slice(before[i]).map(({ id: _id, ...command }) => command)),
+    exitCodes: children.map(child => child.exitCode),
+    bytesB: fs.readFileSync(b.sessionFile, 'utf8'), foreground: await invoke('get_bridge_state'),
+  }, {
+    result: { success: true }, title: name,
+    commands: [[{ type: 'set_session_name', name }], []], exitCodes: [null, null],
+    bytesB, foreground: { connected: true, cwd: b.cwd, sessionId: 'chat-b' },
+  });
+});
+
+test('S4.2 sidebar delete retires the selected live A session without stopping foreground B', async (t) => {
+  const { a, b, children, childA, childB, invoke } = await twoProjects(t);
+  fs.appendFileSync(a.sessionFile, JSON.stringify({ type: 'message', message: { role: 'user', content: 'Existing conversation' } }) + '\n');
+  const before = children.map(child => child.commands.length);
+  const bytesB = fs.readFileSync(b.sessionFile, 'utf8');
+  const result = await invoke('delete_session', { payload: {
+    sessionPath: a.sessionFile, cwd: a.cwd, runtimeId: a.runtimeId,
+  } });
+  const list = await invoke('list_sessions', { payload: { workingDirectory: a.cwd } });
+  const probe = await invoke<{ unavailable?: boolean }>('connect', {
+    payload: { workingDirectory: a.cwd, sessionFile: a.sessionFile, liveOnly: true },
+  });
+  assert.deepEqual({
+    result, list, fileRemoved: !fs.existsSync(a.sessionFile), availableA: probe.unavailable !== true,
+    originalProcessExited: childA.exitCode !== null, processes: children.length,
+    commandsB: childB.commands.slice(before[1]), runningB: childB.exitCode === null,
+    bytesB: fs.readFileSync(b.sessionFile, 'utf8'), foreground: await invoke('get_bridge_state'),
+  }, {
+    result: { success: true, wasActive: true }, list: [], fileRemoved: true, availableA: false,
+    originalProcessExited: true, processes: 2, commandsB: [], runningB: true,
+    bytesB, foreground: { connected: true, cwd: b.cwd, sessionId: 'chat-b' },
+  });
+});
+
+test('S4.2 sidebar mutations reject crossed project and stale runtime without effects', async (t) => {
+  const { a, b, children, invoke } = await twoProjects(t);
+  const targets = [a, b];
+  const readFiles = () => targets.map(({ sessionFile }) => fs.existsSync(sessionFile) ? fs.readFileSync(sessionFile, 'utf8') : null);
+  const files = readFiles();
+  const before = children.map(child => child.commands.length);
+  const attempts = [];
+  // Run rename attempts before deletion so one faulty delete cannot mask the other regression.
+  for (const cmd of ['rename_session', 'delete_session']) {
+    for (const target of [{ ...a, cwd: b.cwd }, { ...b, runtimeId: 'retired-runtime-b' }]) {
+      try {
+        attempts.push(await invoke(cmd, { payload: {
+          sessionPath: target.sessionFile, cwd: target.cwd, runtimeId: target.runtimeId,
+          ...(cmd === 'rename_session' ? { name: 'Must not be recorded' } : {}),
+        } }));
+      } catch (error) {
+        attempts.push(error instanceof Error ? error.message : String(error));
+      }
+    }
+  }
+  assert.deepEqual({
+    attempts, files: readFiles(),
+    commands: children.map((child, i) => child.commands.length - before[i]),
+    exitCodes: children.map(child => child.exitCode), foreground: await invoke('get_bridge_state'),
+  }, {
+    attempts: [
+      'Session does not belong to project', 'Pi RPC session has been replaced or is not active',
+      'Session does not belong to project', 'Pi RPC session has been replaced or is not active',
+    ], files, commands: [0, 0], exitCodes: [null, null],
+    foreground: { connected: true, cwd: b.cwd, sessionId: 'chat-b' },
+  });
+});
+
 test('legacy web runtime settings still reach the single selected session', async (t) => {
   const f = fixture(t);
   const invoke = webInvoke(t);

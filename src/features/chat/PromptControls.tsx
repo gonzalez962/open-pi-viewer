@@ -43,8 +43,10 @@ export interface PromptControlsProps {
   canSend?: boolean;
   onSend?: () => void;
   onAbort?: () => void;
+  globalShortcuts?: boolean;
   onSelectModel: (provider: string, modelId: string) => Promise<void>;
   onSelectThinkingLevel: (level: ThinkingLevel) => Promise<void>;
+  showProjectControls?: boolean;
   profiles?: ProfileSummary[];
   activeProfileName?: string | null;
   effectiveScope?: 'project' | 'global' | null;
@@ -94,8 +96,10 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
   canSend = false,
   onSend,
   onAbort,
+  globalShortcuts = true,
   onSelectModel,
   onSelectThinkingLevel,
+  showProjectControls = true,
   profiles,
   activeProfileName,
   isChangingProfile = false,
@@ -297,12 +301,13 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
     };
 
     document.addEventListener('mousedown', handleClickOutside);
-    document.addEventListener('keydown', handleKeyDown);
+    if (globalShortcuts) document.addEventListener('keydown', handleKeyDown);
     return () => {
       document.removeEventListener('mousedown', handleClickOutside);
-      document.removeEventListener('keydown', handleKeyDown);
+      if (globalShortcuts) document.removeEventListener('keydown', handleKeyDown);
     };
   }, [
+    globalShortcuts,
     secondaryControlsHidden,
     closePopovers,
     isModelOpen,
@@ -699,7 +704,7 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
       )}
 
       {/* 1. Profile Selector */}
-      <div className="prompt-control-wrapper profile-control-wrapper" ref={profileRef}>
+      {showProjectControls && <div className="prompt-control-wrapper profile-control-wrapper" ref={profileRef}>
         <button
           type="button"
           className={`prompt-control-btn profile-btn ${isChangingProfile ? 'loading' : ''}`}
@@ -843,7 +848,7 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
             </div>
           </div>
         )}
-      </div>
+      </div>}
 
       {/* 1.5 Model Selector */}
       <div className="prompt-control-wrapper model-control-wrapper" ref={modelRef}>
@@ -998,6 +1003,7 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
 
       {!mobileOptions && contextMeter}
 
+      {showProjectControls && <>
       {/* 4. MCP Server Selector */}
       <div className="prompt-control-wrapper mcp-control-wrapper" ref={mcpRef}>
         <button
@@ -1308,6 +1314,7 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
         )}
       </div>
 
+      </>}
       {/* Engram Project Indicator */}
       {engramProject && (
         <div className="prompt-control-wrapper engram-project-wrapper" ref={engramRef}>

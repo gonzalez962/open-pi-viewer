@@ -15,7 +15,7 @@ import {
   setActiveSessionId,
   getActiveModel,
 } from './state';
-import { piRpc, getOrCreatePiRpc, resolveTurnTarget, sessionPool } from './rpc';
+import { getActiveRpc, piRpc, getOrCreatePiRpc, resolveTurnTarget, sessionPool } from './rpc';
 import { normalizeProjectCwd } from './resource-activation';
 
 export { isSessionPathAllowed } from './paths';
@@ -653,24 +653,40 @@ export function handleNewSession(args: any = {}) {
   };
 }
 
+function resolveSessionMutation(args: any, sessionPath: string) {
+  const { cwd, runtimeId } = args.payload ?? args;
+  return cwd !== undefined || runtimeId !== undefined
+    ? resolveTurnTarget({ cwd, runtimeId, sessionFile: sessionPath }) : null;
+}
+
 export function handleDeleteSession(args: any = {}) {
   const sessionPath = args.payload?.sessionPath || args.sessionPath;
   if (!isSessionPathAllowed(sessionPath)) {
     return { success: false, wasActive: false };
   }
 
-  let wasActive = false;
-  if (
-    sessionPath === piRpc.sessionFile ||
-    (piRpc.sessionFile && path.resolve(sessionPath) === path.resolve(piRpc.sessionFile))
-  ) {
-    wasActive = true;
-    piRpc.kill();
+  const target = resolveSessionMutation(args, sessionPath);
+  const file = path.resolve(sessionPath);
+  const isForeground = Boolean(piRpc.sessionFile && path.resolve(piRpc.sessionFile) === file);
+  const rpc = target ? target.rpc : sessionPool.get(file);
+  const wasActive = Boolean(rpc?.isAlive() || isForeground);
+  const status = getSessionStatus(file);
+  if ((rpc?.isAlive() && (rpc.activity !== 'idle' || rpc.activeJobs.length > 0)) || status === 'working' || status === 'waiting') {
+    return { success: false, wasActive };
   }
   try {
-    fs.unlinkSync(sessionPath);
+    fs.unlinkSync(file);
   } catch {
     return { success: false, wasActive };
+  }
+  if (rpc) {
+    rpc.kill();
+    sessionPool.delete(file);
+  }
+  sessionParseCache.delete(file);
+  if (isForeground) {
+    setActiveSessionFile(null);
+    setActiveSessionId(null);
   }
   return { success: true, wasActive };
 }
@@ -682,11 +698,15 @@ export async function handleRenameSession(args: any = {}) {
     return { success: false };
   }
 
+  const target = resolveSessionMutation(args, sessionPath);
+  const file = path.resolve(sessionPath);
+  const foreground = target ? null : getActiveRpc();
+  const rpc = target ? target.rpc : foreground?.sessionFile && path.resolve(foreground.sessionFile) === file ? foreground : undefined;
   try {
-    // 1. If active in running Pi RPC session, notify active Pi process
-    if (piRpc.isAlive()) {
+    // Never start a runtime to rename history or notify a different session.
+    if (rpc?.isAlive()) {
       try {
-        await piRpc.sendCommand(
+        await rpc.sendCommand(
           {
             id: `rename-${Date.now()}`,
             type: 'set_session_name',

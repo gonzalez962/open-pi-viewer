@@ -564,16 +564,20 @@ function invokeSessionSelection(
 /**
  * Delete a session file from disk via Tauri IPC.
  */
+type SessionMutationOwner = Pick<WebTurnTarget, 'cwd' | 'runtimeId'>;
+
 export async function deleteSessionPi(
   sessionPath: string,
-  invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke
+  invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke,
+  owner?: SessionMutationOwner,
 ): Promise<DeleteSessionResult> {
   if (!isTauri() && invokeFn === invoke) {
     throw new Error('Desktop runtime unavailable: cannot delete session outside Tauri');
   }
 
+  if (owner && !isWebShim()) throw new Error('Explicit session owners require the web viewer');
   return await invokeFn<DeleteSessionResult>('delete_session', {
-    payload: { sessionPath },
+    payload: { sessionPath, ...owner },
   });
 }
 
@@ -585,14 +589,16 @@ export async function deleteSessionPi(
 export async function renameSessionPi(
   sessionPath: string,
   name: string,
-  invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke
+  invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke,
+  owner?: SessionMutationOwner,
 ): Promise<SessionSummary> {
   if (!isTauri() && invokeFn === invoke) {
     throw new Error('Desktop runtime unavailable: cannot rename session outside Tauri');
   }
 
+  if (owner && !isWebShim()) throw new Error('Explicit session owners require the web viewer');
   return await invokeFn<SessionSummary>('rename_session', {
-    payload: { sessionPath, name },
+    payload: { sessionPath, name, ...owner },
   });
 }
 

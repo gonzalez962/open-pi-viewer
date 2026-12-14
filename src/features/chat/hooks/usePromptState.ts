@@ -51,7 +51,19 @@ function buildHelpMarkdown(
   ].join('\n');
 }
 
+type PromptDrafts = Map<string, {
+  prompt: string;
+  attachedFiles: AttachedFile[];
+  history?: { entries: string[]; index: number; original: string };
+}>;
+
+export function usePromptDrafts() {
+  return useState<PromptDrafts>(() => new Map());
+}
+
 export interface UsePromptStateOptions {
+  draftsState?: ReturnType<typeof usePromptDrafts>;
+  globalShortcuts?: boolean;
   projectId: string | null;
   sessionId: string | null;
   turnTarget?: WebTurnTarget;
@@ -173,6 +185,8 @@ export function planPromptDispatch({
  * Prompt cluster: the textarea draft, send/abort handlers, and the Enter-to-send key binding.
  */
 export function usePromptState({
+  draftsState,
+  globalShortcuts = true,
   projectId,
   sessionId,
   turnTarget,
@@ -194,11 +208,8 @@ export function usePromptState({
   helpCommands = commands,
 }: UsePromptStateOptions) {
   const web = isWebShim();
-  const [drafts, setDrafts] = useState<Map<string, {
-    prompt: string;
-    attachedFiles: AttachedFile[];
-    history?: { entries: string[]; index: number; original: string };
-  }>>(() => new Map());
+  const localDrafts = usePromptDrafts();
+  const [drafts, setDrafts] = draftsState ?? localDrafts;
   const draftKey = JSON.stringify([projectId, sessionId, web ? turnTarget?.sessionFile : undefined]);
   const draft = drafts.get(draftKey);
   const prompt = draft?.prompt ?? '';
@@ -248,6 +259,7 @@ export function usePromptState({
   // layouts. All matching/selection logic is pure core (`@core/markdown`); this effect is
   // thin glue wiring it to the DOM and the prompt draft setter.
   useEffect(() => {
+    if (!globalShortcuts) return;
     function handleGlobalCodeShortcut(e: KeyboardEvent) {
       if (!e.altKey || e.ctrlKey || e.metaKey) return;
 
@@ -271,7 +283,7 @@ export function usePromptState({
 
     window.addEventListener('keydown', handleGlobalCodeShortcut);
     return () => window.removeEventListener('keydown', handleGlobalCodeShortcut);
-  }, [messages, setPrompt]);
+  }, [globalShortcuts, messages, setPrompt]);
 
   const addAttachedFiles = (files: AttachedFile[]) => {
     setAttachedFiles((prev) => [...prev, ...files]);
