@@ -287,13 +287,14 @@ async function openSplit(page: Page) {
   await splitItem(page).click();
 }
 
-async function requestPaneClose(page: Page, project: Project) {
+async function requestPaneClose(page: Page, project: Project, keyboard = false) {
   const close = closePane(page, project);
   assert.equal(await close.count(), 1, `${project.customName} must have one accessible close button`);
   assert.match((await close.innerText()).trim(), /^[×✕✖Xx]?$/, 'Close is an icon, not a text button');
   assert.equal(await pane(page, project).locator(':scope > header').getByRole('button', { name: /^Close\b/i }).count(), 1,
     'Close uses the existing pane header, not a dedicated toolbar');
-  await close.click();
+  if (keyboard) await close.press('Enter');
+  else await close.click();
   const dialog = closeDialog(page);
   await dialog.waitFor();
   assert.equal(await prompt(main(page)).count(), 2, 'Requesting closure must not close either pane before confirmation');
@@ -309,7 +310,7 @@ async function confirmPaneClose(page: Page, project: Project) {
 async function assertSharedNavigation(page: Page, project: Project, other: Project) {
   await sessionRow(page, project).waitFor();
   assert.equal(await sidebar(page).count(), 1);
-  assert.equal((await sidebar(page).locator('.sidebar-title').innerText()).trim(), project.customName);
+  assert.equal((await sidebar(page).locator('.sidebar-title').textContent())?.trim(), project.customName);
   assert.equal(await sessionRow(page, other).count(), 0);
   assert.equal(await dock(page, project).getAttribute('aria-current'), 'true');
   assert.notEqual(await dock(page, other).getAttribute('aria-current'), 'true');
@@ -373,11 +374,33 @@ for (const dismiss of ['Cancel', 'Escape'] as const) {
     const { page, cancelled } = await fixture(t);
     await preparePaneClose(page);
     for (const project of projects) {
-      const dialog = await requestPaneClose(page, project);
+      const keyboard = dismiss === 'Escape';
+      const zenExit = page.getByRole('button', { name: /^Exit Zen Focus Mode/ });
+      if (keyboard) {
+        await page.keyboard.press('Alt+z');
+        await zenExit.waitFor();
+      }
+      const dialog = await requestPaneClose(page, project, keyboard);
+      const cancel = dialog.getByRole('button', { name: 'Cancel', exact: true });
       assert.deepEqual(cancelled(), []);
-      if (dismiss === 'Cancel') await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
-      else await page.keyboard.press('Escape');
+      assert.equal(await cancel.evaluate(button => button.matches(':focus')), true);
+      if (keyboard) {
+        await page.keyboard.press('Shift+Tab');
+        const confirm = dialog.getByRole('button', { name: /^(?:Close|Confirm)\b/i });
+        assert.equal(await confirm.evaluate(button => button.matches(':focus')), true);
+        await page.keyboard.press('Alt+z');
+        await page.keyboard.press('Escape');
+      } else {
+        await cancel.click();
+      }
       await dialog.waitFor({ state: 'hidden' });
+      const expectedFocus = keyboard ? closePane(page, project) : prompt(pane(page, a));
+      assert.equal(await expectedFocus.evaluate(element => element.matches(':focus')), true);
+      if (keyboard) {
+        assert.equal(await zenExit.isVisible(), true, 'Modal keys must not exit Zen');
+        await page.keyboard.press('Alt+z');
+        await zenExit.waitFor({ state: 'hidden' });
+      }
       assert.equal(await prompt(main(page)).count(), 2);
       for (const visible of projects) {
         assert.equal(await pane(page, visible).getByText(history(visible), { exact: true }).isVisible(), true);
@@ -458,6 +481,8 @@ test('S5.1: each pane sends to its own live transcript; closing a pane leaves hi
   assert.deepEqual(cancelled(), []);
   await emit(a, { type: 'message_end', message: assistant('reply-A', 'A completed while hidden') });
   await emit(a, { type: 'agent_settled' });
+  const notification = page.getByRole('status').filter({ hasText: 'Task completed' });
+  await notification.getByRole('button', { name: 'Close notification', exact: true }).click();
   await openSplit(page);
   await dock(page, a).click();
   await pane(page, a).getByText('A completed while hidden', { exact: true }).waitFor();

@@ -377,6 +377,7 @@ interface WebChatPaneProps {
   requestRetry: () => ReloadRequest;
   requestFileTreeRefresh: () => void;
   onFocus: () => void;
+  onRequestClose: () => void;
   onOpenSettings: () => void;
   onToggleZen: () => void;
   onOpenSubagent: (id: string, trigger: HTMLButtonElement) => void;
@@ -386,7 +387,7 @@ interface WebChatPaneProps {
 /** A project projection only: it neither owns the app shell nor subscribes to IPC events. */
 export function WebChatPane({ project, state, config, focused, hidden, compact, dispatch, draftsState,
   isConversationCurrent, dialogs, language, workStyles, commands, helpCommands, restoreExtensionPrompts,
-  startConnection, requestRetry, requestFileTreeRefresh, onFocus, onOpenSettings, onToggleZen, onOpenSubagent, t,
+  startConnection, requestRetry, requestFileTreeRefresh, onFocus, onRequestClose, onOpenSettings, onToggleZen, onOpenSubagent, t,
 }: WebChatPaneProps) {
   const id = useId();
   const [todoExpanded, setTodoExpanded] = useState(false);
@@ -467,12 +468,23 @@ export function WebChatPane({ project, state, config, focused, hidden, compact, 
     });
   }
 
+  const focusFromPane = (event: React.SyntheticEvent<HTMLElement>) => {
+    // Requesting closure must not activate the pane, including on keyboard focus or restoration.
+    if (event.target instanceof Element && event.target.closest('.web-chat-pane-close')) return;
+    onFocus();
+  };
+
   return (
     <section className="web-chat-pane" aria-label={name} hidden={hidden} data-focused={focused}
-      onFocusCapture={onFocus} onPointerDownCapture={onFocus}>
+      onFocusCapture={focusFromPane} onPointerDownCapture={focusFromPane}>
       <header className="web-chat-pane-header">
         <h2>{name}</h2>
         <span role="status">{formatLocalizedStatus(state.connectionStatus, state.agentActivity, language)}</span>
+        <button type="button" className="web-chat-pane-close"
+          aria-label={t('chat.close_pane', { project: name })} aria-haspopup="dialog"
+          onMouseDown={event => event.preventDefault()} onClick={onRequestClose}>
+          <span aria-hidden="true">×</span>
+        </button>
       </header>
       {state.lastError && <div className="error-banner" role="alert">{state.lastError}</div>}
       <div className="chat-file-drop-zone" data-file-drop-zone>

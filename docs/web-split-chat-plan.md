@@ -1,16 +1,16 @@
 # Web split chat: two projects, two composers
 
-Standalone Open Pi Viewer web has a two-pane chat layout with one shared Sessions/Files sidebar and one project dock. **Tauri split support is deferred**: the native app stays single-pane and has no split toggle.
+Standalone Open Pi Viewer web has a two-pane chat layout with one shared Sessions/Files sidebar and one project dock. **Tauri split support is deferred**: the native app stays single-pane and does not offer the split action in Tools.
 
 **Evidence:** This document describes the implementation from source inspection, not a test or live-browser result. See the [feature spec and verification status](../odd/tasks/web-split-chat.md) for S4.2, S5, and the remaining verification gate.
 
 ## How split chat works
 
-1. In the web chat workspace, choose **Split chat**. It is enabled when the active saved project has another eligible saved project with a different normalized path. The active project opens on the left, and the first eligible alternative opens on the right.
-2. Focus a pane by clicking in it, moving keyboard focus into it, or using its project-name button above the panes. With A on the left and B on the right, focus B and select C in the project dock: C replaces B, A stays put, and B is not stopped. Selecting A again focuses the left pane instead of opening a duplicate. Neither slot is permanently assigned to a project.
+1. In a single web chat, open **Tools → Split chat**. The action appears when the active saved project has another eligible saved project with a different normalized path. The active project opens on the left, and the first eligible alternative opens on the right.
+2. Focus a pane by clicking in it or moving keyboard focus into its chat controls. On narrow screens, use the project-name buttons to switch the visible pane; the other pane stays mounted. With A on the left and B on the right, focus B and select C in the project dock: C replaces B, A stays put, and B is not stopped. Selecting A again focuses the left pane instead of opening a duplicate. Neither slot is permanently assigned to a project.
 3. Use the same **Sessions** or **Files** sidebar after switching focus. Its contents and session actions follow the focused project. A delayed session list is applied to the project that requested it, not to the pane that happens to be focused when the list arrives; superseded requests for the same project are ignored.
 4. Use each pane's transcript and composer independently. Each shows its own connection and activity state and supports attachments, send, queue while busy, turn cancellation, model and reasoning effort selection, and older history. When a session is waiting for an extension decision, its approval controls replace that pane's composer until the decision is handled. Focusing the other pane does not retarget the approval or a send.
-5. On narrow screens, use the project-name buttons to switch the visible pane; the other pane stays mounted. **Close split chat** returns to one composer for the focused project. It changes the view, not the runtime: it does not send an abort or stop command to the hidden project.
+5. Select the **×** in the header of the pane you want to close. Choose **Cancel** or press **Escape** to keep both panes and the same active project. Choose **Close** to return to a single composer for the other project, with its draft and shared sidebar. Closing a pane changes only the view: neither project is stopped or aborted.
 
 ## Limits and follow-up
 
