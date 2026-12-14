@@ -243,6 +243,10 @@ export function usePromptState({
     });
   }, [draftKey, stillOwnsConversation]);
 
+  const appendTranscription = useCallback((text: string) => {
+    setPrompt(previous => previous ? `${previous} ${text}` : text);
+  }, [setPrompt]);
+
   const setAttachedFiles = useCallback<React.Dispatch<React.SetStateAction<AttachedFile[]>>>((update) => {
     if (!stillOwnsConversation()) return;
     setDrafts((previous) => {
@@ -536,6 +540,7 @@ export function usePromptState({
   return {
     prompt,
     setPrompt,
+    appendTranscription,
     attachedFiles,
     addAttachedFiles,
     removeAttachedFile,

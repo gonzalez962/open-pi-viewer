@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, before, test, type TestContext } from 'node:test';
 import react from '@vitejs/plugin-react';
-import { chromium, type Browser, type Page, type Request } from 'playwright';
+import { chromium, type Browser, type Locator, type Page, type Request } from 'playwright';
 import { createServer } from 'vite';
 import { build } from 'esbuild';
 
@@ -40,7 +40,8 @@ before(async () => {
   const address = server.httpServer?.address();
   assert.ok(address && typeof address === 'object');
   origin = `http://127.0.0.1:${address.port}`;
-  browser = await chromium.launch({ headless: true });
+  // Chromium's in-memory test device, never the host microphone or a recorded file.
+  browser = await chromium.launch({ headless: true, args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] });
   cleanup.push(() => browser.close());
 });
 after(async () => {
@@ -76,15 +77,25 @@ function snapshot(project: Project, name: string) {
     messages: [assistant(`history-${project.id}-${name}`, history(project, name))] };
 }
 
-type Call = { cmd: string; args: { payload?: Record<string, unknown> } };
+const baseModel = { id: 'base', name: 'Fixture base', provider: 'fixture', reasoning: true, input_modalities: ['text', 'image'], contextWindow: 200_000 };
+const profileModel = { ...baseModel, id: 'profile', name: 'Fixture profile' };
+const profileName = (p: Project) => `Profile ${p.id}`;
+const mcpName = (p: Project) => `fixture-mcp-${p.id}`;
+const extensionName = (p: Project) => `fixture-extension-${p.id}`;
+const extensionSource = (p: Project) => `${p.path}/fixture-extension.ts`;
+const engramName = (p: Project) => `fixture-engram-${p.id}`;
+const usedTokens = (p: Project) => p === a ? '14.2k' : '28.4k';
+
+type Call = { cmd: string; args: { payload?: Record<string, unknown>; [key: string]: unknown } };
 function gate() {
   let resolve!: () => void;
   const wait = new Promise<void>(done => { resolve = done; });
   return { wait, resolve };
 }
 
-async function fixture(t: TestContext, native = false, savedProjects = projects) {
+async function fixture(t: TestContext, native = false, savedProjects = projects, features: { projectControls?: boolean; speech?: boolean } = {}) {
   const registry = { projects: savedProjects, activeProjectId: a.id };
+  const fixturePreferences = { ...preferences, speech: { ...preferences.speech, sttEnabled: features.speech === true } };
   const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, serviceWorkers: 'block' });
   const page = await context.newPage();
   page.setDefaultTimeout(options.timeout);
@@ -96,9 +107,18 @@ async function fixture(t: TestContext, native = false, savedProjects = projects)
   const completed = new Map<string, ReturnType<typeof assistant>[]>();
   const delayedB = gate();
   let holdB = false;
-  let storage = { version: 1, projects: registry, connectConfig: config, uiPreferences: preferences };
+  let pendingProfile: ReturnType<typeof gate> | undefined;
+  let pendingSpeech: ReturnType<typeof gate> | undefined;
+  let recordings = 0;
+  const selectedProfiles = new Set<string>();
+  const catalogProfiles: Array<{ name: string; scope: 'global'; agent_count: number; is_active: boolean }> = [];
+  const disabledResources = new Map<string, Set<string>>();
+  const enrolledProjects = new Set<string>();
+  let storage = { version: 1, projects: registry, connectConfig: config, uiPreferences: fixturePreferences };
   t.after(async () => {
     delayedB.resolve();
+    pendingProfile?.resolve();
+    pendingSpeech?.resolve();
     await context.close();
     assert.deepEqual(diagnostics, [], 'No browser errors, unexpected IPC, or external requests');
   });
@@ -107,10 +127,16 @@ async function fixture(t: TestContext, native = false, savedProjects = projects)
   async function invoke({ cmd, args }: Call) {
     calls.push({ cmd, args });
     const payload = args.payload ?? {};
-    const project = savedProjects.find(item => item.path === payload.workingDirectory || item.path === payload.cwd);
+    const cwd = payload.workingDirectory ?? payload.cwd ?? args.cwd;
+    const project = savedProjects.find(item => item.path === cwd);
     function owner() {
       assert.ok(project, `${cmd} must identify a fixture project: ${JSON.stringify(payload)}`);
       return project;
+    }
+    function assertTurnTarget(p: Project) {
+      const target = session(p, active.get(p.id)!);
+      assert.equal(args.sessionFile, target.sessionFile);
+      assert.equal(args.runtimeId, target.runtimeId);
     }
     switch (cmd) {
       case 'get_viewer_storage': return storage;
@@ -120,7 +146,9 @@ async function fixture(t: TestContext, native = false, savedProjects = projects)
         const p = owner();
         const state = snapshot(p, active.get(p.id)!);
         const messages = [...state.messages, ...(completed.get(state.runtimeId) ?? [])];
-        return { ...state, sequence: sequences.get(state.runtimeId) ?? 0, messageCount: messages.length, messages };
+        return { ...state, model: features.projectControls ? baseModel : state.model,
+          gentleMode: features.projectControls && p === a ? 'yolo' : null,
+          sequence: sequences.get(state.runtimeId) ?? 0, messageCount: messages.length, messages };
       }
       case 'list_sessions': {
         const p = owner();
@@ -158,13 +186,103 @@ async function fixture(t: TestContext, native = false, savedProjects = projects)
       }
       case 'get_workspace_git_status': return { isRepo: false, modifiedFiles: [], addedFiles: [], untrackedFiles: [] };
       case 'list_project_worktrees': case 'list_github_clone_jobs': case 'get_enabled_models':
-      case 'get_available_models': case 'get_available_thinking_levels': case 'get_builtin_oauth_providers': return [];
+      case 'get_builtin_oauth_providers': return [];
+      case 'get_available_models': return features.projectControls ? [baseModel, profileModel] : [];
+      case 'get_available_thinking_levels': return features.projectControls ? ['off', 'low', 'medium', 'high'] : [];
+      case 'set_thinking_level':
+        assert.ok(features.projectControls);
+        if (!native) assertTurnTarget(owner());
+        return null;
+      case 'set_model':
+        assert.ok(features.projectControls);
+        if (!native) assertTurnTarget(owner());
+        assert.equal(args.provider, profileModel.provider);
+        assert.equal(args.modelId, profileModel.id);
+        return profileModel;
       case 'get_custom_providers': return { providers: {} };
       case 'get_model_thinking_levels': return {};
-      case 'get_mcp_servers': return { servers: [] };
-      case 'get_pi_resources': return { resources: [] };
-      case 'get_sdd_profiles': return { profiles: [] };
-      case 'get_engram_project': case 'get_engram_cloud_status': case 'get_session_stats': return null;
+      case 'get_mcp_servers': {
+        if (!features.projectControls || !project) return { servers: [] };
+        const name = mcpName(project);
+        const disabled = disabledResources.get(project.id)?.has(name) ?? false;
+        return { servers: [{ name, disabled, enabled: !disabled, scope: 'project', serverType: 'stdio', args: [], envKeys: [] }] };
+      }
+      case 'get_pi_resources': {
+        if (!features.projectControls || !project) return { resources: [] };
+        const source = extensionSource(project);
+        return { resources: [{ id: extensionName(project), name: extensionName(project), kind: 'extension', source,
+          scope: 'project', enabled: !disabledResources.get(project.id)?.has(source) }] };
+      }
+      case 'set_resource_activation': {
+        assert.ok(features.projectControls);
+        const p = owner();
+        assert.ok(payload.kind === 'mcp' || payload.kind === 'extension');
+        const identity = payload.kind === 'mcp' ? mcpName(p) : extensionSource(p);
+        assert.equal(payload.identity, identity);
+        assert.equal(typeof payload.enabled, 'boolean');
+        const disabled = disabledResources.get(p.id) ?? new Set<string>();
+        if (payload.enabled) disabled.delete(identity);
+        else disabled.add(identity);
+        disabledResources.set(p.id, disabled);
+        return { success: true };
+      }
+      case 'get_sdd_profiles': {
+        if (!features.projectControls || !project) return { profiles: [] };
+        const selected = selectedProfiles.has(project.id);
+        const name = profileName(project);
+        return { profiles: [{ name, scope: 'project', agent_count: 0, is_active: selected,
+          default_model: `${profileModel.provider}/${profileModel.id}` }, ...catalogProfiles],
+          projectActiveProfile: selected ? name : null, effectiveActiveProfile: selected ? name : null,
+          effectiveScope: selected ? 'project' : null };
+      }
+      case 'set_active_sdd_profile': {
+        assert.ok(features.projectControls);
+        const p = owner();
+        assert.equal(args.scope, 'project');
+        assert.ok(args.name === null || args.name === profileName(p));
+        if (args.name === null) selectedProfiles.delete(p.id);
+        else {
+          await pendingProfile?.wait;
+          selectedProfiles.add(p.id);
+        }
+        return { success: true, message: 'Fixture profile selection updated' };
+      }
+      case 'save_sdd_profile': {
+        assert.ok(features.projectControls);
+        owner();
+        assert.equal(args.scope, 'global');
+        const profile = args.profile as { name: string; model_profiles: object };
+        assert.equal(typeof profile.name, 'string');
+        assert.deepEqual(profile.model_profiles, {});
+        catalogProfiles.push({ name: profile.name, scope: 'global', agent_count: 0, is_active: false });
+        return { success: true, profile, message: 'Fixture profile saved' };
+      }
+      case 'get_engram_project': return features.projectControls && project ? engramName(project) : null;
+      case 'get_engram_cloud_status': {
+        if (!features.projectControls || !project) return null;
+        assert.equal(args.project, engramName(project));
+        return { configured: true, enrolled: enrolledProjects.has(project.id), daemonRunning: false };
+      }
+      case 'enroll_engram_project': {
+        assert.ok(features.projectControls);
+        const p = owner();
+        assert.equal(args.project, engramName(p));
+        enrolledProjects.add(p.id);
+        return true;
+      }
+      case 'get_session_stats': {
+        if (!features.projectControls) return null;
+        const p = native ? a : owner();
+        const total = p === a ? 14_200 : 28_400;
+        return { sessionId: session(p, active.get(p.id)).sessionId, tokens: { total }, contextUsage: { tokens: total, contextWindow: 200_000 } };
+      }
+      case 'transcribe_speech_stt': {
+        assert.ok(features.speech);
+        assert.ok(typeof payload.audioBase64 === 'string' && Buffer.from(payload.audioBase64, 'base64').length > 0);
+        const text = `Fixture transcription ${++recordings}`;
+        await pendingSpeech?.wait;
+        return { text };
+      }
       // Recorded even if a regression sends a cancellation, so the assertions can detect it.
       case 'abort': case 'disconnect': return null;
       default: throw new Error(`Unexpected bridge command: ${cmd}`);
@@ -221,7 +339,7 @@ async function fixture(t: TestContext, native = false, savedProjects = projects)
         __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
       });
     }
-  }, { registry, config, preferences, native });
+  }, { registry, config, preferences: fixturePreferences, native });
   // Only the wire endpoint is synthetic. Run this script in the browser realm
   // so tsx's Node-side class name helper is not required there.
   if (!native) await context.addInitScript(`(() => {
@@ -239,7 +357,8 @@ async function fixture(t: TestContext, native = false, savedProjects = projects)
       for (const stream of streams) stream.onmessage?.(new MessageEvent('message', { data: JSON.stringify(frame) }));
     };
   })()`);
-  await page.goto(origin, { waitUntil: 'domcontentloaded' });
+  // The first navigation also waits for Vite's cold module transforms; keep the UI action timeout at 5s.
+  await page.goto(origin, { waitUntil: 'domcontentloaded', timeout: 15_000 });
   await main(page).getByText(history(a), { exact: true }).waitFor({ ...options, timeout: 15_000 });
   await sidebar(page).getByText(title(a), { exact: true }).waitFor();
   assert.deepEqual(diagnostics, []);
@@ -262,6 +381,10 @@ async function fixture(t: TestContext, native = false, savedProjects = projects)
     page, calls, sent, cancelled, turns, emit,
     holdBList: () => { holdB = true; },
     releaseBList: () => { holdB = false; delayedB.resolve(); },
+    holdProfile: () => { pendingProfile = gate(); },
+    releaseProfile: () => pendingProfile?.resolve(),
+    holdSpeech: () => { pendingSpeech = gate(); },
+    releaseSpeech: () => pendingSpeech?.resolve(),
   };
 }
 
@@ -338,6 +461,407 @@ async function submit(page: Page, action: () => Promise<void>) {
   const { result } = await response.json();
   assert.deepEqual(result, { accepted: true, id: response.request().postDataJSON().args.payload.id });
 }
+
+const toolbar = (scope: Locator) => scope.getByRole('toolbar', { name: 'Prompt controls and session context', exact: true });
+const button = (scope: Locator, name: string | RegExp) => scope.getByRole('button', { name, exact: typeof name === 'string' });
+const profileButton = (scope: Locator, active = 'Global model') => button(toolbar(scope), active);
+const mcpButton = (scope: Locator, active = 1) => button(toolbar(scope), `MCP ${active}/1`);
+const piButton = (scope: Locator) => button(toolbar(scope), 'Extensions & packages');
+const engramButton = (scope: Locator, p: Project) => button(toolbar(scope), `Engram: ${engramName(p)}`);
+const contextButton = (scope: Locator, p: Project) => button(toolbar(scope), new RegExp(`^${usedTokens(p)}\\s*/\\s*200k$`, 'i'));
+const mic = (scope: Locator) => scope.getByRole('button').and(scope.locator('.prompt-mic-btn'));
+
+async function splitReady(page: Page) {
+  await openSplit(page);
+  for (const p of projects) {
+    await pane(page, p).getByText(history(p), { exact: true }).waitFor();
+    await toolbar(pane(page, p)).waitFor();
+  }
+}
+
+async function projectControlInventory(scope: Locator, p: Project) {
+  const controls = {
+    profile: profileButton(scope), MCP: mcpButton(scope), resources: piButton(scope), Engram: engramButton(scope, p),
+  };
+  const found = await Promise.all(Object.entries(controls).map(async ([name, locator]) => {
+    try { await locator.first().waitFor(); } catch (error) {
+      if (!(error instanceof Error) || error.name !== 'TimeoutError') throw error;
+    }
+    return [name, await locator.count()];
+  }));
+  assert.deepEqual(Object.fromEntries(found), { profile: 1, MCP: 1, resources: 1, Engram: 1 }, `${p.customName}: accessible project toolbar options`);
+}
+
+async function openPopup(page: Page, trigger: Locator, popup: Locator, keyboard = false) {
+  assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
+  if (keyboard) {
+    await trigger.focus();
+    assert.equal(await trigger.evaluate(element => document.activeElement === element), true);
+    await page.keyboard.press('Enter');
+  } else await trigger.click();
+  await popup.waitFor();
+  assert.equal(await trigger.getAttribute('aria-expanded'), 'true');
+}
+
+async function profileActions(page: Page, scope: Locator, p: Project, focusOther?: () => Promise<void>, releaseProfile?: () => void) {
+  const profiles = page.getByRole('listbox', { name: 'Profiles', exact: true });
+  await openPopup(page, profileButton(scope), profiles);
+  const create = button(profiles, '+ Create profile');
+  await create.click();
+  const modal = page.getByRole('dialog', { name: 'Crear Nuevo Perfil de Modelos', exact: true });
+  await modal.waitFor();
+  await button(modal, 'Cerrar modal').click();
+  await modal.waitFor({ state: 'hidden' });
+  await openPopup(page, profileButton(scope), profiles);
+  const [request] = await Promise.all([
+    page.waitForRequest(req => ipcCommand(req, 'set_active_sdd_profile')),
+    profiles.getByRole('option', { name: profileName(p), exact: true }).click(),
+  ]);
+  assert.deepEqual(request.postDataJSON().args, { cwd: p.path, scope: 'project', name: profileName(p) });
+  await focusOther?.();
+  releaseProfile?.();
+  assert.equal((await request.response())?.ok(), true);
+  await profileButton(scope, profileName(p)).waitFor();
+  await button(toolbar(scope), profileModel.name).waitFor();
+  await openPopup(page, profileButton(scope, profileName(p)), profiles);
+  assert.equal(await profiles.getByRole('option', { name: profileName(p), exact: true }).getAttribute('aria-selected'), 'true');
+  const [cleared] = await Promise.all([
+    page.waitForResponse(response => ipcCommand(response.request(), 'set_active_sdd_profile')),
+    profiles.getByRole('option', { name: 'Default global model', exact: true }).click(),
+  ]);
+  assert.deepEqual(cleared.request().postDataJSON().args, { cwd: p.path, scope: 'project', name: null });
+  await profileButton(scope).waitFor();
+}
+
+test('S3.1: creating a profile in the second pane submits once with its originating project and refreshes the shared catalog', { timeout: 45_000 }, async t => {
+  const { page, calls } = await fixture(t, false, projects, { projectControls: true });
+  await splitReady(page);
+  const profiles = page.getByRole('listbox', { name: 'Profiles', exact: true });
+  await openPopup(page, profileButton(pane(page, b)), profiles);
+  await button(profiles, '+ Create profile').click();
+  const modal = page.getByRole('dialog', { name: 'Crear Nuevo Perfil de Modelos', exact: true });
+  await modal.getByRole('textbox', { name: /Nombre del perfil/ }).fill('Created in Workspace B');
+  const [saved] = await Promise.all([
+    page.waitForResponse(response => ipcCommand(response.request(), 'save_sdd_profile')),
+    button(modal, 'Crear Perfil').click(),
+  ]);
+  assert.equal(saved.ok(), true);
+  const { cwd, scope, profile } = saved.request().postDataJSON().args;
+  assert.equal(cwd, b.path);
+  assert.equal(scope, 'global');
+  assert.equal(profile.name, 'Created in Workspace B');
+  await modal.waitFor({ state: 'hidden' });
+  for (const p of [b, a]) {
+    await openPopup(page, profileButton(pane(page, p)), profiles);
+    await profiles.getByRole('option', { name: profile.name, exact: true }).waitFor();
+    await page.keyboard.press('Escape');
+    await profiles.waitFor({ state: 'hidden' });
+  }
+  assert.equal(calls.filter(call => call.cmd === 'save_sdd_profile').length, 1);
+  assert.deepEqual(calls.filter(call => call.cmd === 'set_active_sdd_profile' || call.cmd === 'set_model'), []);
+});
+
+async function resourceActions(page: Page, scope: Locator, p: Project) {
+  for (const [kind, identity, label, trigger, popupName, disable, enable] of [
+    ['mcp', mcpName(p), mcpName(p), mcpButton(scope), /^MCP Servers /, 'Disable server', 'Enable server'],
+    ['extension', extensionSource(p), extensionName(p), piButton(scope), /^Extensions \(/, 'Disable for project', 'Enable for project'],
+  ] as const) {
+    const popup = page.getByRole('dialog', { name: popupName });
+    await openPopup(page, trigger, popup);
+    assert.equal(await popup.getByText(label, { exact: true }).count(), 1);
+    const toggle = popup.getByRole('checkbox', { name: disable, exact: true });
+    assert.equal(await toggle.isChecked(), true);
+    const [response] = await Promise.all([
+      page.waitForResponse(response => ipcCommand(response.request(), 'set_resource_activation')),
+      toggle.press('Space'),
+    ]);
+    assert.deepEqual(response.request().postDataJSON().args.payload, { kind, identity, enabled: false, cwd: p.path });
+    assert.deepEqual(await response.json(), { result: { success: true } });
+    const off = popup.getByRole('checkbox', { name: enable, exact: true });
+    await off.waitFor({ state: 'attached' });
+    assert.equal(await off.isChecked(), false);
+    await page.keyboard.press('Escape');
+    await popup.waitFor({ state: 'hidden' });
+  }
+}
+
+async function engramActions(page: Page, scope: Locator, p: Project) {
+  const popup = page.getByRole('dialog', { name: 'Engram Cloud Sync', exact: true });
+  const [status] = await Promise.all([
+    page.waitForResponse(response => ipcCommand(response.request(), 'get_engram_cloud_status')),
+    openPopup(page, engramButton(scope, p), popup),
+  ]);
+  assert.deepEqual(status.request().postDataJSON().args, { cwd: p.path, project: engramName(p) });
+  assert.equal(await popup.getByText(engramName(p), { exact: true }).isVisible(), true);
+  await popup.getByText('Configurado', { exact: true }).waitFor();
+  const [refreshed] = await Promise.all([
+    page.waitForResponse(response => ipcCommand(response.request(), 'get_engram_cloud_status')),
+    button(popup, 'Actualizar estado de sincronización').click(),
+  ]);
+  assert.deepEqual(refreshed.request().postDataJSON().args, { cwd: p.path, project: engramName(p) });
+  await button(popup, 'No inscrito (+ Inscribir)').click();
+  const [enrolled] = await Promise.all([
+    page.waitForResponse(response => ipcCommand(response.request(), 'enroll_engram_project')),
+    button(popup, 'Confirmar e Inscribir').click(),
+  ]);
+  assert.deepEqual(enrolled.request().postDataJSON().args, { cwd: p.path, project: engramName(p) });
+  await popup.getByText('Inscrito', { exact: true }).waitFor();
+  await page.keyboard.press('Escape');
+  await popup.waitFor({ state: 'hidden' });
+}
+
+test('S3.1 preserve: the one web composer shows and operates its project controls', { timeout: 45_000 }, async t => {
+  const { page } = await fixture(t, false, projects, { projectControls: true });
+  const scope = main(page);
+  await projectControlInventory(scope, a);
+  await profileActions(page, scope, a);
+  await resourceActions(page, scope, a);
+  await engramActions(page, scope, a);
+});
+
+test('S3.1: both split toolbars retain project controls and actions keep their original project and runtime', { timeout: 60_000 }, async t => {
+  const { page, calls, holdProfile, releaseProfile, cancelled, sent } = await fixture(t, false, projects, { projectControls: true });
+  await splitReady(page);
+  // Diagnose both missing toolbars even if the first pane fails its inventory.
+  const inventories = await Promise.allSettled(projects.map(p => projectControlInventory(pane(page, p), p)));
+  assert.deepEqual(inventories.flatMap(result => result.status === 'rejected' ? [String(result.reason)] : []), []);
+  for (const [p, other] of [[a, b], [b, a]]) {
+    const scope = pane(page, p);
+    await prompt(scope).fill(draft(p));
+    const otherDraft = await prompt(pane(page, other)).inputValue();
+    const modelChanges = calls.filter(call => call.cmd === 'set_model').length;
+    holdProfile();
+    await profileActions(page, scope, p, async () => {
+      await prompt(pane(page, other)).click();
+      await assertSharedNavigation(page, other, p);
+      assert.equal(await profileButton(pane(page, other)).isVisible(), true);
+      assert.equal(calls.filter(call => call.cmd === 'set_model').length, modelChanges, 'Runtime must not change before profile activation succeeds');
+    }, releaseProfile);
+    await resourceActions(page, scope, p);
+    await engramActions(page, scope, p);
+    assert.equal(await prompt(scope).inputValue(), draft(p));
+    assert.equal(await prompt(pane(page, other)).inputValue(), otherDraft);
+  }
+  assert.deepEqual(calls.filter(call => call.cmd === 'set_model').map(call => call.args), projects.map(p => {
+    const { cwd, sessionFile, runtimeId } = session(p);
+    return { cwd, sessionFile, runtimeId, provider: profileModel.provider, modelId: profileModel.id };
+  }));
+  assert.deepEqual(calls.filter(call => call.cmd === 'set_resource_activation').map(call => call.args.payload), projects.flatMap(p => [
+    { cwd: p.path, kind: 'mcp', identity: mcpName(p), enabled: false },
+    { cwd: p.path, kind: 'extension', identity: extensionSource(p), enabled: false },
+  ]));
+  assert.deepEqual(sent(), []);
+  assert.deepEqual(cancelled(), []);
+});
+
+const stopRecordingLabel = /Detener grabación de voz|Stop recording/i;
+const stopRecording = (scope: Locator) => mic(scope).and(scope.getByTitle(stopRecordingLabel).or(button(scope, stopRecordingLabel)));
+
+async function record(page: Page, owner: Locator, sequence: number, changeFocus: () => Promise<void>, release: () => void) {
+  const control = mic(owner);
+  assert.equal(await control.count(), 1);
+  await control.click();
+  const stop = stopRecording(owner);
+  await stop.waitFor();
+  await changeFocus();
+  assert.equal(await stop.isVisible(), true, 'Recording stays with the originating composer after focus moves');
+  const [request] = await Promise.all([
+    page.waitForRequest(req => ipcCommand(req, 'transcribe_speech_stt')),
+    stop.click(),
+  ]);
+  await stop.waitFor({ state: 'hidden' });
+  await owner.getByRole('status').filter({ hasText: 'Transcribing recording…' }).waitFor();
+  await changeFocus();
+  release();
+  const response = await request.response();
+  assert.deepEqual(await response?.json(), { result: { text: `Fixture transcription ${sequence}` } });
+  await page.waitForFunction(({ fieldId, text }) => (document.getElementById(fieldId) as HTMLTextAreaElement | null)?.value.endsWith(text),
+    { fieldId: await prompt(owner).getAttribute('id') ?? '', text: `Fixture transcription ${sequence}` });
+  assert.equal(await control.isEnabled(), true);
+}
+
+test('S3.2 preserve: the single web composer records and appends a transcription', { timeout: 45_000 }, async t => {
+  const { page, holdSpeech, releaseSpeech, sent } = await fixture(t, false, projects, { speech: true });
+  const scope = main(page);
+  await prompt(scope).fill(draft(a));
+  holdSpeech();
+  await record(page, scope, 1, () => prompt(scope).click(), releaseSpeech);
+  assert.equal(await prompt(scope).inputValue(), `${draft(a)} Fixture transcription 1`);
+  assert.deepEqual(sent(), []);
+});
+
+test('S3.2: both microphones are reachable and late speech results update only the originating draft', { timeout: 60_000 }, async t => {
+  const { page, calls, holdSpeech, releaseSpeech, sent } = await fixture(t, false, projects, { speech: true });
+  await splitReady(page);
+  assert.deepEqual(await Promise.all(projects.map(p => mic(pane(page, p)).count())), [1, 1], 'Accessible microphone button in each split composer');
+  for (const p of projects) await prompt(pane(page, p)).fill(draft(p));
+  for (const [index, p] of projects.entries()) {
+    const other = p === a ? b : a;
+    holdSpeech();
+    await record(page, pane(page, p), index + 1, async () => {
+      await prompt(pane(page, other)).click();
+      await assertSharedNavigation(page, other, p);
+      assert.equal(await stopRecording(pane(page, other)).count(), 0);
+      assert.equal(await prompt(pane(page, p)).inputValue(), draft(p), 'No transcript before the reply');
+    }, releaseSpeech);
+    assert.equal(await prompt(pane(page, p)).inputValue(), `${draft(p)} Fixture transcription ${index + 1}`);
+    assert.equal(await prompt(pane(page, other)).inputValue(), other === b ? draft(b) : `${draft(a)} Fixture transcription 1`);
+    await assertSharedNavigation(page, other, p);
+  }
+  assert.equal(calls.filter(call => call.cmd === 'transcribe_speech_stt').length, 2);
+  assert.deepEqual(sent(), []);
+});
+
+test('S3.2: a transcription still pending when its session is switched never enters either draft', { timeout: 45_000 }, async t => {
+  const { page, calls, holdSpeech, releaseSpeech, sent } = await fixture(t, false, projects, { speech: true });
+  await splitReady(page);
+  const left = pane(page, a);
+  const right = pane(page, b);
+  await prompt(right).fill(draft(b));
+  await prompt(left).fill(draft(a));
+  holdSpeech();
+  await mic(left).click();
+  const stop = stopRecording(left);
+  await stop.waitFor();
+  const [request] = await Promise.all([
+    page.waitForRequest(req => ipcCommand(req, 'transcribe_speech_stt')),
+    stop.click(),
+  ]);
+  await left.getByRole('status').filter({ hasText: 'Transcribing recording…' }).waitFor();
+  await sessionRow(page, a, 'archive').click();
+  await left.getByText(history(a, 'archive'), { exact: true }).waitFor();
+  await prompt(left).fill('Archive draft');
+  releaseSpeech();
+  assert.deepEqual(await (await request.response())?.json(), { result: { text: 'Fixture transcription 1' } });
+  assert.equal(await prompt(left).inputValue(), 'Archive draft');
+  assert.equal(await prompt(right).inputValue(), draft(b));
+  assert.equal(await mic(left).isEnabled(), true);
+  assert.equal(calls.filter(call => call.cmd === 'transcribe_speech_stt').length, 1);
+  assert.deepEqual(sent(), []);
+});
+
+async function horizontallyReachable(locator: Locator) {
+  await locator.waitFor();
+  await locator.scrollIntoViewIfNeeded();
+  const overflow = await locator.evaluate(element => {
+    const box = element.getBoundingClientRect();
+    const parentClips = [];
+    for (let ancestor = element.parentElement; ancestor; ancestor = ancestor.parentElement) {
+      if (getComputedStyle(ancestor).overflowX === 'visible') continue;
+      const bounds = ancestor.getBoundingClientRect();
+      if (box.left < bounds.left - 1 || box.right > bounds.right + 1) parentClips.push(ancestor.className);
+    }
+    return { viewport: box.left < -1 || box.right > innerWidth + 1, parentClips };
+  });
+  assert.deepEqual(overflow, { viewport: false, parentClips: [] }, `${await locator.getAttribute('aria-label') ?? await locator.textContent()} must not be clipped horizontally`);
+}
+
+async function accessibleComposer(page: Page, scope: Locator, p: Project) {
+  const optionsButton = button(toolbar(scope), 'More options');
+  if (await optionsButton.count()) {
+    assert.equal(await optionsButton.getAttribute('aria-expanded'), 'false');
+    const controlled = (await optionsButton.getAttribute('aria-controls'))?.split(' ') ?? [];
+    assert.ok(controlled.length > 0);
+    for (const id of controlled) assert.equal(await page.locator(`[id=${JSON.stringify(id)}]`).count(), 1);
+    assert.equal(await button(toolbar(scope), 'Attach').count(), 0);
+    await horizontallyReachable(contextButton(scope, p));
+    await optionsButton.focus();
+    await page.keyboard.press('Enter');
+    assert.equal(await optionsButton.getAttribute('aria-expanded'), 'true');
+  }
+  const entries = [
+    [button(toolbar(scope), 'Attach'), page.getByRole('menu').filter({ hasText: 'Select file type' }), 'menu'],
+    [button(toolbar(scope), baseModel.name), page.getByRole('listbox', { name: 'Available models', exact: true }), 'listbox'],
+    [button(toolbar(scope), /^(?:Off|Low|Medium|High)$/), page.getByRole('listbox', { name: 'Thinking levels', exact: true }), 'listbox'],
+    [contextButton(scope, p), page.getByRole('dialog', { name: 'Session Token Statistics', exact: true }), 'dialog'],
+    [profileButton(scope), page.getByRole('listbox', { name: 'Profiles', exact: true }), 'listbox'],
+    [mcpButton(scope), page.getByRole('dialog', { name: 'MCP Servers (1 active of 1)', exact: true }), 'dialog'],
+    [piButton(scope), page.getByRole('dialog', { name: 'Extensions (1/1)', exact: true }), 'dialog'],
+    [engramButton(scope, p), page.getByRole('dialog', { name: 'Engram Cloud Sync', exact: true }), 'dialog'],
+  ] as const;
+  for (const [trigger, popup, role] of entries) {
+    assert.equal(await trigger.count(), 1, `${p.customName}: expected one ${trigger} in the toolbar`);
+    await horizontallyReachable(trigger);
+    assert.equal(await trigger.getAttribute('aria-haspopup'), role);
+    await openPopup(page, trigger, popup, true);
+    try {
+      await horizontallyReachable(popup);
+      if (trigger === entries[3][0]) {
+        await popup.getByText(`${usedTokens(p)} / 200k tokens`, { exact: true }).waitFor();
+      }
+    } finally {
+      await page.keyboard.press('Escape');
+      await popup.waitFor({ state: 'hidden' });
+      assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
+    }
+  }
+}
+
+for (const native of [false, true]) {
+  test(`S3.3 preserve: ${native ? 'Tauri' : 'web'} single-view composer keeps its narrow keyboard controls and feedback`, { timeout: 60_000 }, async t => {
+    const { page } = await fixture(t, native, projects, { speech: true, projectControls: true });
+    await page.setViewportSize({ width: 390, height: 800 });
+    const scope = main(page);
+    assert.equal(await prompt(scope).count(), 1);
+    assert.equal(await mic(scope).count(), 1);
+    await accessibleComposer(page, scope, a);
+    assert.equal(await toolbar(scope).getByRole('status', { name: 'Gentle', exact: true }).count(), native ? 0 : 1);
+  });
+}
+
+for (const width of [1000, 390]) {
+  test(`S3.3: both split composers expose keyboard controls without clipping at ${width}px`, { timeout: 60_000 }, async t => {
+    const { page } = await fixture(t, false, projects, { projectControls: true });
+    await splitReady(page);
+    await page.setViewportSize({ width, height: 800 });
+    if (width > 768) {
+      for (const p of projects) {
+        const box = await pane(page, p).boundingBox();
+        assert.ok(box && box.width < 480, 'Exercise two narrow panes in the desktop layout');
+      }
+    }
+    const outcomes = [];
+    for (const p of projects) {
+      if (width <= 768) {
+        const switcher = page.getByRole('group', { name: 'Chat panes', exact: true });
+        await button(switcher, p.customName).press('Enter');
+      }
+      const scope = pane(page, p);
+      await toolbar(scope).waitFor();
+      assert.equal(await toolbar(scope).getByRole('status', { name: 'Gentle', exact: true }).count(), p === a ? 1 : 0);
+      // Run both panes on RED so one clipped or missing control cannot hide the other pane's failure.
+      try { await accessibleComposer(page, scope, p); }
+      catch (error) { outcomes.push(`${p.customName}: ${error}`); }
+    }
+    assert.deepEqual(outcomes, []);
+  });
+}
+
+test('S3.3: pressing Escape twice while both panes are busy cancels only the focused runtime', { timeout: 45_000 }, async t => {
+  const { page, sent, cancelled } = await fixture(t);
+  await splitReady(page);
+  for (const p of projects) {
+    const scope = pane(page, p);
+    await prompt(scope).fill(draft(p));
+    await submit(page, () => prompt(scope).press('Enter'));
+    await button(toolbar(scope), 'Stop').waitFor();
+    assert.equal(await prompt(scope).getAttribute('placeholder'), 'Pi is generating response...');
+  }
+  await prompt(pane(page, a)).focus();
+  await page.keyboard.press('Escape');
+  await button(toolbar(pane(page, a)), 'Confirm?').waitFor();
+  assert.equal(await button(toolbar(pane(page, b)), 'Stop').isVisible(), true);
+  assert.deepEqual(cancelled(), []);
+  const [response] = await Promise.all([
+    page.waitForResponse(response => ipcCommand(response.request(), 'abort')),
+    page.keyboard.press('Escape'),
+  ]);
+  assert.deepEqual(await response.json(), { result: null });
+  const { cwd, sessionFile, runtimeId } = session(a);
+  assert.deepEqual(cancelled(), [{ cmd: 'abort', args: { payload: { cwd, sessionFile, runtimeId } } }]);
+  assert.equal(await button(toolbar(pane(page, b)), 'Stop').isVisible(), true);
+  assert.equal(sent().length, 2);
+});
 
 test('S1.1: Tools opens two web panes and dismisses the menu without a standalone toggle or layout row', { timeout: 45_000 }, async t => {
   const { page } = await fixture(t);

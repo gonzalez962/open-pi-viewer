@@ -19,6 +19,7 @@ import { mapProvidersToArray, resolveModelDefaultThinkingLevel } from '@features
 import { isConfigReady, validateConnectConfig } from '@features/settings/config';
 import { canRetryConnection, shouldShowHeaderStatus, StartupManager } from '@features/settings/connection';
 import { ChatTranscript, WebChatPane } from './WebChatPane';
+import { ComposerControls, ComposerProfileModal } from './ChatComposer';
 import { openWebChatLayout, projectIdInSlot, resolveWebChatLayout, WEB_CHAT_SLOTS } from './web-chat-layout';
 import {
   formatLocalizedDiagnostic,
@@ -33,7 +34,6 @@ import {
 import { PromptMicButton } from '@features/chat/components/PromptMicButton';
 import { PendingAttachments } from '@features/chat/components/PendingAttachments';
 import { restoreTurnDurations, saveTurnDurations, turnOwner } from '@features/chat/turn-duration';
-import { PromptControls } from '@features/chat/PromptControls';
 import { TodoPanel } from '@features/chat/TodoPanel';
 import { SubagentActivityModal } from '@features/chat/SubagentActivityModal';
 import { SubagentActivityEntry, createSubagentActivityController } from '@features/chat/subagent-activity-modal';
@@ -54,18 +54,16 @@ import { SessionSidebar } from '@features/sessions/SessionSidebar';
 import { FileTree } from '@features/workspace/FileTree';
 import {
   applyProfileRuntime,
-  resolveProfileModel,
   PROFILE_ACTIVATED_EVENT,
   PROFILE_CLEARED_EVENT,
   type ProfileSummary,
   type ProfileActivationEventDetail,
 } from '@core/types/profiles';
 import { useProfiles } from '@features/profiles/hooks/useProfiles';
-import { useProfileRuntime } from '@features/profiles/hooks/useProfileRuntime';
+import { applyComposerProfile, useProfileRuntime } from '@features/profiles/hooks/useProfileRuntime';
 import {
   loadSessionProfileSnapshot,
   updateSessionProfileSnapshotManualSelection,
-  updateSessionProfileSnapshotExplicitProfile,
 } from '@features/profiles/lib/sessionProfileSnapshot';
 import {
   TerminalOverlay,
@@ -84,9 +82,6 @@ const SettingsView = React.lazy(() =>
 );
 const FileViewerModal = React.lazy(() =>
   import('@features/workspace/FileViewerModal').then((m) => ({ default: m.FileViewerModal }))
-);
-const ProfileModal = React.lazy(() =>
-  import('@features/profiles/components/ProfileModal').then((m) => ({ default: m.ProfileModal }))
 );
 const FolderPickerModal = React.lazy(() =>
   import('@features/projects/components/FolderPickerModal').then((m) => ({
@@ -132,7 +127,6 @@ import { useWorkspaceView } from '@features/workspace/hooks/useWorkspaceView';
 import { normalizeWorkspaceKey } from '@features/workspace/workspace-cache';
 import { useChatScroll } from '@features/chat/hooks/useChatScroll';
 import { useSessionEvents } from '@features/chat/hooks/useSessionEvents';
-import { useEngramProject } from '@features/chat/hooks/useEngramProject';
 import {
   useExtensionUiDialog,
   type AnsweredQuestionRecord,
@@ -1007,6 +1001,7 @@ export const App: React.FC = () => {
   const {
     prompt,
     setPrompt,
+    appendTranscription,
     attachedFiles,
     addAttachedFiles,
     removeAttachedFile,
@@ -1185,21 +1180,29 @@ export const App: React.FC = () => {
   // Global MCP servers managed exclusively in Settings (~/.pi/agent/mcp.json)
   const globalMcp = useMcpServers();
 
-  // Project MCP servers with global defaults & project overrides for the chat prompt bar
-  const projectMcp = useMcpServers({ cwd: chatCwd });
-
   // Global Pi resources managed exclusively in Settings (~/.pi/agent/settings.json)
   const globalPiResources = usePiResources();
 
-  // Project Pi resources with global defaults & project overrides for the chat prompt bar
-  const projectPiResources = usePiResources({ cwd: chatCwd });
-
   // Profiles hook for project-scoped profile selector & global settings
+  const [profileModalProjectId, setProfileModalProjectId] = useState<string | null>(null);
+  const closePaneProfileModal = useCallback((projectId: string) => {
+    setProfileModalProjectId(current => current === projectId ? null : current);
+  }, []);
   const profilesHook = useProfiles({
     cwd: chatCwd,
     availableModels: state.availableModels,
+    enabled: !layout || showSettings,
   });
 
+  const profileTarget = useRef({ layout, projectId: projectsRegistry.activeProjectId });
+  profileTarget.current = { layout, projectId: projectsRegistry.activeProjectId };
+  const { sessionId: profileSessionId, conversationEpoch: profileEpoch, runtimeId: profileRuntimeId } = state;
+  const profileProjectId = projectsRegistry.activeProjectId;
+  const isSingleProfileCurrent = useCallback(() => !isWebShim() || Boolean(!profileTarget.current.layout && profileProjectId &&
+    profileTarget.current.projectId === profileProjectId && isConversationCurrent(profileProjectId, profileSessionId, profileEpoch ?? 0, profileRuntimeId)),
+  [profileProjectId, profileSessionId, profileEpoch, profileRuntimeId, isConversationCurrent]);
+  const isSingleProfileReady = useCallback(() => isConnected && !isBusy && isSingleProfileCurrent(),
+    [isConnected, isBusy, isSingleProfileCurrent]);
   const profileRuntime = useProfileRuntime({
     cwd: chatCwd,
     sessionId: state.sessionId,
@@ -1209,6 +1212,7 @@ export const App: React.FC = () => {
     isProfilesLoaded: profilesHook.isProfilesLoaded,
     loadedCwd: profilesHook.loadedCwd,
     effectiveProfile: profilesHook.effectiveProfile,
+    isConversationCurrent: isSingleProfileReady,
     availableModels: state.availableModels,
     onSelectModel: handleSelectModel,
     onSelectThinkingLevel: handleSelectThinkingLevel,
@@ -1250,25 +1254,17 @@ export const App: React.FC = () => {
   const handleManualSelectThinkingLevel = (level: ThinkingLevel) =>
     applyManualSetting(() => handleSelectThinkingLevel(level), { reasoningEffort: level });
 
-  // Engram project detection for current working directory
-  const {
-    engramProject,
-    cloudStatus,
-    isCheckingCloud,
-    checkCloudStatus,
-    isEnrolling,
-    enrollProject,
-  } = useEngramProject({ cwd: config.workingDirectory });
-
   const handleSelectProfile = useCallback(
     async (profile: ProfileSummary | null) => {
-      if (!profile) {
+      if (isWebShim()) {
+        await profilesHook.selectComposerProfile(profile, profileRuntime.applyProfile);
+      } else if (!profile) {
         await profilesHook.handleClearProjectActive();
       } else {
         await profilesHook.handleActivateProfile(profile, 'project');
       }
     },
-    [profilesHook]
+    [profilesHook, profileRuntime.applyProfile]
   );
 
   // Profile runtime synchronization: listen for profile activations / clears across
@@ -1283,30 +1279,19 @@ export const App: React.FC = () => {
       if (!activatedProfile) return;
 
       if (isConnected && !isBusy) {
-        profileRuntime.resetManualSelection();
-        if (config.workingDirectory && state.sessionId) {
-          const resolvedModel = resolveProfileModel(
-            activatedProfile.default_model,
-            state.availableModels
-          );
-          updateSessionProfileSnapshotExplicitProfile(
-            config.workingDirectory,
-            state.sessionId,
-            {
-              profileName: activatedProfile.name,
-              profileScope: activatedProfile.scope,
-              modelId: resolvedModel?.modelId ?? activatedProfile.default_model ?? null,
-              provider: resolvedModel?.provider || null,
-              reasoningEffort: activatedProfile.default_effort ?? null,
-            }
-          );
-        }
+        const { sessionId, conversationEpoch, runtimeId } = state;
+        const projectId = projectsRegistry.activeProjectId;
+        const web = isWebShim();
         try {
-          await applyProfileRuntime(activatedProfile, {
-            isConnected,
+          await applyComposerProfile(activatedProfile, {
+            cwd: chatCwd,
+            sessionId,
+            isCurrent: () => !web || Boolean(projectId && isConversationCurrent(projectId, sessionId, conversationEpoch ?? 0, runtimeId)),
+            resetManualSelection: profileRuntime.resetManualSelection,
             availableModels: state.availableModels,
             onSelectModel: handleSelectModel,
             onSelectThinkingLevel: handleSelectThinkingLevel,
+            persistBeforeApply: !web,
           });
         } catch (err) {
           console.warn('Profile activation failed to apply runtime model:', err);
@@ -1317,7 +1302,12 @@ export const App: React.FC = () => {
     };
 
     const onProfileCleared = async () => {
-      const data = await getSddProfilesPi(config.workingDirectory).catch(() => null);
+      const { sessionId, conversationEpoch, runtimeId } = state;
+      const projectId = projectsRegistry.activeProjectId;
+      const web = isWebShim();
+      const isCurrent = () => !web || Boolean(projectId && isConversationCurrent(projectId, sessionId, conversationEpoch ?? 0, runtimeId));
+      const data = await getSddProfilesPi(chatCwd).catch(() => null);
+      if (!isCurrent()) return;
       await profilesHook.refreshProfiles();
 
       if (isConnected && !isBusy && data) {
@@ -1331,8 +1321,12 @@ export const App: React.FC = () => {
               await applyProfileRuntime(globalProf, {
                 isConnected,
                 availableModels: state.availableModels,
-                onSelectModel: handleSelectModel,
-                onSelectThinkingLevel: handleSelectThinkingLevel,
+                onSelectModel: async (provider, modelId) => {
+                  if (isCurrent()) await handleSelectModel(provider, modelId);
+                },
+                onSelectThinkingLevel: async level => {
+                  if (isCurrent()) await handleSelectThinkingLevel(level);
+                },
               });
             } catch (err) {
               console.warn('Fallback profile activation failed to apply runtime model:', err);
@@ -1353,11 +1347,14 @@ export const App: React.FC = () => {
     isConnected,
     isBusy,
     layout,
-    config.workingDirectory,
-    state.availableModels,
+    chatCwd,
+    state,
+    projectsRegistry.activeProjectId,
+    isConversationCurrent,
     handleSelectModel,
     handleSelectThinkingLevel,
-    profilesHook,
+    profileRuntime.resetManualSelection,
+    profilesHook.refreshProfiles,
   ]);
 
   const handleOpenSettings = () => {
@@ -1423,7 +1420,7 @@ export const App: React.FC = () => {
 
   subagentContext.current = {
     tasks: subagentDetails,
-    otherDialog: Boolean(paneCloseProject || activeDialog || showSettings || showKanban || showGitHubIssues || viewingFile || profilesHook.isModalOpen || isFolderPickerOpen || isGitHubCloneOpen || isGitHubCreateOpen || isDefaultDirSetupOpen || commandPalette.isOpen || isMobileNavOpen),
+    otherDialog: Boolean(paneCloseProject || activeDialog || showSettings || showKanban || showGitHubIssues || viewingFile || profilesHook.isModalOpen || profileModalProjectId || isFolderPickerOpen || isGitHubCloneOpen || isGitHubCreateOpen || isDefaultDirSetupOpen || commandPalette.isOpen || isMobileNavOpen),
   };
 
   const handleToggleZenMode = useCallback(() => {
@@ -1995,18 +1992,9 @@ export const App: React.FC = () => {
                   <React.Suspense fallback={null}>
                     <McpView
                       servers={globalMcp.servers}
-                      onToggleServer={async (server, enabled) => {
-                        await globalMcp.handleToggleServer(server, enabled, 'global');
-                        void projectMcp.refreshServers();
-                      }}
-                      onToggleAlwaysActive={async (server, alwaysActive) => {
-                        await globalMcp.handleToggleAlwaysActive(server, alwaysActive);
-                        void projectMcp.refreshServers();
-                      }}
-                      onRefresh={async () => {
-                        await globalMcp.refreshServers();
-                        void projectMcp.refreshServers();
-                      }}
+                      onToggleServer={(server, enabled) => globalMcp.handleToggleServer(server, enabled, 'global')}
+                      onToggleAlwaysActive={globalMcp.handleToggleAlwaysActive}
+                      onRefresh={globalMcp.refreshServers}
                       onSaveServer={async (payload) => {
                         const res = await saveMcpServerPi({
                           ...payload,
@@ -2015,7 +2003,6 @@ export const App: React.FC = () => {
                         });
                         if (res.success) {
                           await globalMcp.refreshServers();
-                          void projectMcp.refreshServers();
                           return true;
                         }
                         return false;
@@ -2028,7 +2015,6 @@ export const App: React.FC = () => {
                         });
                         if (res.success) {
                           await globalMcp.refreshServers();
-                          void projectMcp.refreshServers();
                           return true;
                         }
                         return false;
@@ -2043,35 +2029,11 @@ export const App: React.FC = () => {
                   <React.Suspense fallback={null}>
                     <ExtensionsView
                       resources={globalPiResources.resources}
-                      onToggleResource={async (resource, enabled) => {
-                        await globalPiResources.handleToggleResource(resource, enabled, 'global');
-                        void projectPiResources.refreshResources();
-                      }}
-                      onToggleAlwaysActive={async (resource, alwaysActive) => {
-                        await globalPiResources.handleToggleAlwaysActive(resource, alwaysActive);
-                        void projectPiResources.refreshResources();
-                      }}
-                      onRefresh={async () => {
-                        await globalPiResources.refreshResources();
-                        void projectPiResources.refreshResources();
-                      }}
-                      onSaveResource={async (payload, original) => {
-                        const ok = await globalPiResources.handleSaveResource(
-                          { ...payload, scope: 'global', cwd: undefined },
-                          original
-                        );
-                        if (ok) {
-                          void projectPiResources.refreshResources();
-                        }
-                        return ok;
-                      }}
-                      onDeleteResource={async (resource) => {
-                        const ok = await globalPiResources.handleDeleteResource(resource);
-                        if (ok) {
-                          void projectPiResources.refreshResources();
-                        }
-                        return ok;
-                      }}
+                      onToggleResource={(resource, enabled) => globalPiResources.handleToggleResource(resource, enabled, 'global')}
+                      onToggleAlwaysActive={globalPiResources.handleToggleAlwaysActive}
+                      onRefresh={globalPiResources.refreshResources}
+                      onSaveResource={(payload, original) => globalPiResources.handleSaveResource({ ...payload, scope: 'global', cwd: undefined }, original)}
+                      onDeleteResource={globalPiResources.handleDeleteResource}
                       t={t}
                       language={preferences.language}
                       isBusy={isBusy}
@@ -2175,7 +2137,9 @@ export const App: React.FC = () => {
               return <WebChatPane key={project.id} project={project} config={paneConfig} state={paneState}
                 focused={focused} hidden={isMobile && !focused} compact={isMobile} dispatch={dispatch}
                 draftsState={draftsState} isConversationCurrent={isConversationCurrent} dialogs={extensionDialogs}
-                language={preferences.language} workStyles={runtimeWorkStyles} commands={commandCatalog} helpCommands={visibleCommandCatalog}
+                language={preferences.language} speech={preferences.speech}
+                profileModalProjectId={profileModalProjectId} onProfileModalOpen={setProfileModalProjectId} onProfileModalClose={closePaneProfileModal}
+                workStyles={runtimeWorkStyles} commands={commandCatalog} helpCommands={visibleCommandCatalog}
                 restoreExtensionPrompts={restoreExtensionPrompts} requestFileTreeRefresh={requestFileTreeRefresh}
                 startConnection={async (target, options) => { await getPaneStartup(project.id).start(target, options); }}
                 requestRetry={() => paneState.connectionStatus === 'connecting' || paneState.isResetting ? { status: 'busy' }
@@ -2303,12 +2267,12 @@ export const App: React.FC = () => {
 
               {preferences.speech?.sttEnabled && (
                 <PromptMicButton
+                  key={JSON.stringify([projectsRegistry.activeProjectId, chatCwd, state.sessionId, state.sessionFile, state.runtimeId, state.conversationEpoch])}
                   preferences={preferences.speech}
+                  t={t}
                   onRecordingChange={setIsPromptRecording}
-                  onTranscription={(transcribedText) => {
-                    setPrompt((prev) => (prev ? `${prev} ${transcribedText}` : transcribedText));
-                  }}
-                  disabled={isBusy}
+                  onTranscription={appendTranscription}
+                  disabled={isBusy || (isWebShim() && !composerReady)}
                 />
               )}
             </div>
@@ -2324,7 +2288,10 @@ export const App: React.FC = () => {
               />
             )}
 
-            <PromptControls
+            <ComposerControls
+              key={chatCwd}
+              cwd={chatCwd}
+              profileState={profilesHook}
               mobileOptions={isMobile ? {
                 open: mobilePromptOptionsExpanded,
                 lockedOpen: isPromptRecording,
@@ -2333,10 +2300,6 @@ export const App: React.FC = () => {
               } : undefined}
               gentleMode={isWebShim() && isConnected ? state.gentleMode : null}
               modelInfo={effectiveModelInfo}
-              speechPreferences={preferences.speech}
-              onTranscription={(transcribedText) => {
-                setPrompt((prev) => (prev ? `${prev} ${transcribedText}` : transcribedText));
-              }}
               availableModels={state.availableModels}
               isChangingModel={state.isChangingModel}
               thinkingLevel={state.thinkingLevel}
@@ -2352,26 +2315,7 @@ export const App: React.FC = () => {
               onAbort={handleAbort}
               onSelectModel={handleManualSelectModel}
               onSelectThinkingLevel={handleManualSelectThinkingLevel}
-              mcpServers={projectMcp.servers}
-              mcpActiveCount={projectMcp.activeCount}
-              mcpTotalCount={projectMcp.totalCount}
-              onToggleMcpServer={projectMcp.handleToggleProjectServer}
-              piResources={projectPiResources.resources}
-              piActiveCount={projectPiResources.activeCount}
-              piTotalCount={projectPiResources.totalCount}
-              onTogglePiResource={projectPiResources.handleToggleProjectResource}
-              engramProject={engramProject}
-              cloudStatus={cloudStatus}
-              isCheckingCloud={isCheckingCloud}
-              onCheckCloudStatus={checkCloudStatus}
-              isEnrolling={isEnrolling}
-              onEnrollProject={enrollProject}
-              profiles={profilesHook.profiles}
-              activeProfileName={profilesHook.effectiveActiveProfile}
-              effectiveScope={profilesHook.effectiveScope}
-              isChangingProfile={profilesHook.activatingName !== null}
               onSelectProfile={handleSelectProfile}
-              onCreateProfile={profilesHook.openCreateModal}
               t={t}
             />
           </div>
@@ -2412,28 +2356,7 @@ export const App: React.FC = () => {
         />
       </React.Suspense>
 
-      {profilesHook.isModalOpen && (
-        <React.Suspense fallback={null}>
-          <ProfileModal
-            isOpen={profilesHook.isModalOpen}
-            isEditing={profilesHook.isEditing}
-            isSaving={profilesHook.isSaving}
-            formData={profilesHook.formData}
-            error={profilesHook.modalError}
-            availableModels={profilesHook.availableModels}
-            categories={profilesHook.categories}
-            agentMeta={profilesHook.agentMeta}
-            cwd={config.workingDirectory}
-            onClose={profilesHook.closeModal}
-            onChangeField={profilesHook.updateFormField}
-            onChangeAgentModel={profilesHook.updateAgentModel}
-            onRemoveAgentOverride={profilesHook.removeAgentOverride}
-            onSave={async (e) => {
-              await profilesHook.handleSaveProfile(e);
-            }}
-          />
-        </React.Suspense>
-      )}
+      {!layout && <ComposerProfileModal cwd={chatCwd} profiles={profilesHook} />}
 
       {isFolderPickerOpen && (
         <React.Suspense fallback={null}>

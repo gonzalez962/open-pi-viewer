@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useId, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { ComposerControls, ComposerProfileModal } from './ChatComposer';
 import type { ChatSessionState, ProjectChatAction } from '@core/reducer';
 import type { ConnectConfig } from '@core/types/connection';
 import type { ExtensionUiRequest } from '@core/types/events';
@@ -23,7 +24,7 @@ import { PendingAttachments } from '@features/chat/components/PendingAttachments
 import { ExtensionUiPromptBar } from '@features/chat/components/ExtensionUiPromptBar';
 import { CommandPalettePopover } from '@features/chat/components/CommandPalettePopover';
 import { ExportToast } from '@features/chat/components/ExportToast';
-import { PromptControls } from '@features/chat/PromptControls';
+import { PromptMicButton } from '@features/chat/components/PromptMicButton';
 import { TodoPanel } from '@features/chat/TodoPanel';
 import { deriveAgentWorkingStatus, getSelectedSessionJobCount } from '@features/chat/agent-working-status';
 import { SubagentActivityEntry } from '@features/chat/subagent-activity-modal';
@@ -38,6 +39,7 @@ import { useModels } from '@features/providers/hooks/useModels';
 import { resolveModelDefaultThinkingLevel } from '@features/providers/providers';
 import { loadSessionProfileSnapshot, updateSessionProfileSnapshotManualSelection } from '@features/profiles/lib/sessionProfileSnapshot';
 import { useProfileRuntime } from '@features/profiles/hooks/useProfileRuntime';
+import { useProfiles } from '@features/profiles/hooks/useProfiles';
 import { getProjectDisplayName, type ProjectItem } from '@features/projects/projects';
 
 type Translate = (key: TranslationKey, params?: Record<string, string | number>) => string;
@@ -369,6 +371,10 @@ interface WebChatPaneProps {
   isConversationCurrent: NonNullable<UsePromptStateOptions['isConversationCurrent']>;
   dialogs: ScopedExtensionUiDialogs;
   language: SupportedLocale;
+  speech: UiPreferences['speech'];
+  onProfileModalOpen: (projectId: string) => void;
+  profileModalProjectId: string | null;
+  onProfileModalClose: (projectId: string) => void;
   workStyles: ReturnType<typeof computeWorkAnimationStyles>;
   commands: readonly CommandSpec[];
   helpCommands: readonly CommandSpec[];
@@ -386,12 +392,25 @@ interface WebChatPaneProps {
 
 /** A project projection only: it neither owns the app shell nor subscribes to IPC events. */
 export function WebChatPane({ project, state, config, focused, hidden, compact, dispatch, draftsState,
-  isConversationCurrent, dialogs, language, workStyles, commands, helpCommands, restoreExtensionPrompts,
+  isConversationCurrent, dialogs, language, speech,
+  onProfileModalOpen, profileModalProjectId, onProfileModalClose, workStyles, commands, helpCommands, restoreExtensionPrompts,
   startConnection, requestRetry, requestFileTreeRefresh, onFocus, onRequestClose, onOpenSettings, onToggleZen, onOpenSubagent, t,
 }: WebChatPaneProps) {
   const id = useId();
+  const paneRef = useRef<HTMLElement>(null);
+  const [narrowPane, setNarrowPane] = useState(false);
+  useEffect(() => {
+    const pane = paneRef.current;
+    if (!pane || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(([entry]) => setNarrowPane(entry.contentRect.width <= 500));
+    observer.observe(pane);
+    return () => observer.disconnect();
+  }, []);
   const [todoExpanded, setTodoExpanded] = useState(false);
   const [optionsOpen, setOptionsOpen] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
+  const compactControls = compact || narrowPane;
+  const optionsExpanded = optionsOpen || isRecording;
   const isConnected = state.connectionStatus === 'connected';
   const isConnecting = state.connectionStatus === 'connecting';
   const isBusy = state.agentActivity === 'busy';
@@ -412,7 +431,7 @@ export function WebChatPane({ project, state, config, focused, hidden, compact, 
   useEffect(() => { saveTurnDurations(durationOwner, state.messages); }, [durationOwner, state.messages]);
   const sessionTitle = resolveExportTitle(state.sessions.find(session => session.id === state.sessionId));
   const { handleExport, toast, dismissToast } = useConversationExport({ messages: state.messages, sessionTitle, language });
-  const { prompt, setPrompt, attachedFiles, addAttachedFiles, removeAttachedFile, handleSend, handleAbort, handleKeyDown } = usePromptState({
+  const { prompt, setPrompt, appendTranscription, attachedFiles, addAttachedFiles, removeAttachedFile, handleSend, handleAbort, handleKeyDown } = usePromptState({
     draftsState, globalShortcuts: focused, projectId: project.id, sessionId: state.sessionId,
     turnTarget: state.sessionFile ? { cwd: project.path, sessionFile: state.sessionFile, runtimeId: state.runtimeId } : undefined,
     conversationEpoch: state.conversationEpoch, isConversationCurrent, isReadyToSend: ready && !isBusy,
@@ -429,19 +448,36 @@ export function WebChatPane({ project, state, config, focused, hidden, compact, 
     sessionFile: state.sessionFile, runtimeId: state.runtimeId, modelInfo: state.modelInfo,
     availableModels: state.availableModels, dispatch, resolveSessionSnapshot,
   });
-  // Project/profile declarations remain in Settings in split mode. Restore explicit
-  // choices from the session snapshot without reapplying a different pane's profile.
-  const { recordManualSelection } = useProfileRuntime({
-    cwd: project.path, sessionId: state.sessionId, isConnected, isBusy, isSessionInitialized,
-    effectiveProfile: null, availableModels: state.availableModels,
+  const { sessionId, sessionFile, runtimeId, conversationEpoch } = state;
+  const ownsConversation = useCallback(() => Boolean(sessionId && sessionFile &&
+    isConversationCurrent(project.id, sessionId, conversationEpoch ?? 0, runtimeId)),
+  [project.id, sessionId, sessionFile, runtimeId, conversationEpoch, isConversationCurrent]);
+  // The pane remains mounted across focus changes. Session/cwd changes or removal invalidate continuations.
+  const runtimeReady = useRef(false);
+  runtimeReady.current = ready && !isBusy;
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const canApplyProfile = useCallback(() => mounted.current && ownsConversation() && runtimeReady.current, [ownsConversation]);
+  const profiles = useProfiles({ cwd: project.path, availableModels: state.availableModels });
+  const profileRuntime = useProfileRuntime({
+    cwd: project.path, sessionId, isConnected: ready, isBusy, isSessionInitialized,
+    isProfilesLoaded: profiles.isProfilesLoaded, loadedCwd: profiles.loadedCwd, effectiveProfile: profiles.effectiveProfile,
+    isConversationCurrent: canApplyProfile, availableModels: state.availableModels,
     onSelectModel: handleSelectModel, onSelectThinkingLevel: handleSelectThinkingLevel,
   });
+  useEffect(() => {
+    if (!profiles.isModalOpen) onProfileModalClose(project.id);
+  }, [profiles.isModalOpen, onProfileModalClose, project.id]);
+  useEffect(() => () => onProfileModalClose(project.id), [onProfileModalClose, project.id]);
   const selectSetting = async (apply: () => Promise<void>, patch: Parameters<typeof updateSessionProfileSnapshotManualSelection>[2]) => {
     const { sessionId, conversationEpoch, runtimeId } = state;
     try {
       await apply();
       if (sessionId && isConversationCurrent(project.id, sessionId, conversationEpoch ?? 0, runtimeId)) {
-        recordManualSelection();
+        profileRuntime.recordManualSelection();
         updateSessionProfileSnapshotManualSelection(project.path, sessionId, patch);
       }
     } catch (error) {
@@ -456,7 +492,15 @@ export function WebChatPane({ project, state, config, focused, hidden, compact, 
   const name = getProjectDisplayName(project);
   const pendingId = `${id}-attachments`;
   const hintId = `${id}-hint`;
-  const displayOptions = !compact || optionsOpen;
+  const displayOptions = !compactControls || optionsExpanded;
+  const promptBlocked = !ready || isBusy;
+  const promptHint = isBusy ? 'prompt.hint_busy' : state.isResetting ? 'prompt.hint_resetting'
+    : isConnected && !state.isHydrated ? 'prompt.hint_hydrating'
+    : isConnecting ? 'prompt.hint_connecting' : 'prompt.hint_disabled';
+  const placeholder = isConnecting ? 'prompt.placeholder_connecting' : state.isResetting ? 'prompt.placeholder_resetting'
+    : isConnected && !state.isHydrated ? 'prompt.placeholder_hydrating'
+    : state.connectionStatus === 'error' ? 'prompt.placeholder_error' : !isConnected ? 'prompt.placeholder_offline'
+    : isBusy ? 'prompt.placeholder_busy' : 'prompt.hint_ready';
 
   async function loadOlderMessages() {
     const getViewport = scroll.captureViewport();
@@ -470,12 +514,13 @@ export function WebChatPane({ project, state, config, focused, hidden, compact, 
 
   const focusFromPane = (event: React.SyntheticEvent<HTMLElement>) => {
     // Requesting closure must not activate the pane, including on keyboard focus or restoration.
-    if (event.target instanceof Element && event.target.closest('.web-chat-pane-close')) return;
+    if (!(event.target instanceof Element) || !event.currentTarget.contains(event.target) || event.target.closest('.web-chat-pane-close')) return;
     onFocus();
   };
 
   return (
-    <section className="web-chat-pane" aria-label={name} hidden={hidden} data-focused={focused}
+    <section ref={paneRef} className="web-chat-pane" aria-label={name} hidden={hidden} data-focused={focused}
+      data-compact-composer={compactControls}
       onFocusCapture={focusFromPane} onPointerDownCapture={focusFromPane}>
       <header className="web-chat-pane-header">
         <h2>{name}</h2>
@@ -509,7 +554,7 @@ export function WebChatPane({ project, state, config, focused, hidden, compact, 
                       </span>
                     </span>}
                   </div>
-                  {!ready && <span id={hintId} className="prompt-hint">{t(isConnecting ? 'prompt.hint_connecting' : state.isResetting ? 'prompt.hint_resetting' : 'prompt.hint_disabled')}</span>}
+                  {promptBlocked && <span id={hintId} className="prompt-hint">{t(promptHint)}</span>}
                 </div>
                 <PendingAttachments key={state.sessionId} id={pendingId} draftKey={JSON.stringify([project.id, state.sessionId])}
                   files={attachedFiles} hidden={!displayOptions} onRemove={removeAttachedFile} t={t} />
@@ -521,14 +566,22 @@ export function WebChatPane({ project, state, config, focused, hidden, compact, 
                       if (!(showPalette && palette.handleKeyDown(event))) handleKeyDown(event);
                     }} role="combobox" aria-expanded={showPalette} aria-autocomplete="list"
                     aria-controls={showPalette ? 'command-palette-listbox' : undefined}
-                    placeholder={t(ready ? isBusy ? 'prompt.placeholder_busy' : 'prompt.hint_ready'
-                      : isConnecting ? 'prompt.placeholder_connecting' : 'prompt.placeholder_offline')}
-                    disabled={!ready} aria-disabled={!ready} aria-describedby={ready ? undefined : hintId} rows={3} />
+                    placeholder={t(placeholder)} disabled={!ready} aria-disabled={!ready}
+                    aria-describedby={promptBlocked ? hintId : undefined} rows={3} />
+                  {speech?.sttEnabled && <PromptMicButton
+                    key={JSON.stringify([project.path, sessionId, sessionFile, runtimeId, conversationEpoch])}
+                    preferences={speech} disabled={promptBlocked} t={t} onRecordingChange={setIsRecording}
+                    onTranscription={appendTranscription}
+                  />}
                 </div>
                 {showPalette && <CommandPalettePopover commands={palette.filteredCommands} selectedIndex={palette.selectedIndex}
                   onSelect={palette.select} onHoverIndex={palette.setSelectedIndex} language={language} t={t} />}
-                <PromptControls globalShortcuts={focused} showProjectControls={false} modelInfo={state.modelInfo}
-                  mobileOptions={compact ? { open: optionsOpen, onToggle: () => setOptionsOpen(value => !value), relatedIds: attachedFiles.length ? [pendingId] : [] } : undefined}
+                <ComposerControls cwd={project.path} profileState={profiles}
+                  onSelectProfile={profile => profiles.selectComposerProfile(profile, profileRuntime.applyProfile)}
+                  onCreateProfile={() => { onProfileModalOpen(project.id); profiles.openCreateModal(); }}
+                  globalShortcuts={focused && !profileModalProjectId} activePane={focused} modelInfo={state.modelInfo}
+                  mobileOptions={compactControls ? { open: optionsExpanded, lockedOpen: isRecording,
+                    onToggle: () => setOptionsOpen(value => !value), relatedIds: attachedFiles.length ? [pendingId] : [] } : undefined}
                   gentleMode={isConnected ? state.gentleMode : null} availableModels={state.availableModels}
                   isChangingModel={state.isChangingModel} thinkingLevel={state.thinkingLevel}
                   defaultThinkingLevel={resolveModelDefaultThinkingLevel(state.modelInfo, modelThinkingLevels, state.availableThinkingLevels)}
@@ -542,6 +595,7 @@ export function WebChatPane({ project, state, config, focused, hidden, compact, 
           )}
         </footer>
       </div>
+      {profileModalProjectId === project.id && <ComposerProfileModal cwd={project.path} profiles={profiles} portal />}
       <ExportToast toast={toast} onDismiss={dismissToast} closeAriaLabel={t('command_palette.toast_close')} />
     </section>
   );
