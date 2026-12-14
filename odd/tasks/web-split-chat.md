@@ -54,8 +54,8 @@ Trigger: size, risk items 2 (project binding), 3 (shared contracts), 4 (concurre
 | T2 | S2 | worker web session/runtime operations | done | RED 55400bb; GREEN 0b1305c |
 | T3 | S3 | worker isolated conversation events and input | done | RED 06e9c65; GREEN de990dd, 0c7e82b, fa059f1 |
 | T4 | S4.1 | worker dynamic slot transitions | done | RED ad28f35; GREEN 5b0e711 |
-| T5 | S4.2, S5 | worker web shell integration, browser checks and documentation | in_progress | RED efca28e + 8724733; GREEN in progress |
-| T6 | S1, S2, S3, S4, S5 | independent verifier + mechanical scenario gate | pending | matrix pending |
+| T5 | S4.2, S5 | worker web shell integration, browser checks and documentation | done | RED efca28e + 8724733; implementation 5924654, 64ed660, 3f1ff71, 8c6eef7, ab0f7fa; build passed |
+| T6 | S1, S2, S3, S4, S5 | independent verifier + mechanical scenario gate | in_progress | matrix pending |
 
 ## Log
 
@@ -81,3 +81,5 @@ Trigger: size, risk items 2 (project binding), 3 (shared contracts), 4 (concurre
 - L17. T5 tests-only slice efca28e (444 lines including standalone Chromium fixture). Shell mounted, 6 passed and 2 intended failures on absent Split chat action, exit 1. Later assertions need GREEN.
 - L18. T5 additional surfaces for S4.2 and S5.1: sessions.ts:656,678 uses global Pi for delete/rename and ExtensionUiPromptBar.tsx:882 handles document keydown. Choice: explicitly scope mutations and approval input. Alternative: shell-only forwarding would allow wrong-project actions. Risk item 1 added for stored session operations. Only isolated fixtures for tests. Preserve legacy behavior and existing safeguards.
 - L19. T5 supplemental tests-only boundary 8724733 (181 lines): exit 1, 5 intended RED failures (wrong rename, wrong live delete, crossed/stale mutations, Enter and Escape interception), 1 single-view pass in isolated fixtures. Production integration started.
+- L20. T5 worker exited without report. Recovered and checked working tree. Chromium+adjacent run 245/246, page.goto timed out before assertions; isolated Chromium 8/8 passed. Both typechecks passed. check:arch exit 1 (7/9), all five flagged imports confirmed at 8a86cd1; unrelated baseline code not changed. Separate build started. Review boundaries 5924654 session mutation, 64ed660 keyboard, 3f1ff71 pane extraction (560 lines), 8c6eef7 integration (752 incl. moved code), ab0f7fa docs. Only combined state checked. Tauri split deferred, no reload restoration of layout.
+- L21. Production pnpm build exited 0 with chunk size warning. T6 pending independent matrix, differential and real Pi evidence; check:arch baseline failures remain reported separately.
