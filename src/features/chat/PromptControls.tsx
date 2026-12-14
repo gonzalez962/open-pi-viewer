@@ -281,31 +281,29 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return;
-      if (e.key === 'Escape') {
-        if (!secondaryControlsHidden && showEnrollConfirm) {
-          setShowEnrollConfirm(false);
-          setEnrollError(null);
-          e.preventDefault();
-          return;
-        }
-        if (isStatsOpen || (!secondaryControlsHidden && (
-          isModelOpen || isProfileOpen || isFileAttachOpen || isMcpOpen || isExtOpen || isThinkingOpen || isCloudPopoverOpen
-        ))) {
-          const expanded = toolbarRef.current?.querySelector<HTMLButtonElement>('button[aria-haspopup][aria-expanded="true"]');
-          if (expanded && toolbarRef.current?.contains(document.activeElement)) expanded.focus();
-          closePopovers();
-          e.preventDefault();
-          return;
-        }
+      if (e.defaultPrevented || e.key !== 'Escape') return;
+      // Don't prevent the modal's Escape default action, even if a toolbar popover is still open.
+      if (document.querySelector(':modal, [aria-modal="true"]')) return;
+      if (!secondaryControlsHidden && showEnrollConfirm) {
+        setShowEnrollConfirm(false);
+        setEnrollError(null);
+        e.preventDefault();
+        return;
+      }
+      if (isStatsOpen || (!secondaryControlsHidden && (
+        isModelOpen || isProfileOpen || isFileAttachOpen || isMcpOpen || isExtOpen || isThinkingOpen || isCloudPopoverOpen
+      ))) {
+        const expanded = toolbarRef.current?.querySelector<HTMLButtonElement>('button[aria-haspopup][aria-expanded="true"]');
+        if (expanded && toolbarRef.current?.contains(document.activeElement)) expanded.focus();
+        closePopovers();
+        e.preventDefault();
+        return;
       }
 
       // Holding the Escape that closed a dialog must not start or confirm cancellation.
-      if (e.key === 'Escape' && (e.repeat || e.defaultPrevented)) return;
+      if (e.repeat) return;
 
-      const hasOverlay =
-        typeof document !== 'undefined' &&
-        Boolean(document.querySelector('.file-viewer-overlay, .settings-card, .subagent-modal, [aria-modal="true"]'));
+      const hasOverlay = Boolean(document.querySelector('.file-viewer-overlay, .settings-card, .subagent-modal'));
 
       handleDoubleEscCancel(e, {
         isBusy,
