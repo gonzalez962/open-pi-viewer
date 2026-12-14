@@ -365,7 +365,6 @@ interface WebChatPaneProps {
   config: ConnectConfig;
   focused: boolean;
   hidden: boolean;
-  compact: boolean;
   dispatch: React.Dispatch<ProjectChatAction>;
   draftsState: ReturnType<typeof usePromptDrafts>;
   isConversationCurrent: NonNullable<UsePromptStateOptions['isConversationCurrent']>;
@@ -391,25 +390,15 @@ interface WebChatPaneProps {
 }
 
 /** A project projection only: it neither owns the app shell nor subscribes to IPC events. */
-export function WebChatPane({ project, state, config, focused, hidden, compact, dispatch, draftsState,
+export function WebChatPane({ project, state, config, focused, hidden, dispatch, draftsState,
   isConversationCurrent, dialogs, language, speech,
   onProfileModalOpen, profileModalProjectId, onProfileModalClose, workStyles, commands, helpCommands, restoreExtensionPrompts,
   startConnection, requestRetry, requestFileTreeRefresh, onFocus, onRequestClose, onOpenSettings, onToggleZen, onOpenSubagent, t,
 }: WebChatPaneProps) {
   const id = useId();
-  const paneRef = useRef<HTMLElement>(null);
-  const [narrowPane, setNarrowPane] = useState(false);
-  useEffect(() => {
-    const pane = paneRef.current;
-    if (!pane || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(([entry]) => setNarrowPane(entry.contentRect.width <= 500));
-    observer.observe(pane);
-    return () => observer.disconnect();
-  }, []);
   const [todoExpanded, setTodoExpanded] = useState(false);
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
-  const compactControls = compact || narrowPane;
   const optionsExpanded = optionsOpen || isRecording;
   const isConnected = state.connectionStatus === 'connected';
   const isConnecting = state.connectionStatus === 'connecting';
@@ -492,7 +481,6 @@ export function WebChatPane({ project, state, config, focused, hidden, compact, 
   const name = getProjectDisplayName(project);
   const pendingId = `${id}-attachments`;
   const hintId = `${id}-hint`;
-  const displayOptions = !compactControls || optionsExpanded;
   const promptBlocked = !ready || isBusy;
   const promptHint = isBusy ? 'prompt.hint_busy' : state.isResetting ? 'prompt.hint_resetting'
     : isConnected && !state.isHydrated ? 'prompt.hint_hydrating'
@@ -519,12 +507,13 @@ export function WebChatPane({ project, state, config, focused, hidden, compact, 
   };
 
   return (
-    <section ref={paneRef} className="web-chat-pane" aria-label={name} hidden={hidden} data-focused={focused}
-      data-compact-composer={compactControls}
+    <section className="web-chat-pane" aria-label={name} hidden={hidden} data-focused={focused}
       onFocusCapture={focusFromPane} onPointerDownCapture={focusFromPane}>
       <header className="web-chat-pane-header">
         <h2>{name}</h2>
-        <span role="status">{formatLocalizedStatus(state.connectionStatus, state.agentActivity, language)}</span>
+        {(!isConnected || isBusy) && (
+          <span role="status">{formatLocalizedStatus(state.connectionStatus, state.agentActivity, language)}</span>
+        )}
         <button type="button" className="web-chat-pane-close"
           aria-label={t('chat.close_pane', { project: name })} aria-haspopup="dialog"
           onMouseDown={event => event.preventDefault()} onClick={onRequestClose}>
@@ -557,7 +546,7 @@ export function WebChatPane({ project, state, config, focused, hidden, compact, 
                   {promptBlocked && <span id={hintId} className="prompt-hint">{t(promptHint)}</span>}
                 </div>
                 <PendingAttachments key={state.sessionId} id={pendingId} draftKey={JSON.stringify([project.id, state.sessionId])}
-                  files={attachedFiles} hidden={!displayOptions} onRemove={removeAttachedFile} t={t} />
+                  files={attachedFiles} hidden={!optionsExpanded} onRemove={removeAttachedFile} t={t} />
                 <TodoPanel todo={state.todo} expanded={todoExpanded} onToggle={() => setTodoExpanded(value => !value)} t={t} />
                 <div className="prompt-input-wrapper" style={{ position: 'relative', width: '100%' }}>
                   <textarea id={`${id}-prompt`} name="prompt" aria-label={t('prompt.label')}
@@ -580,8 +569,8 @@ export function WebChatPane({ project, state, config, focused, hidden, compact, 
                   onSelectProfile={profile => profiles.selectComposerProfile(profile, profileRuntime.applyProfile)}
                   onCreateProfile={() => { onProfileModalOpen(project.id); profiles.openCreateModal(); }}
                   globalShortcuts={focused && !profileModalProjectId} activePane={focused} modelInfo={state.modelInfo}
-                  mobileOptions={compactControls ? { open: optionsExpanded, lockedOpen: isRecording,
-                    onToggle: () => setOptionsOpen(value => !value), relatedIds: attachedFiles.length ? [pendingId] : [] } : undefined}
+                  mobileOptions={{ open: optionsExpanded, lockedOpen: isRecording,
+                    onToggle: () => setOptionsOpen(value => !value), relatedIds: attachedFiles.length ? [pendingId] : [] }}
                   gentleMode={isConnected ? state.gentleMode : null} availableModels={state.availableModels}
                   isChangingModel={state.isChangingModel} thinkingLevel={state.thinkingLevel}
                   defaultThinkingLevel={resolveModelDefaultThinkingLevel(state.modelInfo, modelThinkingLevels, state.availableThinkingLevels)}

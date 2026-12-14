@@ -471,6 +471,10 @@ const engramButton = (scope: Locator, p: Project) => button(toolbar(scope), `Eng
 const contextButton = (scope: Locator, p: Project) => button(toolbar(scope), new RegExp(`^${usedTokens(p)}\\s*/\\s*200k$`, 'i'));
 const mic = (scope: Locator) => scope.getByRole('button').and(scope.locator('.prompt-mic-btn'));
 
+async function expandPaneOptions(page: Page) {
+  for (const p of projects) await button(toolbar(pane(page, p)), 'More options').click();
+}
+
 async function splitReady(page: Page) {
   await openSplit(page);
   for (const p of projects) {
@@ -536,6 +540,7 @@ async function profileActions(page: Page, scope: Locator, p: Project, focusOther
 test('S3.1: creating a profile in the second pane submits once with its originating project and refreshes the shared catalog', { timeout: 45_000 }, async t => {
   const { page, calls } = await fixture(t, false, projects, { projectControls: true });
   await splitReady(page);
+  await expandPaneOptions(page);
   const profiles = page.getByRole('listbox', { name: 'Profiles', exact: true });
   await openPopup(page, profileButton(pane(page, b)), profiles);
   await button(profiles, '+ Create profile').click();
@@ -664,6 +669,7 @@ test('S3.1 review: a delayed single web profile selection cannot change model or
 test('S3.1: both split toolbars retain project controls and actions keep their original project and runtime', { timeout: 60_000 }, async t => {
   const { page, calls, holdProfile, releaseProfile, cancelled, sent } = await fixture(t, false, projects, { projectControls: true });
   await splitReady(page);
+  await expandPaneOptions(page);
   // Diagnose both missing toolbars even if the first pane fails its inventory.
   const inventories = await Promise.allSettled(projects.map(p => projectControlInventory(pane(page, p), p)));
   assert.deepEqual(inventories.flatMap(result => result.status === 'rejected' ? [String(result.reason)] : []), []);
@@ -882,6 +888,7 @@ for (const width of [1000, 390]) {
 test('S3.3: pressing Escape twice while both panes are busy cancels only the focused runtime', { timeout: 45_000 }, async t => {
   const { page, sent, cancelled } = await fixture(t);
   await splitReady(page);
+  await expandPaneOptions(page);
   for (const p of projects) {
     const scope = pane(page, p);
     await prompt(scope).fill(draft(p));
@@ -925,6 +932,62 @@ test('S1.1: Tools opens two web panes and dismisses the menu without a standalon
   assert.equal(await prompt(main(page)).count(), 2);
   assert.equal(await standaloneSplit(page).count(), 0);
   assert.equal(await layoutRow(page).count(), 0);
+});
+
+test('Wide split panes toggle mobile prompt options independently', async t => {
+  const { page } = await fixture(t, false, projects, { projectControls: true });
+  await page.setViewportSize({ width: 1920, height: 1000 });
+  await splitReady(page);
+  const bars = projects.map(project => toolbar(pane(page, project)));
+  for (const bar of bars) await bar.waitFor();
+  const toggles = bars.map(bar => button(bar, 'More options'));
+  const expanded = () => Promise.all(toggles.map(toggle => toggle.getAttribute('aria-expanded')));
+  const attachments = () => Promise.all(bars.map(bar => button(bar, 'Attach').count()));
+  assert.deepEqual(await Promise.all(toggles.map(toggle => toggle.count())), [1, 1]);
+  assert.deepEqual(await expanded(), ['false', 'false']);
+  assert.deepEqual(await attachments(), [0, 0]);
+  await toggles[0].click();
+  assert.deepEqual(await attachments(), [1, 0]);
+  await toggles[1].click();
+  assert.deepEqual(await expanded(), ['true', 'true']);
+  await toggles[0].click();
+  assert.deepEqual(await attachments(), [0, 1]);
+});
+
+test('Split pane titles show descenders without increasing header height', async t => {
+  const { page } = await fixture(t);
+  await preparePaneClose(page);
+  const header = pane(page, a).locator(':scope > header');
+  const title = header.locator('h2');
+  await title.evaluate(el => { el.textContent = 'Proyecto g j p q y'; });
+  const box = await title.boundingBox();
+  assert.ok(box);
+  const clip = { ...box, y: box.y - 3, height: box.height + 6 };
+  const rendered = await page.screenshot({ clip, animations: 'disabled' });
+  // Compare only the title, excluding the animated focus border and close button.
+  await title.evaluate(el => { el.style.overflow = 'visible'; });
+  const unclipped = await page.screenshot({ clip, animations: 'disabled' });
+  assert.ok(rendered.equals(unclipped), 'The title clips pixels below the baseline');
+});
+
+test('Split headers hide idle status and keep the close button out of the title layout', async t => {
+  const { page } = await fixture(t);
+  await preparePaneClose(page);
+  for (const project of projects) {
+    const header = pane(page, project).locator(':scope > header');
+    const layout = await header.evaluate(element => {
+      const style = getComputedStyle(element);
+      const title = element.querySelector('h2')!.getBoundingClientRect();
+      const close = element.querySelector('button')!;
+      return {
+        singleLine: style.lineHeight === style.fontSize,
+        status: element.querySelector('[role="status"]')?.textContent ?? '',
+        position: getComputedStyle(close).position,
+        titleClear: title.right <= close.getBoundingClientRect().left,
+      };
+    });
+    assert.deepEqual(layout, { singleLine: true, status: '', position: 'absolute', titleClear: true });
+  }
 });
 
 test('S1 preserve: Tools cannot split a web chat with no eligible alternative project', { timeout: 45_000 }, async t => {
@@ -982,6 +1045,7 @@ test('S2.1 review: the first Escape dismisses pane A close confirmation over an 
   const { page, sent, cancelled } = await fixture(t, false, projects, { projectControls: true });
   await preparePaneClose(page);
   const left = pane(page, a);
+  await button(toolbar(left), 'More options').click();
   const profiles = page.getByRole('listbox', { name: 'Profiles', exact: true });
   await openPopup(page, profileButton(left), profiles, true);
   await profiles.getByRole('option', { name: profileName(a), exact: true }).waitFor();
@@ -1045,6 +1109,7 @@ test('S5.1: each pane sends to its own live transcript; closing a pane leaves hi
   assert.equal(await left.getByText(history(b), { exact: true }).count(), 0);
   assert.equal(await right.getByText(history(a), { exact: true }).count(), 0);
 
+  await expandPaneOptions(page);
   await prompt(left).fill('Send from A');
   await prompt(right).fill('Send from B');
   await submit(page, () => prompt(left).press('Enter'));

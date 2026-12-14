@@ -2132,7 +2132,7 @@ export const App: React.FC = () => {
               const paneConfig = { ...config, workingDirectory: project.path };
               const focused = layout.focusedPane === slot;
               return <WebChatPane key={project.id} project={project} config={paneConfig} state={paneState}
-                focused={focused} hidden={isMobile && !focused} compact={isMobile} dispatch={dispatch}
+                focused={focused} hidden={isMobile && !focused} dispatch={dispatch}
                 draftsState={draftsState} isConversationCurrent={isConversationCurrent} dialogs={extensionDialogs}
                 language={preferences.language} speech={preferences.speech}
                 profileModalProjectId={profileModalProjectId} onProfileModalOpen={setProfileModalProjectId} onProfileModalClose={closePaneProfileModal}
