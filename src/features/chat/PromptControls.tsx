@@ -43,8 +43,12 @@ export interface PromptControlsProps {
   canSend?: boolean;
   onSend?: () => void;
   onAbort?: () => void;
+  globalShortcuts?: boolean;
+  /** An inactive/hidden pane must not keep an overlay open above the focused pane. */
+  activePane?: boolean;
   onSelectModel: (provider: string, modelId: string) => Promise<void>;
   onSelectThinkingLevel: (level: ThinkingLevel) => Promise<void>;
+  showProjectControls?: boolean;
   profiles?: ProfileSummary[];
   activeProfileName?: string | null;
   effectiveScope?: 'project' | 'global' | null;
@@ -94,8 +98,11 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
   canSend = false,
   onSend,
   onAbort,
+  globalShortcuts = true,
+  activePane = true,
   onSelectModel,
   onSelectThinkingLevel,
+  showProjectControls = true,
   profiles,
   activeProfileName,
   isChangingProfile = false,
@@ -235,6 +242,14 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
     }
   }, [secondaryControlsHidden, closePopovers]);
 
+  useEffect(() => {
+    if (activePane) return;
+    closePopovers();
+    if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
+    confirmTimerRef.current = null;
+    setIsConfirmingCancel(false);
+  }, [activePane, closePopovers]);
+
   // Close menus on outside click or handle Escape cancellation
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -266,26 +281,29 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        if (!secondaryControlsHidden && showEnrollConfirm) {
-          setShowEnrollConfirm(false);
-          setEnrollError(null);
-          return;
-        }
-        if (isStatsOpen || (!secondaryControlsHidden && (
-          isModelOpen || isProfileOpen || isFileAttachOpen || isMcpOpen || isExtOpen || isThinkingOpen || isCloudPopoverOpen
-        ))) {
-          closePopovers();
-          return;
-        }
+      if (e.defaultPrevented || e.key !== 'Escape') return;
+      // Don't prevent the modal's Escape default action, even if a toolbar popover is still open.
+      if (document.querySelector(':modal, [aria-modal="true"]')) return;
+      if (!secondaryControlsHidden && showEnrollConfirm) {
+        setShowEnrollConfirm(false);
+        setEnrollError(null);
+        e.preventDefault();
+        return;
+      }
+      if (isStatsOpen || (!secondaryControlsHidden && (
+        isModelOpen || isProfileOpen || isFileAttachOpen || isMcpOpen || isExtOpen || isThinkingOpen || isCloudPopoverOpen
+      ))) {
+        const expanded = toolbarRef.current?.querySelector<HTMLButtonElement>('button[aria-haspopup][aria-expanded="true"]');
+        if (expanded && toolbarRef.current?.contains(document.activeElement)) expanded.focus();
+        closePopovers();
+        e.preventDefault();
+        return;
       }
 
       // Holding the Escape that closed a dialog must not start or confirm cancellation.
-      if (e.key === 'Escape' && (e.repeat || e.defaultPrevented)) return;
+      if (e.repeat) return;
 
-      const hasOverlay =
-        typeof document !== 'undefined' &&
-        Boolean(document.querySelector('.file-viewer-overlay, .settings-card, .subagent-modal'));
+      const hasOverlay = Boolean(document.querySelector('.file-viewer-overlay, .settings-card, .subagent-modal'));
 
       handleDoubleEscCancel(e, {
         isBusy,
@@ -296,6 +314,7 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
       });
     };
 
+    if (!globalShortcuts) return;
     document.addEventListener('mousedown', handleClickOutside);
     document.addEventListener('keydown', handleKeyDown);
     return () => {
@@ -303,6 +322,7 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
       document.removeEventListener('keydown', handleKeyDown);
     };
   }, [
+    globalShortcuts,
     secondaryControlsHidden,
     closePopovers,
     isModelOpen,
@@ -699,7 +719,7 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
       )}
 
       {/* 1. Profile Selector */}
-      <div className="prompt-control-wrapper profile-control-wrapper" ref={profileRef}>
+      {showProjectControls && <div className="prompt-control-wrapper profile-control-wrapper" ref={profileRef}>
         <button
           type="button"
           className={`prompt-control-btn profile-btn ${isChangingProfile ? 'loading' : ''}`}
@@ -843,7 +863,7 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
             </div>
           </div>
         )}
-      </div>
+      </div>}
 
       {/* 1.5 Model Selector */}
       <div className="prompt-control-wrapper model-control-wrapper" ref={modelRef}>
@@ -998,6 +1018,7 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
 
       {!mobileOptions && contextMeter}
 
+      {showProjectControls && <>
       {/* 4. MCP Server Selector */}
       <div className="prompt-control-wrapper mcp-control-wrapper" ref={mcpRef}>
         <button
@@ -1308,6 +1329,7 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
         )}
       </div>
 
+      </>}
       {/* Engram Project Indicator */}
       {engramProject && (
         <div className="prompt-control-wrapper engram-project-wrapper" ref={engramRef}>

@@ -9,6 +9,7 @@ import type { ModelInfo } from '../types/models';
 import type { ChatAction } from './index';
 import { sessionsReducer } from './sessions';
 import { normalizeWorkingDirectory } from '../session';
+import { insertBeforeTrailingQueued } from './messaging';
 
 function matchesSessionFile(state: ChatSessionState, sessionFile: string): boolean {
   return Boolean(state.sessionFile && normalizeWorkingDirectory(state.sessionFile) === normalizeWorkingDirectory(sessionFile));
@@ -21,13 +22,16 @@ export type ConnectionAction =
       payload: { model?: ModelInfo | null; detail?: string };
     }
   | { type: 'CONNECT_FAIL'; payload: { error: string } }
+  | { type: 'WEB_RUNTIME_READY' }
   | { type: 'DISCONNECT'; payload?: { detail?: string; sessionId?: string; sessionFile?: string } }
   | {
       type: 'SESSION_READY';
       payload: {
         sessionId?: string | null;
         sessionFile?: string | null;
+        runtimeId?: string;
         messages: ChatMessage[];
+        streamingMessage?: ChatMessage;
         activity?: 'idle' | 'busy' | 'waiting';
         model?: ModelInfo | null;
         hasMore?: boolean;
@@ -89,6 +93,7 @@ export function connectionReducer(
   action: ChatAction
 ): ChatSessionState | undefined {
   switch (action.type) {
+    case 'WEB_RUNTIME_READY': return state;
     case 'CONNECT_START': {
       return {
         ...state,
@@ -130,6 +135,7 @@ export function connectionReducer(
       return {
         ...state,
         connectionStatus: 'error',
+        ...(state.runtimeId ? { runtimeId: undefined } : {}),
         jobsBySession: {},
         statusLabel: 'Connection Failed',
         statusDetail: action.payload.error,
@@ -149,6 +155,7 @@ export function connectionReducer(
       return {
         ...state,
         connectionStatus: 'disconnected',
+        ...(state.runtimeId ? { runtimeId: undefined } : {}),
         jobsBySession: action.payload?.sessionId ? Object.fromEntries(Object.entries(state.jobsBySession ?? {}).filter(([id]) => id !== action.payload?.sessionId)) : {},
         statusLabel: 'Disconnected',
         statusDetail:
@@ -172,11 +179,25 @@ export function connectionReducer(
       const sessionId = action.payload.sessionId ?? state.sessionId;
       const sessionFile = action.payload.sessionFile ?? state.sessionFile;
       if (action.payload.liveSnapshot && (!action.payload.sessionId || action.payload.sessionId !== state.sessionId ||
-          !action.payload.sessionFile || !matchesSessionFile(state, action.payload.sessionFile))) return state;
+          !action.payload.sessionFile || !matchesSessionFile(state, action.payload.sessionFile) ||
+          (state.runtimeId && action.payload.runtimeId && state.runtimeId !== action.payload.runtimeId))) return state;
       const isNewSession = Boolean(
         (state.sessionId && sessionId !== state.sessionId) ||
         (state.sessionFile && sessionFile !== state.sessionFile)
       );
+      const runtimeId = action.payload.runtimeId ?? (action.payload.liveSnapshot ? state.runtimeId : undefined);
+      const replacingRuntime = Boolean(state.runtimeId && runtimeId !== state.runtimeId);
+      const replacing = isNewSession || replacingRuntime;
+      let messages = action.payload.messages;
+      const streaming = action.payload.streamingMessage;
+      if (action.payload.liveSnapshot && runtimeId) {
+        // Keep local turns Pi has not echoed yet; authoritative history uses its own IDs.
+        const ids = new Set(messages.map(message => message.id));
+        const optimistic = state.messages.filter(message => message.role === 'user' && !ids.has(message.id) &&
+          action.payload.activity !== 'idle' && (message.isQueued || message.id === state.pendingPromptId));
+        messages = [...messages, ...optimistic];
+      }
+      if (streaming) messages = insertBeforeTrailingQueued(messages.filter(message => message.id !== streaming.id), streaming);
       return {
         ...state,
         connectionStatus: 'connected',
@@ -188,12 +209,15 @@ export function connectionReducer(
         agentActivity: action.payload.activity === 'busy' || action.payload.activity === 'waiting' ? 'busy' : 'idle',
         sessionId,
         sessionFile,
-        ...(action.payload.gentleMode !== undefined ? { gentleMode: action.payload.gentleMode } : {}),
-        messages: action.payload.messages,
+        ...(runtimeId || state.runtimeId ? { runtimeId } : {}),
+        ...(replacing || runtimeId ? { activeAssistantMessageId: streaming?.id ?? null } : {}),
+        ...(replacing || (action.payload.liveSnapshot && runtimeId && action.payload.activity === 'idle') ? { pendingPromptId: null } : {}),
+        ...(action.payload.gentleMode !== undefined ? { gentleMode: action.payload.gentleMode } : replacingRuntime ? { gentleMode: null } : {}),
+        messages,
         // A ready snapshot supersedes earlier concrete reports for its owner;
         // subsequent live events use the same fold and can replace them again.
         subagentReportsBySession: applySubagentReports(state, subagentReportOwner(sessionId, sessionFile), subagentReportsFromHistory(action.payload.messages)),
-        hasMoreMessages: action.payload.hasMore ?? false,
+        hasMoreMessages: action.payload.hasMore ?? (action.payload.liveSnapshot ? state.hasMoreMessages : false),
         isLoadingOlderMessages: false,
         modelInfo: action.payload.model ?? state.modelInfo,
         statusLabel: 'Connected',
@@ -224,6 +248,7 @@ export function connectionReducer(
       return {
         ...state,
         connectionStatus: action.payload?.error ? 'error' : 'disconnected',
+        ...(state.runtimeId ? { runtimeId: undefined } : {}),
         jobsBySession: action.payload?.sessionId ? Object.fromEntries(Object.entries(state.jobsBySession ?? {}).filter(([id]) => id !== action.payload.sessionId)) : {},
         agentActivity: 'idle',
         statusLabel: action.payload?.error ? 'Process Error' : 'Disconnected',

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import {
   getCustomProvidersPi,
   disconnectPi,
@@ -10,13 +11,17 @@ import { ProjectDock } from '@features/projects/ProjectDock';
 import { GitHubCloneJobs } from '@features/projects/components/GitHubCloneJobs';
 import { DockerViewAdapter } from './components/DockerViewAdapter';
 import { ToolsMenu } from './components/ToolsMenu';
+import { ConfirmationModal } from './components/ConfirmationModal';
 import { WorktreesModal } from '@features/projects/WorktreesModal';
 import { useProjectWorktrees } from '@features/projects/hooks/useProjectWorktrees';
 import { worktreeCache } from '@features/projects/worktree-cache';
 import type { ThinkingLevel } from '@core/types/models';
 import { mapProvidersToArray, resolveModelDefaultThinkingLevel } from '@features/providers/providers';
 import { isConfigReady, validateConnectConfig } from '@features/settings/config';
-import { canRetryConnection, shouldShowHeaderStatus } from '@features/settings/connection';
+import { canRetryConnection, shouldShowHeaderStatus, StartupManager } from '@features/settings/connection';
+import { ChatTranscript, WebChatPane } from './WebChatPane';
+import { ComposerControls, ComposerProfileModal } from './ChatComposer';
+import { openWebChatLayout, projectIdInSlot, resolveWebChatLayout, WEB_CHAT_SLOTS } from './web-chat-layout';
 import {
   formatLocalizedDiagnostic,
   formatLocalizedStatus,
@@ -27,26 +32,14 @@ import {
   computeWorkAnimationStyles,
   type AppearancePreferences,
 } from '@infra/preferences';
-import { ThinkingCard, ToolCard, ActivityBlocksScrollContainer } from '@features/chat/ActivityBlocks';
-import type { ReportedAssistantModel, ThinkingBlock, ToolCallBlock } from '@core/types/messages';
-import { MessageSpeechButton } from '@features/chat/components/MessageSpeechButton';
 import { PromptMicButton } from '@features/chat/components/PromptMicButton';
-import { MessageImageThumbnails } from '@features/chat/components/MessageImageThumbnails';
 import { PendingAttachments } from '@features/chat/components/PendingAttachments';
-import { UserMessageContent } from '@features/chat/components/UserMessageContent';
-import {
-  MarkdownContent,
-  shouldRenderAsMarkdown,
-} from '@features/chat/MarkdownContent';
-import { groupMessagesByDay } from '@features/chat/message-days';
 import { restoreTurnDurations, saveTurnDurations, turnOwner } from '@features/chat/turn-duration';
-import { PromptControls } from '@features/chat/PromptControls';
 import { TodoPanel } from '@features/chat/TodoPanel';
 import { SubagentActivityModal } from '@features/chat/SubagentActivityModal';
 import { SubagentActivityEntry, createSubagentActivityController } from '@features/chat/subagent-activity-modal';
 import { parseTodo, todoFromHistory } from '@core/todo';
 import {
-  isMessageEmpty,
   calculateContextMetrics,
   buildInsertCodeDraft,
 } from '@core/prompt-controls-utils';
@@ -54,26 +47,24 @@ import {
   multiProjectChatReducer,
   createInitialMultiProjectState,
   getActiveProjectState,
+  INITIAL_STATE,
 } from '@core/reducer';
 import { getSubagentDetails } from '@core/agent-activity';
-import { hydrateChatMessages } from '@core/session';
+import { convertRpcMessageToChatMessage, hydrateChatMessages } from '@core/session';
 import { SessionSidebar } from '@features/sessions/SessionSidebar';
 import { FileTree } from '@features/workspace/FileTree';
 import {
   applyProfileRuntime,
-  qualifyProfileModelId,
-  resolveProfileModel,
   PROFILE_ACTIVATED_EVENT,
   PROFILE_CLEARED_EVENT,
   type ProfileSummary,
   type ProfileActivationEventDetail,
 } from '@core/types/profiles';
 import { useProfiles } from '@features/profiles/hooks/useProfiles';
-import { useProfileRuntime } from '@features/profiles/hooks/useProfileRuntime';
+import { applyComposerProfile, useProfileRuntime } from '@features/profiles/hooks/useProfileRuntime';
 import {
   loadSessionProfileSnapshot,
   updateSessionProfileSnapshotManualSelection,
-  updateSessionProfileSnapshotExplicitProfile,
 } from '@features/profiles/lib/sessionProfileSnapshot';
 import {
   TerminalOverlay,
@@ -92,9 +83,6 @@ const SettingsView = React.lazy(() =>
 );
 const FileViewerModal = React.lazy(() =>
   import('@features/workspace/FileViewerModal').then((m) => ({ default: m.FileViewerModal }))
-);
-const ProfileModal = React.lazy(() =>
-  import('@features/profiles/components/ProfileModal').then((m) => ({ default: m.ProfileModal }))
 );
 const FolderPickerModal = React.lazy(() =>
   import('@features/projects/components/FolderPickerModal').then((m) => ({
@@ -135,12 +123,11 @@ import {
   updateWindowTitle,
 } from '@infra/icon-status';
 import type { ConnectConfig, ConnectResult } from '@core/types/connection';
-import { buildCommandCatalog, filterVisibleCommands, type ReloadRequest } from '@core/commands';
+import { buildCommandCatalog, filterVisibleCommands } from '@core/commands';
 import { useWorkspaceView } from '@features/workspace/hooks/useWorkspaceView';
 import { normalizeWorkspaceKey } from '@features/workspace/workspace-cache';
 import { useChatScroll } from '@features/chat/hooks/useChatScroll';
 import { useSessionEvents } from '@features/chat/hooks/useSessionEvents';
-import { useEngramProject } from '@features/chat/hooks/useEngramProject';
 import {
   useExtensionUiDialog,
   type AnsweredQuestionRecord,
@@ -153,9 +140,9 @@ import { WebPushInvitation } from '@features/settings/components/WebPushInvitati
 import '@features/settings/components/web-push-invitation.css';
 import { isWebShim } from '@infra/web-oauth-access';
 import { DEFAULT_NOTIFICATION_PREFERENCES } from '@core/notifications';
-import { useConnection } from '@features/settings/hooks/useConnection';
+import { useConnection, type UseConnectionOptions } from '@features/settings/hooks/useConnection';
 import { computeWallpaperStyles } from '@features/settings/wallpaper';
-import { useProjects } from '@features/projects/hooks/useProjects';
+import { useProjects, type WebChatSplitLayout } from '@features/projects/hooks/useProjects';
 import {
   findProjectByCwd,
   isSameProjectPath,
@@ -167,7 +154,7 @@ import {
   wasProjectPathRemoved,
 } from '@features/projects/projects';
 import { useSessions } from '@features/sessions/hooks/useSessions';
-import { usePromptState } from '@features/chat/hooks/usePromptState';
+import { usePromptDrafts, usePromptState, type PromptConversation, type PromptReloadOutcome, type PromptReloadRequest } from '@features/chat/hooks/usePromptState';
 import { useConversationExport } from '@features/chat/hooks/useConversationExport';
 import { ExportToast } from '@features/chat/components/ExportToast';
 import { resolveExportTitle } from '@features/chat/conversation-export';
@@ -202,16 +189,6 @@ function isProjectVisibleForRanking(path: string): boolean {
   return worktreeCache.classify(path).kind !== 'missing';
 }
 
-function formatReportedModels(models: readonly ReportedAssistantModel[]): string {
-  const labels = models.map(({ provider, model }) => qualifyProfileModelId(provider, model));
-  const counts = new Map<string, number>();
-  for (const label of labels) counts.set(label, (counts.get(label) ?? 0) + 1);
-  // Quote the original components only when the ordinary slash label is ambiguous.
-  return models.map(({ provider, model }, index) => counts.get(labels[index]) === 1
-    ? labels[index]
-    : `${JSON.stringify(provider)}/${JSON.stringify(model)}`).join(', ');
-}
-
 export const App: React.FC = () => {
   const [multiProjectState, multiDispatch] = useReducer(
     multiProjectChatReducer,
@@ -220,6 +197,23 @@ export const App: React.FC = () => {
   );
   const state = getActiveProjectState(multiProjectState);
   const dispatch = multiDispatch;
+  const [splitLayout, setSplitLayout] = useState<WebChatSplitLayout | null>(null);
+  const [paneCloseProjectId, setPaneCloseProjectId] = useState<string | null>(null);
+  const [webSidebarOpen, setWebSidebarOpen] = useState(true);
+  const draftsState = usePromptDrafts();
+  const paneStartups = useRef(new Map<string, StartupManager>());
+  const paneStartupOptions = useRef<UseConnectionOptions | null>(null);
+  const promptReconnects = useRef(new Map<string, {
+    isOriginCurrent: () => boolean;
+    conversation?: PromptConversation;
+  }>());
+  useEffect(() => {
+    const startups = paneStartups.current;
+    return () => {
+      startups.forEach(manager => manager.cancel());
+      startups.clear();
+    };
+  }, []);
 
   // Moved up from its original position (still right after useChatScroll in behavior
   // terms - these are plain derived consts, not hooks, so relocating them earlier has no
@@ -229,13 +223,13 @@ export const App: React.FC = () => {
   const isConnecting = state.connectionStatus === 'connecting';
   const isBusy = state.agentActivity === 'busy';
   const webLogoutControl = useWebLogoutControl();
-  const isReadyToSend = isConnected && state.isHydrated && !isBusy && !state.isResetting;
-  // Separate readiness for queuing a follow-up while the agent is busy: same connection/
-  // hydration/reset guards as isReadyToSend, but requires isBusy instead of excluding it.
-  const canQueue = isConnected && state.isHydrated && isBusy && !state.isResetting;
+  const composerReady = isConnected && state.isHydrated && !state.isResetting &&
+    (!isWebShim() || Boolean(state.sessionFile && !state.isSwitchingSession));
+  const isReadyToSend = composerReady && !isBusy;
+  const canQueue = composerReady && isBusy;
   // Offline with nothing in flight: sending a prompt reconnects first (same flow as Retry).
-  const canReconnectOnSend = (state.connectionStatus === 'disconnected' || state.connectionStatus === 'error')
-    && !state.isResetting;
+  const canReconnectOnSend = canRetryConnection(state.connectionStatus) && !state.isResetting &&
+    (!isWebShim() || !state.isSwitchingSession);
   const { isHighContext } = calculateContextMetrics(state.sessionStats, state.modelInfo, state.availableModels);
 
   // Separate Settings draft state for connection configuration. settingsDraft's initial
@@ -263,10 +257,12 @@ export const App: React.FC = () => {
     pinAndHide,
     scrollToBottomNextFrame,
     pinAndJumpToBottom,
+    captureViewport,
   } = useChatScroll({
     messages: state.messages,
     projectId: multiProjectState.activeProjectId,
     sessionId: state.sessionId,
+    conversationEpoch: isWebShim() ? state.conversationEpoch : undefined,
     isHydrated: state.isHydrated && !state.isSwitchingSession,
     showSettings,
   });
@@ -284,7 +280,7 @@ export const App: React.FC = () => {
     retryConnection,
     applyConfig,
     applyWorkingDirectory,
-  } = useConnection({
+  } = useConnection(paneStartupOptions.current = {
     onConnectStart: (cfg: ConnectConfig) => {
       const matched = cfg.workingDirectory
         ? findProjectByCwd(projectsRegistryRef.current.projects, cfg.workingDirectory)
@@ -324,7 +320,9 @@ export const App: React.FC = () => {
         targetProjectId = projectsRegistryRef.current.activeProjectId ?? undefined;
       }
 
-      if (targetProjectId) {
+      const promptReconnect = targetProjectId ? promptReconnects.current.get(targetProjectId) : undefined;
+      if (promptReconnect && !promptReconnect.isOriginCurrent()) return;
+      if (targetProjectId && !promptReconnect) {
         const targetState = multiProjectStateRef.current.projects[targetProjectId];
         if (
           res.activity === undefined &&
@@ -353,12 +351,16 @@ export const App: React.FC = () => {
       }
 
       const hydrated = hydrateChatMessages(res.messages ?? []);
-      dispatch({
+      const streaming = isWebShim() && res.streamingMessage && typeof res.streamingMessage === 'object'
+        ? convertRpcMessageToChatMessage(res.streamingMessage as Record<string, unknown>, -1) : null;
+      const hydrate = () => dispatch({
         type: 'SESSION_READY',
         targetProjectId,
         payload: {
           sessionId: res.sessionId,
           sessionFile: res.sessionFile,
+          ...(isWebShim() ? { runtimeId: res.runtimeId } : {}),
+          ...(streaming ? { streamingMessage: { ...streaming, isStreaming: true } } : {}),
           messages: hydrated,
           todo: parseTodo((res as ConnectResult & { todo?: unknown }).todo) ?? todoFromHistory(res.messages ?? []),
           model: res.model,
@@ -372,10 +374,24 @@ export const App: React.FC = () => {
               : 'Connected to fresh session',
         },
       });
+      if (promptReconnect && targetProjectId) {
+        // The awaiting submit must see the reducer's new session and epoch before it sends.
+        flushSync(hydrate);
+        const current = multiProjectStateRef.current.projects[targetProjectId];
+        if (current?.isHydrated && !current.isResetting && !current.isSwitchingSession &&
+          res.canonicalCwd && res.sessionFile && current.sessionFile === res.sessionFile &&
+          current.sessionId === res.sessionId && current.agentActivity !== 'busy') {
+          promptReconnect.conversation = {
+            projectId: targetProjectId, sessionId: current.sessionId, epoch: current.conversationEpoch,
+            target: { cwd: res.canonicalCwd, sessionFile: res.sessionFile, runtimeId: current.runtimeId },
+          };
+        }
+      } else hydrate();
       restorePendingExtensionPrompts({
         cwd: res.canonicalCwd,
         sessionId: res.sessionId,
         sessionFile: res.sessionFile,
+        runtimeId: res.runtimeId,
         messages: res.messages,
         pendingExtensionPrompts: res.pendingExtensionPrompts,
       });
@@ -386,6 +402,8 @@ export const App: React.FC = () => {
         : undefined;
       const targetProjectId = matched?.id;
       if (isWebShim() && !targetProjectId && cfg?.workingDirectory && wasProjectPathRemoved(projectsRegistryRef.current, cfg.workingDirectory)) return;
+      const promptReconnect = targetProjectId ? promptReconnects.current.get(targetProjectId) : undefined;
+      if (promptReconnect && !promptReconnect.isOriginCurrent()) return;
       dispatch({
         type: 'CONNECT_FAIL',
         targetProjectId,
@@ -398,19 +416,6 @@ export const App: React.FC = () => {
       setShowSettings(false);
       setSettingsStorageNotice(outcome.settingsStorageNotice);
     },
-  });
-
-  const {
-    viewingFile,
-    openFile,
-    closeFile,
-    fileTreeRefreshTrigger,
-    requestFileTreeRefresh,
-    gitChangesCount,
-    handleGitStatusChange,
-  } = useWorkspaceView({
-    workingDirectory: config.workingDirectory,
-    refreshInterval: config.fileTreeRefreshInterval,
   });
 
   // settingsDraft's initial value depends on `config`, now sourced from useConnection above.
@@ -486,6 +491,24 @@ export const App: React.FC = () => {
     [dispatch]
   );
 
+  // Per-project attempts use the same resume/persistence logic as the legacy shell.
+  // Focusing an already visible slot never invokes an attempt.
+  const getPaneStartup = useCallback((projectId: string) => {
+    let manager = paneStartups.current.get(projectId);
+    if (!manager) {
+      manager = new StartupManager();
+      paneStartups.current.set(projectId, manager);
+    }
+    const callbacks = paneStartupOptions.current;
+    if (callbacks) manager.updateOptions({ onStart: callbacks.onConnectStart, onSuccess: callbacks.onConnectSuccess, onError: callbacks.onConnectError });
+    return manager;
+  }, []);
+  const ensurePaneProject = useCallback((project: ProjectItem) => {
+    const state = multiProjectStateRef.current.projects[project.id];
+    if (state?.connectionStatus === 'connecting' || state?.connectionStatus === 'connected' && state.isHydrated) return;
+    if (isConfigReady(config)) void getPaneStartup(project.id).start({ ...config, workingDirectory: project.path });
+  }, [config, getPaneStartup]);
+
   const {
     projectsRegistry,
     projectOrder,
@@ -502,7 +525,29 @@ export const App: React.FC = () => {
     isBusy,
     applyWorkingDirectory,
     onActivateProject: handleActivateProject,
+    webChatSplit: splitLayout ? { layout: splitLayout, onChange: setSplitLayout, onAssign: ensurePaneProject } : undefined,
   });
+
+  const layout = resolveWebChatLayout(splitLayout, projectsRegistry.activeProjectId, projectsRegistry.projects);
+  const paneCloseProject = layout && WEB_CHAT_SLOTS.some(slot => projectIdInSlot(layout, slot) === paneCloseProjectId)
+    ? projectsRegistry.projects.find(project => project.id === paneCloseProjectId)
+    : undefined;
+  const chatCwd = isWebShim() ? projectsRegistry.projects.find(project => project.id === projectsRegistry.activeProjectId)?.path ?? config.workingDirectory : config.workingDirectory;
+  const contextConfig = useMemo(() => chatCwd === config.workingDirectory ? config : { ...config, workingDirectory: chatCwd }, [config, chatCwd]);
+  const { viewingFile, openFile, closeFile, fileTreeRefreshTrigger, requestFileTreeRefresh, gitChangesCount, handleGitStatusChange } = useWorkspaceView({
+    workingDirectory: chatCwd, refreshInterval: config.fileTreeRefreshInterval,
+  });
+  const fileOwnerCwd = useRef(chatCwd);
+  useEffect(() => {
+    if (fileOwnerCwd.current !== chatCwd) {
+      closeFile();
+      fileOwnerCwd.current = chatCwd;
+    }
+  }, [chatCwd, closeFile]);
+  useEffect(() => {
+    if (splitLayout && !layout) setSplitLayout(null);
+    if (paneCloseProjectId && !paneCloseProject) setPaneCloseProjectId(null);
+  }, [splitLayout, layout, paneCloseProjectId, paneCloseProject]);
 
   const webPush = useWebPush({
     preferences: preferences.notifications ?? DEFAULT_NOTIFICATION_PREFERENCES,
@@ -533,6 +578,11 @@ export const App: React.FC = () => {
   projectsRegistryRef.current = projectsRegistry;
   const multiProjectStateRef = useRef(multiProjectState);
   multiProjectStateRef.current = multiProjectState;
+  const isConversationCurrent = useCallback((projectId: string, sessionId: string | null, epoch: number, runtimeId?: string) => {
+    const current = multiProjectStateRef.current.projects[projectId];
+    return Boolean(current && current.sessionId === sessionId && (current.conversationEpoch ?? 0) === epoch &&
+      (!runtimeId || current.runtimeId === runtimeId));
+  }, []);
   const [attentionQueue, setAttentionQueue] = useState<ProjectAttentionEvent[]>([]);
   const [isMobile, setIsMobile] = useState(checkIsMobileViewport);
   const [mobilePromptOptionsOpen, setMobilePromptOptionsOpen] = useState(false);
@@ -758,6 +808,7 @@ export const App: React.FC = () => {
   const messagesWithDurations = useMemo(() => restoreTurnDurations(durationOwner, state.messages), [durationOwner, state.messages]);
   useEffect(() => { saveTurnDurations(durationOwner, state.messages); }, [durationOwner, state.messages]);
   const {
+    router: extensionDialogs,
     activeDialog,
     pendingCount: dialogPendingCount,
     pendingForProject,
@@ -770,7 +821,7 @@ export const App: React.FC = () => {
     handleConfirm: handleDialogConfirm,
     handleCancel: handleDialogCancel,
     handleBack,
-  } = useExtensionUiDialog({ cwd: activeDialogCwd, sessionId: state.sessionId, sessionFile: state.sessionFile });
+  } = useExtensionUiDialog({ cwd: activeDialogCwd, sessionId: state.sessionId, sessionFile: state.sessionFile, runtimeId: state.runtimeId });
 
   const projectStatusMap: Record<string, ProjectStatusInfo & { hasPendingQuestion?: boolean }> = (() => {
     const map: Record<string, ProjectStatusInfo> = {};
@@ -856,6 +907,7 @@ export const App: React.FC = () => {
     config,
     sessionId: state.sessionId,
     projectSessionIds: Object.fromEntries(Object.entries(multiProjectState.projects).map(([id, project]) => [id, project.sessionId])),
+    projectConversations: multiProjectState.projects,
     projects: projectsRegistry.projects,
     activeProjectId: projectsRegistry.activeProjectId,
     onAttention: event => {
@@ -889,10 +941,28 @@ export const App: React.FC = () => {
   // Explicit retry without replaying prompts. Reports whether a new attempt was started
   // (or one was already running) and, when started, the attempt's real outcome - used by
   // the "/reload" slash command (Issue #9 T6) to tell the user whether it worked.
-  const requestRetry = (): ReloadRequest => {
-    if (isConnecting || state.isResetting) return { status: 'busy' };
-    dispatch({ type: 'CLEAR_ERROR' });
-    return { status: 'started', result: retryConnection(config) };
+  const requestRetry = (forPrompt = false): PromptReloadRequest => {
+    const projectId = projectsRegistry.activeProjectId;
+    if (isConnecting || state.isResetting || (projectId && promptReconnects.current.has(projectId))) return { status: 'busy' };
+    const begin = () => {
+      dispatch({ type: 'CLEAR_ERROR', ...(isWebShim() && projectId ? { targetProjectId: projectId } : {}) });
+      return layout && projectId ? getPaneStartup(projectId).retry(contextConfig) : retryConnection(contextConfig);
+    };
+    if (!forPrompt || !isWebShim()) return { status: 'started', result: begin() };
+    if (!projectId || state.isSwitchingSession) return { status: 'busy' };
+    const pending = {
+      isOriginCurrent: () => {
+        const current = multiProjectStateRef.current.projects[projectId];
+        return !current?.isResetting && !current?.isSwitchingSession &&
+          isConversationCurrent(projectId, state.sessionId, state.conversationEpoch ?? 0, state.runtimeId);
+      },
+      conversation: undefined as PromptConversation | undefined,
+    };
+    promptReconnects.current.set(projectId, pending);
+    return { status: 'started', result: begin().then((outcome): PromptReloadOutcome => {
+      if (outcome.status !== 'success') return outcome;
+      return pending.conversation ? { ...outcome, conversation: pending.conversation } : { status: 'cancelled' };
+    }).finally(() => { promptReconnects.current.delete(projectId); }) };
   };
 
   const handleRetry = () => {
@@ -913,7 +983,7 @@ export const App: React.FC = () => {
   } = useSessions({
       activeProjectId: projectsRegistry.activeProjectId,
       connectionStatus: state.connectionStatus,
-      config,
+      config: contextConfig,
       isBusy,
       isConnected,
       isConnecting,
@@ -921,6 +991,7 @@ export const App: React.FC = () => {
       isSwitchingSession: state.isSwitchingSession,
       sessionId: state.sessionId,
       sessionFile: state.sessionFile,
+      runtimeId: state.runtimeId,
       showSettings,
       setShowSettings,
       dispatch,
@@ -929,19 +1000,20 @@ export const App: React.FC = () => {
       restoreExtensionPrompts,
       pinAndHide,
       scrollToBottomNextFrame,
-      startConnection,
+      startConnection: layout && projectsRegistry.activeProjectId ? async (target, options) => {
+        await getPaneStartup(projectsRegistry.activeProjectId!).start(target, options);
+      } : startConnection,
     });
 
   const handleLoadOlderMessages = useCallback(async () => {
-    const viewport = chatViewportRef.current;
-    const prevScrollHeight = viewport ? viewport.scrollHeight : 0;
+    const getViewport = captureViewport();
+    const prevScrollHeight = getViewport()?.scrollHeight ?? 0;
     await triggerLoadOlderMessages();
-    if (viewport && prevScrollHeight > 0) {
-      requestAnimationFrame(() => {
-        preserveScrollOnPrepend(viewport, prevScrollHeight);
-      });
-    }
-  }, [triggerLoadOlderMessages]);
+    if (prevScrollHeight > 0) requestAnimationFrame(() => {
+      const viewport = getViewport();
+      if (viewport) preserveScrollOnPrepend(viewport, prevScrollHeight);
+    });
+  }, [captureViewport, triggerLoadOlderMessages]);
 
   // Active session title for export (customTitle wins, falls back to firstMessage)
   const activeSession = useMemo(
@@ -968,10 +1040,12 @@ export const App: React.FC = () => {
   // command dispatcher it now owns needs onReload (handleRetry) and onNewConversation
   // (useSessions.handleNewConversation), both declared just above. `pinAndJumpToBottom` is
   // T5a's scroll primitive, injected here rather than imported by the hook itself.
-  const promptCanReconnect = canReconnectOnSend && isConfigReady(config);
+  const promptCanReconnect = !layout && canReconnectOnSend && isConfigReady(contextConfig) &&
+    (!isWebShim() || Boolean(projectsRegistry.activeProjectId));
   const {
     prompt,
     setPrompt,
+    appendTranscription,
     attachedFiles,
     addAttachedFiles,
     removeAttachedFile,
@@ -979,15 +1053,18 @@ export const App: React.FC = () => {
     handleAbort,
     handleKeyDown,
   } = usePromptState({
+    draftsState,
+    globalShortcuts: !layout,
     projectId: projectsRegistry.activeProjectId,
     sessionId: state.sessionId,
+    turnTarget: isWebShim() && state.sessionFile && (activeDialogCwd || config.workingDirectory)
+      ? { cwd: activeDialogCwd || config.workingDirectory, sessionFile: state.sessionFile, runtimeId: state.runtimeId } : undefined,
+    conversationEpoch: state.conversationEpoch,
+    isConversationCurrent,
     isReadyToSend,
     isBusy,
     canQueue,
     canReconnect: promptCanReconnect,
-    sessionTarget: config.workingDirectory && state.sessionFile
-      ? { cwd: config.workingDirectory, sessionFile: state.sessionFile }
-      : null,
     pendingPromptId: state.pendingPromptId,
     dispatch,
     pinAndJumpToBottom,
@@ -1016,7 +1093,7 @@ export const App: React.FC = () => {
   // the draft to "/<name> "; whether that command then runs client-side or is forwarded to
   // Pi as-is is decided by the dispatcher wired into handleSend.
   const commandPalette = useCommandPalette({
-    prompt,
+    prompt: layout ? '' : prompt,
     setPrompt,
     commands: visibleCommandCatalog,
   });
@@ -1026,8 +1103,8 @@ export const App: React.FC = () => {
   // no TTS synthesis is dispatched, saving Wyoming voice processing.
   useAutoSpeech({
     messages: state.messages,
-    agentActivity: state.agentActivity,
-    sessionId: state.sessionId,
+    agentActivity: layout ? 'idle' : state.agentActivity,
+    sessionId: layout ? null : state.sessionId,
     preferences: preferences.speech,
   });
 
@@ -1104,10 +1181,12 @@ export const App: React.FC = () => {
     handleRefreshModels,
     isSessionInitialized,
   } = useModels({
-    connectionStatus: state.connectionStatus,
+    connectionStatus: layout ? 'disconnected' : state.connectionStatus,
     sessionId: state.sessionId,
     projectId: projectsRegistry.activeProjectId ?? undefined,
-    cwd: config.workingDirectory,
+    cwd: chatCwd,
+    sessionFile: state.sessionFile,
+    runtimeId: state.runtimeId,
     modelInfo: state.modelInfo,
     availableModels: state.availableModels,
     dispatch,
@@ -1146,30 +1225,44 @@ export const App: React.FC = () => {
   // Global MCP servers managed exclusively in Settings (~/.pi/agent/mcp.json)
   const globalMcp = useMcpServers();
 
-  // Project MCP servers with global defaults & project overrides for the chat prompt bar
-  const projectMcp = useMcpServers({ cwd: config.workingDirectory });
-
   // Global Pi resources managed exclusively in Settings (~/.pi/agent/settings.json)
   const globalPiResources = usePiResources();
 
-  // Project Pi resources with global defaults & project overrides for the chat prompt bar
-  const projectPiResources = usePiResources({ cwd: config.workingDirectory });
-
   // Profiles hook for project-scoped profile selector & global settings
+  const [profileModalProjectId, setProfileModalProjectId] = useState<string | null>(null);
+  const closePaneProfileModal = useCallback((projectId: string) => {
+    setProfileModalProjectId(current => current === projectId ? null : current);
+  }, []);
   const profilesHook = useProfiles({
-    cwd: config.workingDirectory,
+    cwd: chatCwd,
     availableModels: state.availableModels,
+    enabled: !layout || showSettings,
   });
 
+  const { sessionId: profileSessionId, conversationEpoch: profileEpoch, runtimeId: profileRuntimeId } = state;
+  const profileProjectId = projectsRegistry.activeProjectId;
+  const currentProfileTarget = {
+    layout, projectId: profileProjectId, cwd: chatCwd,
+    ready: isWebShim() ? isReadyToSend : isConnected && !isBusy,
+  };
+  const profileTarget = useRef(currentProfileTarget);
+  profileTarget.current = currentProfileTarget;
+  const isSingleProfileCurrent = useCallback(() => !isWebShim() || Boolean(!profileTarget.current.layout && profileProjectId &&
+    profileTarget.current.projectId === profileProjectId && profileTarget.current.cwd === chatCwd &&
+    isConversationCurrent(profileProjectId, profileSessionId, profileEpoch ?? 0, profileRuntimeId)),
+  [chatCwd, profileProjectId, profileSessionId, profileEpoch, profileRuntimeId, isConversationCurrent]);
+  // A selection keeps its original conversation identity but may resolve after the composer becomes busy.
+  const isSingleProfileReady = useCallback(() => profileTarget.current.ready && isSingleProfileCurrent(), [isSingleProfileCurrent]);
   const profileRuntime = useProfileRuntime({
-    cwd: config.workingDirectory,
+    cwd: chatCwd,
     sessionId: state.sessionId,
-    isConnected,
+    isConnected: isConnected && !layout,
     isBusy,
     isSessionInitialized,
     isProfilesLoaded: profilesHook.isProfilesLoaded,
     loadedCwd: profilesHook.loadedCwd,
     effectiveProfile: profilesHook.effectiveProfile,
+    isConversationCurrent: isSingleProfileReady,
     availableModels: state.availableModels,
     onSelectModel: handleSelectModel,
     onSelectThinkingLevel: handleSelectThinkingLevel,
@@ -1177,8 +1270,8 @@ export const App: React.FC = () => {
 
   const effectiveModelInfo = useMemo(() => {
     if (state.modelInfo) return state.modelInfo;
-    if (config.workingDirectory && state.sessionId) {
-      const snap = loadSessionProfileSnapshot(config.workingDirectory, state.sessionId).snapshot;
+    if (chatCwd && state.sessionId) {
+      const snap = loadSessionProfileSnapshot(chatCwd, state.sessionId).snapshot;
       if (snap?.modelId) {
         return {
           id: snap.modelId,
@@ -1188,99 +1281,64 @@ export const App: React.FC = () => {
       }
     }
     return null;
-  }, [state.modelInfo, config.workingDirectory, state.sessionId]);
+  }, [state.modelInfo, chatCwd, state.sessionId]);
 
-  const handleManualSelectModel = useCallback(
-    async (provider: string, modelId: string) => {
+  const applyManualSetting = async (apply: () => Promise<void>, patch: Parameters<typeof updateSessionProfileSnapshotManualSelection>[2]) => {
+    const web = isWebShim();
+    const { sessionId, conversationEpoch, runtimeId } = state;
+    const projectId = projectsRegistry.activeProjectId;
+    const persist = () => {
       profileRuntime.recordManualSelection();
-      if (config.workingDirectory && state.sessionId) {
-        updateSessionProfileSnapshotManualSelection(
-          config.workingDirectory,
-          state.sessionId,
-          { provider, modelId }
-        );
-      }
-      try {
-        await handleSelectModel(provider, modelId);
-      } catch (err) {
-        console.warn('Manual model selection failed:', err);
-      }
-    },
-    [profileRuntime, handleSelectModel, config.workingDirectory, state.sessionId]
-  );
-
-  const handleManualSelectThinkingLevel = useCallback(
-    async (level: ThinkingLevel) => {
-      profileRuntime.recordManualSelection();
-      if (config.workingDirectory && state.sessionId) {
-        updateSessionProfileSnapshotManualSelection(
-          config.workingDirectory,
-          state.sessionId,
-          { reasoningEffort: level }
-        );
-      }
-      await handleSelectThinkingLevel(level);
-    },
-    [profileRuntime, handleSelectThinkingLevel, config.workingDirectory, state.sessionId]
-  );
-
-  // Engram project detection for current working directory
-  const {
-    engramProject,
-    cloudStatus,
-    isCheckingCloud,
-    checkCloudStatus,
-    isEnrolling,
-    enrollProject,
-  } = useEngramProject({ cwd: config.workingDirectory });
+      if (chatCwd && sessionId) updateSessionProfileSnapshotManualSelection(chatCwd, sessionId, patch);
+    };
+    if (!web) persist();
+    try {
+      await apply();
+      if (web && projectId && isConversationCurrent(projectId, sessionId, conversationEpoch ?? 0, runtimeId)) persist();
+    } catch (err) {
+      console.warn('Manual runtime setting rejected:', err);
+    }
+  };
+  const handleManualSelectModel = (provider: string, modelId: string) =>
+    applyManualSetting(() => handleSelectModel(provider, modelId), { provider, modelId });
+  const handleManualSelectThinkingLevel = (level: ThinkingLevel) =>
+    applyManualSetting(() => handleSelectThinkingLevel(level), { reasoningEffort: level });
 
   const handleSelectProfile = useCallback(
     async (profile: ProfileSummary | null) => {
-      if (!profile) {
+      if (isWebShim()) {
+        await profilesHook.selectComposerProfile(profile, profileRuntime.applyProfile);
+      } else if (!profile) {
         await profilesHook.handleClearProjectActive();
       } else {
         await profilesHook.handleActivateProfile(profile, 'project');
       }
     },
-    [profilesHook]
+    [profilesHook, profileRuntime.applyProfile]
   );
 
   // Profile runtime synchronization: listen for profile activations / clears across
   // PromptControls and Settings ProfilesView and live-apply default_model and
   // default_effort to the connected session without restart.
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    if (typeof window === 'undefined' || layout) return;
 
     const onProfileActivated = async (e: Event) => {
       const customEvent = e as CustomEvent<ProfileActivationEventDetail>;
       const activatedProfile = customEvent.detail?.profile;
       if (!activatedProfile) return;
 
-      if (isConnected && !isBusy) {
-        profileRuntime.resetManualSelection();
-        if (config.workingDirectory && state.sessionId) {
-          const resolvedModel = resolveProfileModel(
-            activatedProfile.default_model,
-            state.availableModels
-          );
-          updateSessionProfileSnapshotExplicitProfile(
-            config.workingDirectory,
-            state.sessionId,
-            {
-              profileName: activatedProfile.name,
-              profileScope: activatedProfile.scope,
-              modelId: resolvedModel?.modelId ?? activatedProfile.default_model ?? null,
-              provider: resolvedModel?.provider || null,
-              reasoningEffort: activatedProfile.default_effort ?? null,
-            }
-          );
-        }
+      if (isSingleProfileReady()) {
         try {
-          await applyProfileRuntime(activatedProfile, {
-            isConnected,
+          await applyComposerProfile(activatedProfile, {
+            cwd: chatCwd,
+            sessionId: profileSessionId,
+            isCurrent: isSingleProfileReady,
+            resetManualSelection: profileRuntime.resetManualSelection,
             availableModels: state.availableModels,
             onSelectModel: handleSelectModel,
             onSelectThinkingLevel: handleSelectThinkingLevel,
+            persistBeforeApply: !isWebShim(),
           });
         } catch (err) {
           console.warn('Profile activation failed to apply runtime model:', err);
@@ -1291,10 +1349,11 @@ export const App: React.FC = () => {
     };
 
     const onProfileCleared = async () => {
-      const data = await getSddProfilesPi(config.workingDirectory).catch(() => null);
+      const data = await getSddProfilesPi(chatCwd).catch(() => null);
+      if (!isSingleProfileCurrent()) return;
       await profilesHook.refreshProfiles();
 
-      if (isConnected && !isBusy && data) {
+      if (data && isSingleProfileReady()) {
         const globalName = data.globalActiveProfile;
         if (globalName) {
           const globalProf =
@@ -1303,10 +1362,14 @@ export const App: React.FC = () => {
           if (globalProf) {
             try {
               await applyProfileRuntime(globalProf, {
-                isConnected,
+                isConnected: true,
                 availableModels: state.availableModels,
-                onSelectModel: handleSelectModel,
-                onSelectThinkingLevel: handleSelectThinkingLevel,
+                onSelectModel: async (provider, modelId) => {
+                  if (isSingleProfileReady()) await handleSelectModel(provider, modelId);
+                },
+                onSelectThinkingLevel: async level => {
+                  if (isSingleProfileReady()) await handleSelectThinkingLevel(level);
+                },
               });
             } catch (err) {
               console.warn('Fallback profile activation failed to apply runtime model:', err);
@@ -1324,13 +1387,16 @@ export const App: React.FC = () => {
       window.removeEventListener(PROFILE_CLEARED_EVENT, onProfileCleared);
     };
   }, [
-    isConnected,
-    isBusy,
-    config.workingDirectory,
+    layout,
+    chatCwd,
+    profileSessionId,
+    isSingleProfileCurrent,
+    isSingleProfileReady,
     state.availableModels,
     handleSelectModel,
     handleSelectThinkingLevel,
-    profilesHook,
+    profileRuntime.resetManualSelection,
+    profilesHook.refreshProfiles,
   ]);
 
   const handleOpenSettings = () => {
@@ -1396,7 +1462,7 @@ export const App: React.FC = () => {
 
   subagentContext.current = {
     tasks: subagentDetails,
-    otherDialog: Boolean(activeDialog || showSettings || showKanban || showGitHubIssues || viewingFile || profilesHook.isModalOpen || isFolderPickerOpen || isGitHubCloneOpen || isGitHubCreateOpen || isDefaultDirSetupOpen || commandPalette.isOpen || isMobileNavOpen),
+    otherDialog: Boolean(paneCloseProject || activeDialog || showSettings || showKanban || showGitHubIssues || viewingFile || profilesHook.isModalOpen || profileModalProjectId || isFolderPickerOpen || isGitHubCloneOpen || isGitHubCreateOpen || isDefaultDirSetupOpen || commandPalette.isOpen || isMobileNavOpen),
   };
 
   const handleToggleZenMode = useCallback(() => {
@@ -1543,6 +1609,7 @@ export const App: React.FC = () => {
     const validConfig = validation.config;
 
     if (validConfig.workingDirectory !== config.workingDirectory) {
+      setSplitLayout(null);
       addProjectForPath(validConfig.workingDirectory, { promote: true });
     }
 
@@ -1579,6 +1646,34 @@ export const App: React.FC = () => {
     closeWorktrees();
   }, [handleAddProject, closeWorktrees]);
   const activeProjectName = activeProject ? getProjectDisplayName(activeProject) : undefined;
+  const eligibleSplitProjects = projectsRegistry.projects.filter(project => classify(project.path).kind !== 'missing');
+  const canOpenSplit = Boolean(activeProject && openWebChatLayout(activeProject, eligibleSplitProjects));
+  const focusPane = (project: ProjectItem) => {
+    if (projectsRegistry.activeProjectId !== project.id) handleSelectProject(project, { promote: false });
+  };
+  const openSplit = () => {
+    if (layout || !activeProject) return;
+    const next = openWebChatLayout(activeProject, eligibleSplitProjects);
+    if (!next) return;
+    setSplitLayout(next);
+    const secondary = eligibleSplitProjects.find(project => project.id === next.rightProjectId);
+    if (secondary) ensurePaneProject(secondary);
+  };
+  const confirmPaneClose = () => {
+    setPaneCloseProjectId(null);
+    if (!layout || !paneCloseProject) return;
+    const survivorId = layout.leftProjectId === paneCloseProject.id ? layout.rightProjectId : layout.leftProjectId;
+    const survivor = projectsRegistry.projects.find(project => project.id === survivorId);
+    if (!survivor) return;
+    // Select while both slots still exist: focusing an existing pane never reconnects Pi.
+    focusPane(survivor);
+    setSplitLayout(null);
+  };
+  const sidebarOpen = isWebShim() ? webSidebarOpen : state.isSidebarOpen;
+  const toggleSidebar = () => {
+    if (isWebShim()) setWebSidebarOpen(open => !open);
+    else dispatch({ type: 'TOGGLE_SIDEBAR' });
+  };
   const kanbanCwd = activeProject?.path ?? config.workingDirectory;
 
   const terminal = useTerminal({
@@ -1641,10 +1736,10 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="btn-sidebar-toggle"
-            onClick={() => dispatch({ type: 'TOGGLE_SIDEBAR' })}
+            onClick={toggleSidebar}
             title={t('sidebar.toggle')}
             aria-label={t('sidebar.toggle')}
-            aria-expanded={state.isSidebarOpen}
+            aria-expanded={sidebarOpen}
           >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
@@ -1771,12 +1866,13 @@ export const App: React.FC = () => {
             onToggleZen={handleToggleZenMode}
             onSelectDocker={() => { setShowDocker(true); setShowSettings(false); setIsMobileNavOpen(false); }}
             onSelectGitHubIssues={activeProject ? () => { setIsMobileNavOpen(false); setShowGitHubIssues(true); } : undefined}
+            onSelectSplitChat={!layout && !showSettings && !showDocker && canOpenSplit ? openSplit : undefined}
           />
         </div>
       </header>
 
       {/* Workspace Layout: Navigation Drawer + Main Content */}
-      <div className="app-workspace">
+      <div className={`app-workspace${layout ? ' has-web-chat-split' : ''}`}>
         <MobileNavigation
           isOpen={isMobileNavOpen}
           onClose={handleCloseMobileNav}
@@ -1809,9 +1905,9 @@ export const App: React.FC = () => {
             footerControl={webLogoutControl}
           />
 
-          {(state.isSidebarOpen || isMobileNavOpen) && (
+          {(sidebarOpen || isMobileNavOpen) && (
             <SessionSidebar
-              projectIdentity={JSON.stringify([projectsRegistry.activeProjectId, normalizeWorkspaceKey(config.workingDirectory || '')])}
+              projectIdentity={JSON.stringify([projectsRegistry.activeProjectId, normalizeWorkspaceKey(chatCwd || '')])}
               projectName={activeProjectName}
               isSecondaryWorktree={Boolean(activeProject && isSecondary(activeProject.path))}
               onOpenWorktrees={() => setWorktreesOpen(true)}
@@ -1821,6 +1917,7 @@ export const App: React.FC = () => {
               error={state.sessionsError}
               activeSessionId={state.sessionId}
               activeSessionFile={state.sessionFile}
+              contextualSelection={Boolean(layout)}
               onSelectSession={(session) => {
                 setShowDocker(false);
                 handleCloseMobileNav();
@@ -1837,15 +1934,15 @@ export const App: React.FC = () => {
                 if (isMobileNavOpen) {
                   handleCloseMobileNav();
                 } else {
-                  dispatch({ type: 'TOGGLE_SIDEBAR', payload: { isOpen: false } });
+                  toggleSidebar();
                 }
               }}
               locale={preferences.language}
               filesChangesCount={gitChangesCount}
               filesPanel={
                 <FileTree
-                  key={config.workingDirectory ? normalizeWorkspaceKey(config.workingDirectory) : 'empty'}
-                  workingDirectory={config.workingDirectory}
+                  key={chatCwd ? normalizeWorkspaceKey(chatCwd) : 'empty'}
+                  workingDirectory={chatCwd}
                   locale={preferences.language}
                   onOpenFile={openFile}
                   refreshInterval={config.fileTreeRefreshInterval}
@@ -1937,18 +2034,9 @@ export const App: React.FC = () => {
                   <React.Suspense fallback={null}>
                     <McpView
                       servers={globalMcp.servers}
-                      onToggleServer={async (server, enabled) => {
-                        await globalMcp.handleToggleServer(server, enabled, 'global');
-                        void projectMcp.refreshServers();
-                      }}
-                      onToggleAlwaysActive={async (server, alwaysActive) => {
-                        await globalMcp.handleToggleAlwaysActive(server, alwaysActive);
-                        void projectMcp.refreshServers();
-                      }}
-                      onRefresh={async () => {
-                        await globalMcp.refreshServers();
-                        void projectMcp.refreshServers();
-                      }}
+                      onToggleServer={(server, enabled) => globalMcp.handleToggleServer(server, enabled, 'global')}
+                      onToggleAlwaysActive={globalMcp.handleToggleAlwaysActive}
+                      onRefresh={globalMcp.refreshServers}
                       onSaveServer={async (payload) => {
                         const res = await saveMcpServerPi({
                           ...payload,
@@ -1957,7 +2045,6 @@ export const App: React.FC = () => {
                         });
                         if (res.success) {
                           await globalMcp.refreshServers();
-                          void projectMcp.refreshServers();
                           return true;
                         }
                         return false;
@@ -1970,7 +2057,6 @@ export const App: React.FC = () => {
                         });
                         if (res.success) {
                           await globalMcp.refreshServers();
-                          void projectMcp.refreshServers();
                           return true;
                         }
                         return false;
@@ -1985,35 +2071,11 @@ export const App: React.FC = () => {
                   <React.Suspense fallback={null}>
                     <ExtensionsView
                       resources={globalPiResources.resources}
-                      onToggleResource={async (resource, enabled) => {
-                        await globalPiResources.handleToggleResource(resource, enabled, 'global');
-                        void projectPiResources.refreshResources();
-                      }}
-                      onToggleAlwaysActive={async (resource, alwaysActive) => {
-                        await globalPiResources.handleToggleAlwaysActive(resource, alwaysActive);
-                        void projectPiResources.refreshResources();
-                      }}
-                      onRefresh={async () => {
-                        await globalPiResources.refreshResources();
-                        void projectPiResources.refreshResources();
-                      }}
-                      onSaveResource={async (payload, original) => {
-                        const ok = await globalPiResources.handleSaveResource(
-                          { ...payload, scope: 'global', cwd: undefined },
-                          original
-                        );
-                        if (ok) {
-                          void projectPiResources.refreshResources();
-                        }
-                        return ok;
-                      }}
-                      onDeleteResource={async (resource) => {
-                        const ok = await globalPiResources.handleDeleteResource(resource);
-                        if (ok) {
-                          void projectPiResources.refreshResources();
-                        }
-                        return ok;
-                      }}
+                      onToggleResource={(resource, enabled) => globalPiResources.handleToggleResource(resource, enabled, 'global')}
+                      onToggleAlwaysActive={globalPiResources.handleToggleAlwaysActive}
+                      onRefresh={globalPiResources.refreshResources}
+                      onSaveResource={(payload, original) => globalPiResources.handleSaveResource({ ...payload, scope: 'global', cwd: undefined }, original)}
+                      onDeleteResource={globalPiResources.handleDeleteResource}
                       t={t}
                       language={preferences.language}
                       isBusy={isBusy}
@@ -2055,7 +2117,7 @@ export const App: React.FC = () => {
         )}
 
         {/* Error Diagnostics Banner */}
-        {state.lastError && (
+        {!layout && state.lastError && (
           <aside className="error-banner" role="alert">
             <div className="error-banner-content">
               <strong>{t('error.prefix')}</strong> {state.lastError}
@@ -2096,290 +2158,45 @@ export const App: React.FC = () => {
           </aside>
         )}
 
-        <div className="chat-file-drop-zone" data-file-drop-zone>
-        {/* Chat History Viewport */}
-        <div className="chat-container">
-          <section
-            ref={chatViewportRef}
-            onScroll={handleViewportScroll}
-            className={`chat-viewport ${state.messages.length === 0 ? 'is-empty' : 'has-messages'}`}
-            aria-label={t('empty.history_label')}
-            tabIndex={0}
-          >
-          {state.messages.length === 0 ? (
-            <div className="empty-state">
-              <div className="empty-state-icon" aria-hidden="true">
-                <svg
-                  width="48"
-                  height="48"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.5"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                >
-                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-                </svg>
-              </div>
-              <h3 className="empty-state-title">
-                {isConnected
-                  ? t('empty.connected_title')
-                  : isConnecting
-                    ? t('empty.connecting_title')
-                    : state.connectionStatus === 'error'
-                      ? t('empty.error_title')
-                      : t('empty.offline_title')}
-              </h3>
-              <p className="empty-state-description">
-                {isConnected
-                  ? t('empty.connected_desc')
-                  : isConnecting
-                    ? t('empty.connecting_desc')
-                    : state.connectionStatus === 'error'
-                      ? state.lastError || t('empty.error_desc_fallback')
-                      : t('empty.offline_desc')}
-              </p>
-              {canRetryConnection(state.connectionStatus) && (
-                <div className="empty-state-actions">
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={handleRetry}
-                    disabled={isConnecting}
-                  >
-                    {t('empty.retry_button')}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-secondary"
-                    onClick={handleOpenSettings}
-                  >
-                    {t('empty.configure_button')}
-                  </button>
-                </div>
-              )}
-              <div className="empty-state-meta">
-                <span className="meta-badge">{t('empty.meta_strict_lf')}</span>
-                <span className="meta-badge">{t('empty.meta_direct_argv')}</span>
-                <span className="meta-badge">{t('empty.meta_plain_text')}</span>
-                <span className="meta-badge">{t('empty.meta_auto_lifecycle')}</span>
-              </div>
-            </div>
-          ) : (
-            <ul className="message-list">
-              {state.hasMoreMessages && (
-                <li className="load-older-messages-item">
-                  <button
-                    type="button"
-                    className="load-older-messages-btn"
-                    onClick={handleLoadOlderMessages}
-                    disabled={state.isLoadingOlderMessages}
-                    aria-label={t('chat.load_older_messages')}
-                  >
-                    {state.isLoadingOlderMessages ? (
-                      <span className="load-older-spinner" aria-hidden="true" />
-                    ) : null}
-                    <span>
-                      {state.isLoadingOlderMessages
-                        ? t('chat.loading_older_messages')
-                        : t('chat.load_older_messages')}
-                    </span>
-                  </button>
-                </li>
-              )}
-              {groupMessagesByDay(
-                messagesWithDurations.filter((msg) => !isMessageEmpty(msg))
-              ).map(({ message: msg, divider }) => (
-                <React.Fragment key={msg.id}>
-                {divider && (
-                  <li className="message-date-divider">
-                    <time dateTime={divider.day}>
-                      {divider.date.toLocaleDateString(preferences.language, { dateStyle: 'long' })}
-                    </time>
-                  </li>
-                )}
-                <li
-                  className={`message-item message-${msg.role}${msg.isCancelled ? ' message-cancelled' : ''}`}
-                >
-                  <div className="message-header">
-                    <span className="message-role">
-                      {msg.role === 'user'
-                        ? t('message.role_user')
-                        : msg.role === 'assistant'
-                          ? t('message.role_assistant')
-                          : t('message.role_system')}
-                    </span>
-                    {msg.isCancelled && (
-                      <span className="message-badge-cancelled">
-                        {t('message.status_cancelled')}
-                      </span>
-                    )}
-                    {msg.isQueued && (
-                      <span className="message-badge-queued">
-                        {t('message.status_queued')}
-                      </span>
-                    )}
-                    <span className="message-time">
-                      {msg.timestamp}
-                      {msg.role === 'assistant' && (
-                        Boolean(msg.reportedModels?.length) ||
-                        (msg.turnDurationMs !== undefined && !msg.isCancelled && !msg.isStreaming)
-                      ) && (
-                        <span className="message-metadata">
-                          <button
-                            type="button"
-                            className="message-metadata-trigger"
-                            aria-label={t('message.response_details')}
-                            aria-describedby={`response-details-${msg.id}`}
-                            onClick={event => event.currentTarget.focus()}
-                          >
-                            <span className="message-metadata-icon" aria-hidden="true" />
-                          </button>
-                          <span id={`response-details-${msg.id}`} role="tooltip" className="message-metadata-tooltip">
-                            {msg.reportedModels?.length ? (
-                              <span>{t('message.reported_models', { models: formatReportedModels(msg.reportedModels) })}</span>
-                            ) : null}
-                            {msg.turnDurationMs !== undefined && !msg.isCancelled && !msg.isStreaming ? (
-                              <span>{t('message.turn_duration', { seconds: Math.round(msg.turnDurationMs / 100) / 10 })}</span>
-                            ) : null}
-                          </span>
-                        </span>
-                      )}
-                    </span>
-                  </div>
-                  <div className={`message-content message-content-${msg.role}`}>
-                    {msg.role === 'assistant' && msg.blocks && msg.blocks.length > 0 ? (
-                      (() => {
-                        type BlockGroup =
-                          | { type: 'activity'; blocks: (ThinkingBlock | ToolCallBlock)[]; key: string }
-                          | { type: 'text'; text: string; key: string };
-
-                        const groups: BlockGroup[] = [];
-                        let currentActivity: (ThinkingBlock | ToolCallBlock)[] = [];
-                        let activityKey = '';
-
-                        for (let i = 0; i < msg.blocks.length; i++) {
-                          const block = msg.blocks[i];
-                          if (block.type === 'thinking' || block.type === 'tool_call') {
-                            if (currentActivity.length === 0) {
-                              activityKey = `act-${i}`;
-                            }
-                            currentActivity.push(block);
-                          } else if (block.type === 'text') {
-                            if (currentActivity.length > 0) {
-                              groups.push({ type: 'activity', blocks: currentActivity, key: activityKey });
-                              currentActivity = [];
-                            }
-                            groups.push({ type: 'text', text: block.text, key: `text-${i}` });
-                          }
-                        }
-                        if (currentActivity.length > 0) {
-                          groups.push({ type: 'activity', blocks: currentActivity, key: activityKey });
-                        }
-
-                        return groups.map((g) => {
-                          if (g.type === 'activity') {
-                            return (
-                              <ActivityBlocksScrollContainer key={g.key} blocksCount={g.blocks.length}>
-                                {g.blocks.map((b, idx) => {
-                                  if (b.type === 'thinking') {
-                                    return (
-                                      <ThinkingCard
-                                        key={`thinking-${g.key}-${idx}`}
-                                        block={b}
-                                        t={t}
-                                      />
-                                    );
-                                  }
-                                  return (
-                                    <ToolCard
-                                      key={b.id || `tool-${g.key}-${idx}`}
-                                      block={b}
-                                      t={t}
-                                    />
-                                  );
-                                })}
-                              </ActivityBlocksScrollContainer>
-                            );
-                          }
-                          return (
-                            <div key={g.key} style={{ display: 'flex', flexDirection: 'column' }}>
-                              <MarkdownContent
-                                content={g.text}
-                                workingDirectory={config.workingDirectory}
-                                t={t}
-                                onInsertCode={insertCodeIntoPrompt}
-                              />
-                              {preferences.speech?.ttsEnabled && (
-                                <div style={{ marginTop: '4px', alignSelf: 'flex-start' }}>
-                                  <MessageSpeechButton text={g.text} preferences={preferences.speech} messageId={msg.id} />
-                                </div>
-                              )}
-                            </div>
-                          );
-                        });
-                      })()
-                    ) : shouldRenderAsMarkdown(msg.role) ? (
-                      <div style={{ display: 'flex', flexDirection: 'column' }}>
-                        <MarkdownContent content={msg.content} workingDirectory={config.workingDirectory} t={t} onInsertCode={insertCodeIntoPrompt} />
-                        {preferences.speech?.ttsEnabled && msg.role !== 'user' && (
-                          <div style={{ marginTop: '4px', alignSelf: 'flex-start' }}>
-                            <MessageSpeechButton text={msg.content} preferences={preferences.speech} messageId={msg.id} />
-                          </div>
-                        )}
-                      </div>
-                    ) : msg.role === 'user' ? (
-                      <>
-                        {msg.images && msg.images.length > 0 && (
-                          <MessageImageThumbnails images={msg.images} t={t} />
-                        )}
-                        <UserMessageContent content={msg.content} />
-                      </>
-                    ) : (
-                      <>
-                        {msg.images && msg.images.length > 0 && (
-                          <MessageImageThumbnails images={msg.images} t={t} />
-                        )}
-                        <div className="message-literal">{msg.content}</div>
-                      </>
-                    )}
-                    {msg.isStreaming && (
-                      <span
-                        className="streaming-dot"
-                        aria-label={t('message.generating')}
-                      />
-                    )}
-                    {msg.isCancelled && (
-                      <div className="message-cancelled-notice">
-                        <span aria-hidden="true">⏹</span>
-                        <span>{t('message.cancelled_note')}</span>
-                      </div>
-                    )}
-                  </div>
-                </li>
-                </React.Fragment>
-              ))}
-              <li className="scroll-anchor" aria-hidden="true" />
-            </ul>
-          )}
-        </section>
-
-        {showScrollBottom && state.messages.length > 0 && (
-          <button
-            type="button"
-            className="btn-scroll-bottom"
-            onClick={handleScrollToBottom}
-            title={t('chat.scroll_to_bottom')}
-            aria-label={t('chat.scroll_to_bottom')}
-          >
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <polyline points="6 9 12 15 18 9" />
-            </svg>
-          </button>
+        {layout && isMobile && (
+          <div className="web-chat-switcher" role="group" aria-label={t('chat.panes')}>
+            {WEB_CHAT_SLOTS.map(slot => {
+              const project = projectsRegistry.projects.find(item => item.id === projectIdInSlot(layout, slot));
+              if (!project) return null;
+              return <button key={slot} type="button" className="btn btn-secondary btn-sm"
+                aria-pressed={layout.focusedPane === slot} onClick={() => focusPane(project)}>{getProjectDisplayName(project)}</button>;
+            })}
+          </div>
         )}
-      </div>
-
+        {layout ? (
+          <div className="web-chat-layout">
+            {WEB_CHAT_SLOTS.map(slot => {
+              const project = projectsRegistry.projects.find(item => item.id === projectIdInSlot(layout, slot));
+              if (!project) return null;
+              const paneState = multiProjectState.projects[project.id] ?? INITIAL_STATE;
+              const paneConfig = { ...config, workingDirectory: project.path };
+              const focused = layout.focusedPane === slot;
+              return <WebChatPane key={project.id} project={project} config={paneConfig} state={paneState}
+                focused={focused} hidden={isMobile && !focused} dispatch={dispatch}
+                draftsState={draftsState} isConversationCurrent={isConversationCurrent} dialogs={extensionDialogs}
+                language={preferences.language} speech={preferences.speech}
+                profileModalProjectId={profileModalProjectId} onProfileModalOpen={setProfileModalProjectId} onProfileModalClose={closePaneProfileModal}
+                workStyles={runtimeWorkStyles} commands={commandCatalog} helpCommands={visibleCommandCatalog}
+                restoreExtensionPrompts={restoreExtensionPrompts} requestFileTreeRefresh={requestFileTreeRefresh}
+                startConnection={async (target, options) => { await getPaneStartup(project.id).start(target, options); }}
+                requestRetry={() => paneState.connectionStatus === 'connecting' || paneState.isResetting ? { status: 'busy' }
+                  : { status: 'started', result: getPaneStartup(project.id).retry(paneConfig) }}
+                onFocus={() => focusPane(project)} onRequestClose={() => setPaneCloseProjectId(project.id)}
+                onOpenSettings={handleOpenSettings} onToggleZen={handleToggleZenMode}
+                onOpenSubagent={(id, trigger) => subagentController.current?.onClick(id, trigger)} t={t} />;
+            })}
+          </div>
+        ) : (
+        <div className="chat-file-drop-zone" data-file-drop-zone>
+          <ChatTranscript state={state} cwd={chatCwd} language={preferences.language} speech={preferences.speech}
+            scroll={{ chatViewportRef, showScrollBottom, handleViewportScroll, handleScrollToBottom }} messagesWithDurations={messagesWithDurations}
+            handleRetry={handleRetry} handleOpenSettings={handleOpenSettings} handleLoadOlderMessages={handleLoadOlderMessages}
+            insertCodeIntoPrompt={insertCodeIntoPrompt} t={t} />
         <footer className="app-footer" role="contentinfo">
           {activeDialog ? (
             <ExtensionUiPromptBar
@@ -2496,12 +2313,12 @@ export const App: React.FC = () => {
 
               {preferences.speech?.sttEnabled && (
                 <PromptMicButton
+                  key={JSON.stringify([projectsRegistry.activeProjectId, chatCwd, state.sessionId, state.sessionFile, state.runtimeId, state.conversationEpoch])}
                   preferences={preferences.speech}
+                  t={t}
                   onRecordingChange={setIsPromptRecording}
-                  onTranscription={(transcribedText) => {
-                    setPrompt((prev) => (prev ? `${prev} ${transcribedText}` : transcribedText));
-                  }}
-                  disabled={isBusy}
+                  onTranscription={appendTranscription}
+                  disabled={isBusy || (isWebShim() && !composerReady)}
                 />
               )}
             </div>
@@ -2517,7 +2334,10 @@ export const App: React.FC = () => {
               />
             )}
 
-            <PromptControls
+            <ComposerControls
+              key={chatCwd}
+              cwd={chatCwd}
+              profileState={profilesHook}
               mobileOptions={isMobile ? {
                 open: mobilePromptOptionsExpanded,
                 lockedOpen: isPromptRecording,
@@ -2526,10 +2346,6 @@ export const App: React.FC = () => {
               } : undefined}
               gentleMode={isWebShim() && isConnected ? state.gentleMode : null}
               modelInfo={effectiveModelInfo}
-              speechPreferences={preferences.speech}
-              onTranscription={(transcribedText) => {
-                setPrompt((prev) => (prev ? `${prev} ${transcribedText}` : transcribedText));
-              }}
               availableModels={state.availableModels}
               isChangingModel={state.isChangingModel}
               thinkingLevel={state.thinkingLevel}
@@ -2545,26 +2361,7 @@ export const App: React.FC = () => {
               onAbort={handleAbort}
               onSelectModel={handleManualSelectModel}
               onSelectThinkingLevel={handleManualSelectThinkingLevel}
-              mcpServers={projectMcp.servers}
-              mcpActiveCount={projectMcp.activeCount}
-              mcpTotalCount={projectMcp.totalCount}
-              onToggleMcpServer={projectMcp.handleToggleProjectServer}
-              piResources={projectPiResources.resources}
-              piActiveCount={projectPiResources.activeCount}
-              piTotalCount={projectPiResources.totalCount}
-              onTogglePiResource={projectPiResources.handleToggleProjectResource}
-              engramProject={engramProject}
-              cloudStatus={cloudStatus}
-              isCheckingCloud={isCheckingCloud}
-              onCheckCloudStatus={checkCloudStatus}
-              isEnrolling={isEnrolling}
-              onEnrollProject={enrollProject}
-              profiles={profilesHook.profiles}
-              activeProfileName={profilesHook.effectiveActiveProfile}
-              effectiveScope={profilesHook.effectiveScope}
-              isChangingProfile={profilesHook.activatingName !== null}
               onSelectProfile={handleSelectProfile}
-              onCreateProfile={profilesHook.openCreateModal}
               t={t}
             />
           </div>
@@ -2572,6 +2369,7 @@ export const App: React.FC = () => {
           )}
       </footer>
         </div>
+        )}
             </>
           )}
         </main>
@@ -2598,34 +2396,13 @@ export const App: React.FC = () => {
       <React.Suspense fallback={null}>
         <FileViewerModal
           file={viewingFile}
-          workingDirectory={config.workingDirectory}
+          workingDirectory={fileOwnerCwd.current}
           onClose={closeFile}
           locale={preferences.language}
         />
       </React.Suspense>
 
-      {profilesHook.isModalOpen && (
-        <React.Suspense fallback={null}>
-          <ProfileModal
-            isOpen={profilesHook.isModalOpen}
-            isEditing={profilesHook.isEditing}
-            isSaving={profilesHook.isSaving}
-            formData={profilesHook.formData}
-            error={profilesHook.modalError}
-            availableModels={profilesHook.availableModels}
-            categories={profilesHook.categories}
-            agentMeta={profilesHook.agentMeta}
-            cwd={config.workingDirectory}
-            onClose={profilesHook.closeModal}
-            onChangeField={profilesHook.updateFormField}
-            onChangeAgentModel={profilesHook.updateAgentModel}
-            onRemoveAgentOverride={profilesHook.removeAgentOverride}
-            onSave={async (e) => {
-              await profilesHook.handleSaveProfile(e);
-            }}
-          />
-        </React.Suspense>
-      )}
+      {!layout && <ComposerProfileModal cwd={chatCwd} profiles={profilesHook} />}
 
       {isFolderPickerOpen && (
         <React.Suspense fallback={null}>
@@ -2744,6 +2521,17 @@ export const App: React.FC = () => {
         terminalInstanceRef={terminal.terminalInstanceRef}
       />
 
+      {paneCloseProject && (
+        <ConfirmationModal
+          isOpen
+          title={t('chat.close_pane_title', { project: getProjectDisplayName(paneCloseProject) })}
+          message={t('chat.close_pane_message')}
+          confirmLabel={t('action.close')}
+          cancelLabel={t('action.cancel')}
+          onConfirm={confirmPaneClose}
+          onCancel={() => setPaneCloseProjectId(null)}
+        />
+      )}
       <TerminateConfirmationModal
         isOpen={terminal.isTerminateConfirmOpen}
         projectName={activeProjectName || 'Project'}

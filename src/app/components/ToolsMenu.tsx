@@ -18,12 +18,13 @@ interface ToolsMenuProps {
   onToggleZen: () => void;
   onSelectDocker: () => void;
   onSelectGitHubIssues?: () => void;
+  onSelectSplitChat?: () => void;
   buttonRef?: React.RefObject<HTMLButtonElement | null>;
   isOpen?: boolean;
   onOpenChange?: (open: boolean) => void;
 }
 
-export function ToolsMenu({ web, locale, isZenMode, dockerActive = false, onToggleZen, onSelectDocker, onSelectGitHubIssues, buttonRef, isOpen, onOpenChange }: ToolsMenuProps) {
+export function ToolsMenu({ web, locale, isZenMode, dockerActive = false, onToggleZen, onSelectDocker, onSelectGitHubIssues, onSelectSplitChat, buttonRef, isOpen, onOpenChange }: ToolsMenuProps) {
   const [internalOpen, setInternalOpen] = useState(false);
   const open = isOpen ?? internalOpen;
   const wrapperRef = useRef<HTMLDivElement>(null);
@@ -108,6 +109,13 @@ export function ToolsMenu({ web, locale, isZenMode, dockerActive = false, onTogg
               triggerRef.current?.focus();
               onSelectGitHubIssues();
             }}>{translate(locale, 'github_issues.title')}</button>
+          )}
+          {web && onSelectSplitChat && (
+            <button type="button" role="menuitem" tabIndex={-1} onClick={() => {
+              setOpen(false);
+              triggerRef.current?.focus();
+              onSelectSplitChat();
+            }}>{translate(locale, 'chat.open_split')}</button>
           )}
         </div>
       )}

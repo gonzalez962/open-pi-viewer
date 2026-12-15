@@ -3,7 +3,9 @@ import {
   abortPi,
   sendPromptPi,
   type PromptSessionTarget,
+  type WebTurnTarget,
 } from '@infra/bridge';
+import { isWebShim } from '@infra/web-oauth-access';
 import { generatePromptRequestId } from '@core/protocol';
 import { buildCopyAllCodeText, getLastAssistantCodeBlocks } from '@core/markdown';
 import { buildInsertCodeDraft } from '@core/prompt-controls-utils';
@@ -16,7 +18,7 @@ import {
   type ReloadOutcome,
   type ReloadRequest,
 } from '@core/commands';
-import type { ChatAction } from '@core/reducer';
+import type { ChatAction, ProjectChatAction } from '@core/reducer';
 import type { ChatMessage, ImageContent } from '@core/types/messages';
 import { copyText } from '@shared/clipboard';
 import { translate, type SupportedLocale } from '@shared/i18n';
@@ -50,9 +52,37 @@ function buildHelpMarkdown(
   ].join('\n');
 }
 
-export interface UsePromptStateOptions {
+export interface PromptConversation {
   projectId: string | null;
   sessionId: string | null;
+  epoch?: number;
+  target: WebTurnTarget | null;
+}
+
+export type PromptReloadOutcome = ReloadOutcome | { status: 'success'; conversation: PromptConversation };
+export type PromptReloadRequest = Extract<ReloadRequest, { status: 'busy' }> | {
+  status: 'started';
+  result: Promise<PromptReloadOutcome>;
+};
+
+type PromptDrafts = Map<string, {
+  prompt: string;
+  attachedFiles: AttachedFile[];
+  history?: { entries: string[]; index: number; original: string };
+}>;
+
+export function usePromptDrafts() {
+  return useState<PromptDrafts>(() => new Map());
+}
+
+export interface UsePromptStateOptions {
+  draftsState?: ReturnType<typeof usePromptDrafts>;
+  globalShortcuts?: boolean;
+  projectId: string | null;
+  sessionId: string | null;
+  turnTarget?: WebTurnTarget;
+  conversationEpoch?: number;
+  isConversationCurrent?: (projectId: string, sessionId: string | null, epoch: number, runtimeId?: string) => boolean;
   isReadyToSend: boolean;
   isBusy: boolean;
   /**
@@ -72,7 +102,7 @@ export interface UsePromptStateOptions {
    */
   sessionTarget?: PromptSessionTarget | null;
   pendingPromptId: string | null;
-  dispatch: React.Dispatch<ChatAction>;
+  dispatch: React.Dispatch<ProjectChatAction>;
   /**
    * T5a's scroll primitive (`useChatScroll`'s `pinAndJumpToBottom`), injected rather than
    * imported directly so this hook stays inside `features/chat` without reaching into
@@ -95,7 +125,7 @@ export interface UsePromptStateOptions {
    * flow as the header's Retry button (`App.tsx`'s `requestRetry`). Returns 'busy' when a
    * connection/reset is already in progress, otherwise the started attempt's real outcome.
    */
-  onReload: () => ReloadRequest;
+  onReload: (forPrompt?: boolean) => PromptReloadRequest;
   /**
    * Exports the loaded conversation (Issue #59's "/export" client command).
    * Receives the trailing arguments (e.g. "" for default md, "md", "json", or invalid args).
@@ -182,8 +212,13 @@ export function planPromptDispatch({
  * Prompt cluster: the textarea draft, send/abort handlers, and the Enter-to-send key binding.
  */
 export function usePromptState({
+  draftsState,
+  globalShortcuts = true,
   projectId,
   sessionId,
+  turnTarget,
+  conversationEpoch,
+  isConversationCurrent,
   isReadyToSend,
   isBusy,
   canQueue,
@@ -201,15 +236,25 @@ export function usePromptState({
   commands = COMMANDS,
   helpCommands = commands,
 }: UsePromptStateOptions) {
-  const [drafts, setDrafts] = useState<Map<string, {
-    prompt: string;
-    attachedFiles: AttachedFile[];
-    history?: { entries: string[]; index: number; original: string };
-  }>>(() => new Map());
-  const draftKey = JSON.stringify([projectId, sessionId]);
+  const web = isWebShim();
+  const localDrafts = usePromptDrafts();
+  const [drafts, setDrafts] = draftsState ?? localDrafts;
+  const target: WebTurnTarget | null = turnTarget ?? sessionTarget;
+  const conversation: PromptConversation = { projectId, sessionId, epoch: conversationEpoch, target };
+  const draftKey = JSON.stringify([projectId, sessionId, web ? target?.sessionFile : undefined]);
   const draft = drafts.get(draftKey);
   const prompt = draft?.prompt ?? '';
   const attachedFiles = draft?.attachedFiles ?? [];
+  const route = (action: ChatAction, owner = conversation) => {
+    if (!web || !owner.projectId) return dispatch(action);
+    dispatch({ ...action, targetProjectId: owner.projectId, conversation: {
+      sessionId: owner.sessionId, sessionFile: owner.target?.sessionFile,
+      runtimeId: owner.target?.runtimeId, epoch: owner.epoch,
+    } });
+  };
+  const stillOwnsConversation = useCallback(() => !web || !projectId || !isConversationCurrent ||
+    isConversationCurrent(projectId, sessionId, conversationEpoch ?? 0, turnTarget?.runtimeId),
+  [web, projectId, isConversationCurrent, sessionId, conversationEpoch, turnTarget?.runtimeId]);
   const historyCaret = useRef<{ input: HTMLTextAreaElement; backward: boolean } | null>(null);
   useLayoutEffect(() => {
     const caret = historyCaret.current;
@@ -221,22 +266,28 @@ export function usePromptState({
 
   // Capture the identity in each callback so delayed work updates its original draft.
   const setPrompt = useCallback<React.Dispatch<React.SetStateAction<string>>>((update) => {
+    if (!stillOwnsConversation()) return;
     setDrafts((previous) => {
       const current = previous.get(draftKey) ?? { prompt: '', attachedFiles: [] };
       const next = new Map(previous);
       next.set(draftKey, { ...current, history: undefined, prompt: typeof update === 'function' ? update(current.prompt) : update });
       return next;
     });
-  }, [draftKey]);
+  }, [draftKey, stillOwnsConversation]);
+
+  const appendTranscription = useCallback((text: string) => {
+    setPrompt(previous => previous ? `${previous} ${text}` : text);
+  }, [setPrompt]);
 
   const setAttachedFiles = useCallback<React.Dispatch<React.SetStateAction<AttachedFile[]>>>((update) => {
+    if (!stillOwnsConversation()) return;
     setDrafts((previous) => {
       const current = previous.get(draftKey) ?? { prompt: '', attachedFiles: [] };
       const next = new Map(previous);
       next.set(draftKey, { ...current, attachedFiles: typeof update === 'function' ? update(current.attachedFiles) : update });
       return next;
     });
-  }, [draftKey]);
+  }, [draftKey, stillOwnsConversation]);
 
   // Global Alt+C (copy all executable code from the last assistant message with code) /
   // Alt+I (insert its last snippet into the prompt draft) shortcuts (Issue #7). Uses
@@ -244,6 +295,7 @@ export function usePromptState({
   // layouts. All matching/selection logic is pure core (`@core/markdown`); this effect is
   // thin glue wiring it to the DOM and the prompt draft setter.
   useEffect(() => {
+    if (!globalShortcuts) return;
     function handleGlobalCodeShortcut(e: KeyboardEvent) {
       if (!e.altKey || e.ctrlKey || e.metaKey) return;
 
@@ -267,7 +319,7 @@ export function usePromptState({
 
     window.addEventListener('keydown', handleGlobalCodeShortcut);
     return () => window.removeEventListener('keydown', handleGlobalCodeShortcut);
-  }, [messages, setPrompt]);
+  }, [globalShortcuts, messages, setPrompt]);
 
   const addAttachedFiles = (files: AttachedFile[]) => {
     setAttachedFiles((prev) => [...prev, ...files]);
@@ -289,7 +341,7 @@ export function usePromptState({
   const executeClientCommand = (commandId: string, args: string = '') => {
     switch (commandId) {
       case 'clear': {
-        dispatch({ type: 'CLEAR_MESSAGES' });
+        route({ type: 'CLEAR_MESSAGES' });
         return;
       }
       case 'new': {
@@ -310,7 +362,7 @@ export function usePromptState({
         // CONNECT_FAIL dispatch, so a session hydration that replaces the transcript cannot
         // wipe it.
         const notify = (notice: ReloadNotice) =>
-          dispatch({
+          route({
             type: 'ADD_SYSTEM_MESSAGE',
             payload: { content: translate(language, notice.key, notice.params) },
           });
@@ -319,7 +371,7 @@ export function usePromptState({
           notify(describeReloadOutcome(request));
           return;
         }
-        dispatch({
+        route({
           type: 'ADD_SYSTEM_MESSAGE',
           payload: { content: translate(language, 'command_palette.reload_notice') },
         });
@@ -334,7 +386,7 @@ export function usePromptState({
         return;
       }
       case 'help': {
-        dispatch({
+        route({
           type: 'ADD_SYSTEM_MESSAGE',
           payload: { content: buildHelpMarkdown(language, helpCommands) },
         });
@@ -349,6 +401,7 @@ export function usePromptState({
   // exactly as they were in App.tsx (they were never wrapped in useCallback there).
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!stillOwnsConversation()) return;
     const trimmed = prompt.trim();
     const hasAttachments = attachedFiles.length > 0;
     // isReadyToSend and canQueue are mutually exclusive (canQueue requires isBusy, which
@@ -371,14 +424,14 @@ export function usePromptState({
     // Offline: reconnect the same way Retry does, then send. The draft stays until the
     // reconnect succeeds, and nothing is dispatched earlier because the session hydration
     // that follows a reconnect replaces the transcript.
-    let target: PromptSessionTarget | null = sessionTarget;
+    let sendOwner = conversation;
     if (plan.action === 'reconnect_then_send') {
       const notify = (notice: ReloadNotice) =>
-        dispatch({
+        route({
           type: 'ADD_SYSTEM_MESSAGE',
           payload: { content: translate(language, notice.key, notice.params) },
         });
-      const request = onReload();
+      const request = onReload(true);
       if (request.status === 'busy') {
         notify(describeReloadOutcome(request));
         return;
@@ -393,9 +446,18 @@ export function usePromptState({
         notify(describeReloadOutcome(outcome));
         return;
       }
-      // The reconnect re-pinned the bridge to the reconnected session; a target captured
-      // before it may name a session that no longer runs.
-      target = null;
+      // A web retry can hydrate another saved session. Adopt a new runtime only
+      // for the project, session ID and file that own the submitted draft.
+      if ('conversation' in outcome) {
+        const recovered = outcome.conversation;
+        if (recovered.projectId !== projectId || (web && (
+          recovered.sessionId !== sessionId || recovered.target?.sessionFile !== target?.sessionFile
+        ))) return;
+        sendOwner = recovered;
+      } else {
+        if (web) return;
+        sendOwner = { ...conversation, target: null };
+      }
     }
 
     if (plan.action === 'client_command' && plan.commandId) {
@@ -403,6 +465,10 @@ export function usePromptState({
       executeClientCommand(plan.commandId, plan.args ?? '');
       return;
     }
+
+    const stillOwnsSend = () => !web || !sendOwner.projectId || !isConversationCurrent ||
+      isConversationCurrent(sendOwner.projectId, sendOwner.sessionId, sendOwner.epoch ?? 0, sendOwner.target?.runtimeId);
+    if (web && (!sendOwner.target || !stillOwnsSend())) return;
 
     const defaultAttachmentText = attachedFiles.some((f) => f.type === 'image')
       ? '(see attached image)'
@@ -417,14 +483,14 @@ export function usePromptState({
         mimeType: f.mimeType,
       }));
 
-    dispatch({
+    route({
       type: queuing ? 'PROMPT_QUEUED' : 'PROMPT_SUBMIT',
       payload: {
         id: reqId,
         message: trimmed || defaultAttachmentText,
         images: imageAttachments.length > 0 ? imageAttachments : undefined,
       },
-    });
+    }, sendOwner);
 
     const textFiles = attachedFiles.filter((f) => f.type === 'text' && f.content !== undefined);
     let messageToSend = trimmed;
@@ -447,9 +513,10 @@ export function usePromptState({
       messageToSend = '(see attached file)';
     }
 
-    setPrompt('');
-    setAttachedFiles([]);
-    pinAndJumpToBottom();
+    const clearedDraft = { prompt: '', attachedFiles: [] };
+    setDrafts(previous => previous.get(draftKey) === draft ? new Map(previous).set(draftKey, clearedDraft) : previous);
+    // Rehydration already restores the web viewport; the single shell may now show another project.
+    if (!web || plan.action !== 'reconnect_then_send') pinAndJumpToBottom();
 
     try {
       const res = await sendPromptPi(
@@ -458,41 +525,54 @@ export function usePromptState({
         imageAttachments.length > 0 ? imageAttachments : undefined,
         undefined,
         queuing ? 'steer' : undefined,
-        target
+        sendOwner.target
       );
-      if (!res?.id) {
-        throw new Error('Backend response missing required request ID');
+      if (web && !stillOwnsSend()) return;
+      if (web && res.id !== reqId) {
+        route({ type: 'WEB_PROMPT_UNKNOWN', payload: { id: reqId } }, sendOwner);
+        return;
       }
       // An RPC-handled submission is reconciled by its session-scoped activity event,
       // not by the streaming acceptance action. Steers leave the running turn alone.
       if (!queuing && res.handled !== true) {
-        dispatch({
+        route({
           type: 'PROMPT_ACCEPTED',
           payload: { id: res.id },
-        });
+        }, sendOwner);
       }
     } catch (err: unknown) {
+      if (web && !stillOwnsSend()) return;
       const msg = err instanceof Error ? err.message : String(err);
-      dispatch({
+      if (web && ((err instanceof Error && err.name === 'WebIpcDeliveryUnknown') ||
+          /^(Timeout waiting for response to prompt|Subprocess terminated for request|Backend response missing required request ID)/.test(msg))) {
+        route({ type: 'WEB_PROMPT_UNKNOWN', payload: { id: reqId } }, sendOwner);
+        return;
+      }
+      if (web) {
+        setDrafts(previous => previous.get(draftKey) === clearedDraft
+          ? new Map(previous).set(draftKey, { prompt, attachedFiles }) : previous);
+      }
+      route({
         type: queuing ? 'QUEUED_PROMPT_REJECTED' : 'PROMPT_REJECTED',
-        payload: { id: reqId, error: msg },
-      });
+        payload: { id: reqId, error: msg, ...(web ? { recoverable: true } : {}) },
+      }, sendOwner);
     }
   };
 
   const handleAbort = async () => {
-    if (!isBusy) return;
+    if (!isBusy || (web && (!target || !stillOwnsConversation()))) return;
     const targetPromptId = pendingPromptId;
-    dispatch({ type: 'ABORT_CLICKED' });
+    route({ type: 'ABORT_CLICKED' });
     try {
-      await abortPi(undefined, sessionTarget);
-    } catch {
-      // Ignored
+      await abortPi(undefined, target);
+      // Web Pi's scoped settlement is authoritative; a late abort ACK must not
+      // finalize an unrelated or newer turn. Native still uses its legacy cleanup.
+    } catch (err) {
+      if (web && sessionId && target) route({ type: 'WEB_COMMAND_NOTICE', payload: {
+        sessionId, sessionFile: target.sessionFile, content: err instanceof Error ? err.message : String(err),
+      } });
     } finally {
-      dispatch({
-        type: 'ABORT_COMPLETED',
-        payload: { promptId: targetPromptId },
-      });
+      if (!web) route({ type: 'ABORT_COMPLETED', payload: { promptId: targetPromptId } });
     }
   };
 
@@ -535,6 +615,7 @@ export function usePromptState({
   return {
     prompt,
     setPrompt,
+    appendTranscription,
     attachedFiles,
     addAttachedFiles,
     removeAttachedFile,

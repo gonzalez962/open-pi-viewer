@@ -76,7 +76,8 @@ export function getSessionStatus(sessionPath: string): SessionStatus | undefined
 export function setSessionStatus(
   sessionPath: string,
   status: SessionStatus,
-  sessionId?: string | null
+  sessionId?: string | null,
+  owner?: { cwd: string; runtimeId: string }
 ): void {
   const norm = sessionPath ? path.resolve(sessionPath) : '';
   if (!norm) return;
@@ -86,7 +87,7 @@ export function setSessionStatus(
     sessionPath: norm,
     sessionId: sessionId || null,
     status,
-  });
+  }, undefined, owner ? { cwd: owner.cwd, sessionFile: norm, runtimeId: owner.runtimeId } : undefined);
 }
 
 export const sessionParseCache = new Map<string, { mtimeMs: number; size: number; parsed: any }>();

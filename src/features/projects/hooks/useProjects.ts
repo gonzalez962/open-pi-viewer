@@ -19,6 +19,12 @@ import {
   type ProjectsRegistry,
 } from '@features/projects/projects';
 
+export interface WebChatSplitLayout {
+  leftProjectId: string;
+  rightProjectId: string;
+  focusedPane: 'left' | 'right';
+}
+
 export interface UseProjectsOptions {
   /** config.workingDirectory, read to seed the initial registry and as pickDirectoryPi's default path. */
   workingDirectory: string;
@@ -29,6 +35,12 @@ export interface UseProjectsOptions {
   applyWorkingDirectory: (workingDirectory: string) => void;
   /** Optional callback to activate project chat state in multi-project state when a project becomes active. */
   onActivateProject?: (projectId: string) => void;
+  /** The web shell owns pane assignments; visible-project selection changes focus without reconnecting. */
+  webChatSplit?: {
+    layout: WebChatSplitLayout;
+    onChange: (layout: WebChatSplitLayout) => void;
+    onAssign?: (project: ProjectItem) => void;
+  };
 }
 
 interface AddProjectForPathOptions {
@@ -60,11 +72,9 @@ export interface UseProjectsResult {
 }
 
 /**
- * Owns the projects registry and its handlers. Real decision logic (the
- * already-active/isBusy no-op guard on select, and whether removing the active project
- * should switch the working directory) lives in the pure, tested `decideSelectProject`
- * and `decideRemoveProject`; this hook is thin glue between those, storage persistence,
- * and the connection cluster's injected `applyWorkingDirectory`.
+ * Owns project selection and persistence, reusing `decideSelectProject` and
+ * `decideRemoveProject` for registry changes. The optional web split layout
+ * determines whether selection focuses an existing pane or assigns a project to it.
  */
 export function useProjects({
   workingDirectory,
@@ -73,6 +83,7 @@ export function useProjects({
   isBusy,
   applyWorkingDirectory,
   onActivateProject,
+  webChatSplit,
 }: UseProjectsOptions): UseProjectsResult {
   const [projectsRegistry, setProjectsRegistry] = useState<ProjectsRegistry>(
     () => loadProjectsRegistry(undefined, workingDirectory).registry
@@ -80,6 +91,8 @@ export function useProjects({
 
   const projectsRegistryRef = useRef(projectsRegistry);
   projectsRegistryRef.current = projectsRegistry;
+  const splitRef = useRef(webChatSplit);
+  splitRef.current = webChatSplit;
 
   const [projectOrder, setProjectOrder] = useState<string[]>(() => isWebShim() ? loadProjectOrder() : []);
   const projectOrderRef = useRef(projectOrder);
@@ -155,20 +168,43 @@ export function useProjects({
     };
   }, [workingDirectory, onActivateProject]);
 
+  const assignSplitSlot = (projectId: string) => {
+    const split = isWebShim() ? splitRef.current : undefined;
+    if (!split) return;
+    const { layout } = split;
+    const visiblePane = layout.leftProjectId === projectId ? 'left' : layout.rightProjectId === projectId ? 'right' : undefined;
+    if (visiblePane !== layout.focusedPane) {
+      const next: WebChatSplitLayout = visiblePane ? { ...layout, focusedPane: visiblePane }
+        : layout.focusedPane === 'left' ? { ...layout, leftProjectId: projectId } : { ...layout, rightProjectId: projectId };
+      // Keep later selections in the same render batch based on the new assignment.
+      splitRef.current = { ...split, layout: next };
+      split.onChange(next);
+    }
+    return { split, visiblePane };
+  };
+
   const handleSelectProject = useCallback(
     (project: ProjectItem, options?: { promote?: boolean }) => {
       const currentRegistry = projectsRegistryRef.current;
-      if (options?.promote !== false && currentRegistry.projects.some(p => p.id === project.id)) rankProject(project, currentRegistry.projects);
-      const decision = decideSelectProject(currentRegistry, project, isBusy);
-      if (decision.action === 'noop') {
-        return;
+      const split = isWebShim() ? splitRef.current : undefined;
+      const registered = currentRegistry.projects.find(p => p.id === project.id);
+      if (split && !registered) return;
+      const target = split && registered ? registered : project;
+      if (options?.promote !== false && registered) rankProject(target, currentRegistry.projects);
+
+      const decision = decideSelectProject(currentRegistry, target, isBusy);
+      if (decision.action === 'apply') {
+        saveProjectsRegistry(decision.registry);
+        projectsRegistryRef.current = decision.registry;
+        setProjectsRegistry(decision.registry);
+        onActivateProject?.(decision.registry.activeProjectId!);
       }
 
-      saveProjectsRegistry(decision.registry);
-      projectsRegistryRef.current = decision.registry;
-      setProjectsRegistry(decision.registry);
-      onActivateProject?.(decision.registry.activeProjectId!);
-      applyWorkingDirectory(decision.path!);
+      const assignment = assignSplitSlot(target.id);
+      if (!assignment?.visiblePane && decision.action === 'apply') {
+        if (split?.onAssign) split.onAssign(target);
+        else applyWorkingDirectory(decision.path!);
+      }
     },
     [isBusy, applyWorkingDirectory, onActivateProject, rankProject]
   );
@@ -199,7 +235,10 @@ export function useProjects({
 
       rankProject(addedProj, currentRegistry.projects);
       onActivateProject?.(addedProj.id);
-      applyWorkingDirectory(addedProj.path);
+      const assignment = assignSplitSlot(addedProj.id);
+      if (assignment?.split.onAssign) {
+        if (!assignment.visiblePane) assignment.split.onAssign(addedProj);
+      } else applyWorkingDirectory(addedProj.path);
     },
     [workingDirectory, applyWorkingDirectory, onActivateProject, rankProject]
   );
@@ -225,7 +264,11 @@ export function useProjects({
 
       if (decision.applyPath && decision.registry.activeProjectId) {
         onActivateProject?.(decision.registry.activeProjectId);
-        applyWorkingDirectory(decision.applyPath);
+        const split = isWebShim() ? splitRef.current : undefined;
+        const replacement = decision.registry.projects.find(project => project.id === decision.registry.activeProjectId);
+        if (split?.onAssign && replacement) {
+          if (![split.layout.leftProjectId, split.layout.rightProjectId].includes(replacement.id)) split.onAssign(replacement);
+        } else applyWorkingDirectory(decision.applyPath);
       }
     },
     [applyWorkingDirectory, onActivateProject]

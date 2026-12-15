@@ -10,7 +10,10 @@ import {
 } from '@features/chat/session-events';
 import { executeAutoStart } from '@features/chat/hooks/useSessionEvents';
 import { ScopedExtensionUiDialogs } from '@features/chat/hooks/useExtensionUiDialog';
-import { chatReducer, INITIAL_STATE, type ChatAction } from '@core/reducer';
+import {
+  chatReducer, createInitialMultiProjectState, getActiveProjectState, INITIAL_STATE,
+  multiProjectChatReducer, type ChatAction, type MultiProjectAction,
+} from '@core/reducer';
 import type { ConnectConfig } from '@core/types/connection';
 import type { DiscoveredEnvironment } from '@infra/bridge';
 import type {
@@ -31,6 +34,187 @@ import type { ExtensionUiDialogAdapter } from '@core/protocol';
  * `handleEventDispatch` (odd/tasks/architecture-restructure.md, T5d) that has no prior
  * coverage anywhere.
  */
+
+function useWebTransport(t: test.TestContext) {
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { __TAURI_INTERNALS__: { __isWebIpc: true } } });
+  t.after(() => {
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+  });
+}
+
+const left = { cwd: '/a', sessionId: 'chat-a', sessionFile: '/a/chat.jsonl', runtimeId: 'runtime-a' };
+const right = { cwd: '/b', sessionId: 'chat-b', sessionFile: '/b/chat.jsonl', runtimeId: 'runtime-b' };
+
+function openConcurrentChats(options: Partial<ConstructorParameters<typeof SessionEventController>[0]> = {}) {
+  let state = createInitialMultiProjectState('A');
+  const dispatch = (action: MultiProjectAction) => { state = multiProjectChatReducer(state, action); };
+  const focus = (projectId: string) => dispatch({ type: 'SET_ACTIVE_PROJECT', payload: { projectId } });
+  const ready = (projectId: string, identity: typeof left) => {
+    const payload = { ...identity, messages: [] };
+    dispatch({ type: 'SESSION_READY', targetProjectId: projectId, payload });
+  };
+  ready('A', left);
+  ready('B', right);
+  const notifications: unknown[] = [];
+  const controller = new SessionEventController({
+    getCurrentConfig: () => ({ nodePath: 'node', piEntrypoint: 'pi.js', workingDirectory: state.activeProjectId === 'A' ? left.cwd : right.cwd }),
+    getCurrentSessionId: () => getActiveProjectState(state).sessionId,
+    getProjectSessionId: project => state.projects[project]?.sessionId ?? null,
+    resolveTargetProjectId: cwd => cwd === left.cwd ? 'A' : cwd === right.cwd ? 'B' : cwd ? undefined : state.activeProjectId ?? undefined,
+    dispatch,
+    notifyAppEventFn: event => { notifications.push(event); },
+    ...options,
+  });
+  const view = () => {
+    const selected = getActiveProjectState(state);
+    return {
+      status: selected.connectionStatus, activity: selected.agentActivity,
+      messages: selected.messages.map(({ content }) => content),
+    };
+  };
+  return { controller, focus, ready, view, notifications };
+}
+
+test('web split S3.1: only the matching session and runtime can update a streaming transcript after focus or runtime changes', (t) => {
+  useWebTransport(t);
+  const { controller, focus, ready, view, notifications } = openConcurrentChats();
+  const start = (owner: typeof left, text: string) => controller.handleEvent({
+    type: 'message_start', ...owner, message: { id: text, role: 'assistant', content: text },
+  });
+  const delta = (owner: Partial<typeof left>, text: string) => controller.handleEvent({
+    type: 'message_update', ...owner, assistantMessageEvent: { type: 'text_delta', delta: text },
+  });
+  const streaming = (text: string) => ({ status: 'connected', activity: 'busy', messages: [text] });
+
+  start(left, 'A:');
+  focus('B');
+  start(right, 'B:');
+  delta(left, ' first');
+  delta(right, ' first');
+  delta({}, ' owner missing');
+  delta({ ...right, cwd: '/unregistered' }, ' unknown project');
+  delta({ ...right, sessionFile: '/b/sibling.jsonl' }, ' crossed file');
+  const bBeforeReplacement = view();
+  focus('A');
+  const aBeforeReplacement = view();
+
+  // The same durable session has a different live Pi process now.
+  const replacement = { ...left, runtimeId: 'replacement-a' };
+  ready('A', replacement);
+  start(replacement, 'A2:');
+  delta(replacement, ' current');
+  delta(left, ' from retired process');
+  controller.handleStatusChange({ ...left, state: 'disconnected', label: 'Disconnected', detail: 'Retired process exited' });
+  const aAfterReplacement = view();
+  focus('B');
+  delta(right, ' still running');
+  assert.deepEqual({ bBeforeReplacement, aBeforeReplacement, aAfterReplacement, bAfterReplacement: view(), notifications }, {
+    bBeforeReplacement: streaming('B: first'), aBeforeReplacement: streaming('A: first'),
+    aAfterReplacement: streaming('A2: current'), bAfterReplacement: streaming('B: first still running'), notifications: [],
+  });
+});
+
+test('web split S3.1 preserve: an owned background request still emits project attention without stealing focus', async (t) => {
+  useWebTransport(t);
+  const attention: Array<{ projectId?: string; sessionId?: string; type: string }> = [];
+  const router = new ScopedExtensionUiDialogs();
+  const { controller, focus, view } = openConcurrentChats({
+    dialogAdapter: router.asAdapter(),
+    sendExtensionUiResponseFn: async ({ id }) => ({ id, success: true }),
+    onAttention: ({ projectId, sessionId, type }) => { attention.push({ projectId, sessionId, type }); },
+  });
+  focus('B');
+  controller.handleEvent({ type: 'extension_ui_request', ...left, id: 'background', method: 'confirm' });
+  const observed = { attention, other: view(), onLeft: router.forOwner(left).getActiveDialog()?.request.id,
+    onRight: router.forOwner(right).getActiveDialog() };
+  router.cancelPending();
+  assert.deepEqual(observed, {
+    attention: [{ projectId: 'A', sessionId: left.sessionId, type: 'waiting_input' }],
+    other: { status: 'connected', activity: 'idle', messages: [] }, onLeft: 'background', onRight: null,
+  });
+});
+
+test('web split S3.1: live and restored approvals use their originating runtime, even when one reply fails', async (t) => {
+  useWebTransport(t);
+  const router = new ScopedExtensionUiDialogs();
+  t.after(() => { router.cancelPending(); });
+  const responses: Array<ExtensionUiResponsePayload & { runtimeId?: string }> = [];
+  const { controller, focus, view } = openConcurrentChats({
+    dialogAdapter: router.asAdapter(),
+    sendExtensionUiResponseFn: async payload => {
+      responses.push(payload);
+      if (payload.cwd === left.cwd) throw new Error('No pending extension UI request for this session and ID');
+      return { id: payload.id, success: true };
+    },
+  });
+  const live = controller.handleExtensionUiRequest({
+    type: 'extension_ui_request', ...left, id: 'approval', method: 'select', options: ['A'],
+  });
+  focus('B');
+  controller.handleEvent({
+    type: 'runtime_snapshot', ...right, activity: 'waiting', messages: [],
+    pendingExtensionPrompts: [{ type: 'extension_ui_request', id: 'approval', method: 'confirm' }],
+  });
+  const resolve = (identity: typeof left, value: string | boolean) => {
+    const queue = router.forOwner(identity);
+    const dialog = queue.getActiveDialog();
+    return {
+      runtimeId: dialog?.request.runtimeId,
+      resolved: dialog ? queue.resolveByItemKey(dialog.itemKey, value) : false,
+      stillPending: queue.getActiveDialog() !== null,
+    };
+  };
+  const a = resolve(left, 'A');
+  await live;
+  const bBeforeReply = view();
+  focus('A');
+  const aAfterReply = view();
+  const b = resolve(right, false);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.deepEqual({ a, b, aAfterReply, bBeforeReply, responses }, {
+    a: { runtimeId: left.runtimeId, resolved: true, stillPending: false },
+    b: { runtimeId: right.runtimeId, resolved: true, stillPending: false },
+    aAfterReply: { status: 'connected', activity: 'idle', messages: ['Could not send the extension dialog reply to the originating Pi session.'] },
+    bBeforeReply: { status: 'connected', activity: 'busy', messages: [] },
+    responses: [
+      { id: 'approval', method: 'select', value: 'A', cwd: left.cwd, sessionFile: left.sessionFile, runtimeId: left.runtimeId },
+      { id: 'approval', method: 'confirm', confirmed: false, cwd: right.cwd, sessionFile: right.sessionFile, runtimeId: right.runtimeId },
+    ],
+  });
+});
+
+test('web split S3.1: adapter failure cancels only the requesting runtime and leaves the other approval pending', async (t) => {
+  useWebTransport(t);
+  const router = new ScopedExtensionUiDialogs();
+  t.after(() => { router.cancelPending(); });
+  const adapter = router.asAdapter();
+  const responses: Array<ExtensionUiResponsePayload & { runtimeId?: string }> = [];
+  const { controller, focus } = openConcurrentChats({
+    dialogAdapter: {
+      ...adapter,
+      select: () => Promise.reject(new Error('Approval view unavailable')),
+    },
+    sendExtensionUiResponseFn: async payload => { responses.push(payload); return { id: payload.id, success: true }; },
+  });
+  const a = controller.handleExtensionUiRequest({ type: 'extension_ui_request', ...left, id: 'same-id', method: 'select', options: ['A'] });
+  focus('B');
+  const b = controller.handleExtensionUiRequest({ type: 'extension_ui_request', ...right, id: 'same-id', method: 'input' });
+  await a;
+  const queue = router.forOwner(right);
+  const dialog = queue.getActiveDialog();
+  if (dialog) queue.cancelByItemKey(dialog.itemKey);
+  else router.cancelPending();
+  await b;
+  assert.deepEqual({ pendingBeforeDismiss: dialog?.request.id, pendingAfterDismiss: queue.getActiveDialog(), responses }, {
+    pendingBeforeDismiss: 'same-id', pendingAfterDismiss: null,
+    responses: [
+      { id: 'same-id', method: 'select', cancelled: true, cwd: left.cwd, sessionFile: left.sessionFile, runtimeId: left.runtimeId },
+      { id: 'same-id', method: 'input', cancelled: true, cwd: right.cwd, sessionFile: right.sessionFile, runtimeId: right.runtimeId },
+    ],
+  });
+});
 
 test('web handled command updates only the owner’s live composer without an agent completion', () => {
   let state = chatReducer(INITIAL_STATE, { type: 'SESSION_READY', payload: {
@@ -125,12 +309,7 @@ test('S1.2: snapshot restoration retains session identity and response owner', a
 });
 
 test('web timed dialog ignores stale restore and sends nothing when the local queue expires', async (t) => {
-  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
-  Object.defineProperty(globalThis, 'window', { configurable: true, value: { __TAURI_INTERNALS__: { __isWebIpc: true } } });
-  t.after(() => {
-    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
-    else Reflect.deleteProperty(globalThis, 'window');
-  });
+  useWebTransport(t);
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const origin = { cwd: '/repo', sessionId: 'one', sessionFile: '/repo/one.jsonl' };
   const router = new ScopedExtensionUiDialogs();

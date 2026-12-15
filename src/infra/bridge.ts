@@ -198,6 +198,7 @@ export interface BridgeStatusPayload {
   cwd?: string | null;
   sessionId?: string | null;
   sessionFile?: string | null;
+  runtimeId?: string;
 }
 
 export interface BridgeErrorPayload {
@@ -315,6 +316,11 @@ export interface PromptImageAttachment {
  */
 export type PromptStreamingBehavior = 'steer' | 'followUp';
 
+/** Exact web session binding; a runtime ID pins commands to one running Pi. */
+export interface WebTurnTarget extends PromptSessionTarget {
+  runtimeId?: string;
+}
+
 export interface SendPromptPayload {
   id: string;
   message: string;
@@ -324,6 +330,8 @@ export interface SendPromptPayload {
   cwd?: string;
   /** Web only: session file the prompt belongs to. */
   sessionFile?: string;
+  /** Web only: the running Pi instance the prompt belongs to. */
+  runtimeId?: string;
 }
 
 /** The session a prompt or abort is aimed at: the one shown on screen. */
@@ -345,7 +353,7 @@ export function buildSendPromptArgs(
   message: string,
   images?: PromptImageAttachment[],
   streamingBehavior?: PromptStreamingBehavior,
-  target?: PromptSessionTarget | null
+  target?: WebTurnTarget | null
 ): SendPromptArgs {
   return {
     payload: {
@@ -354,6 +362,7 @@ export function buildSendPromptArgs(
       ...(images && images.length > 0 ? { images } : {}),
       ...(streamingBehavior ? { streamingBehavior } : {}),
       ...(target ? { cwd: target.cwd, sessionFile: target.sessionFile } : {}),
+      ...(target?.runtimeId !== undefined ? { runtimeId: target.runtimeId } : {}),
     },
   };
 }
@@ -371,7 +380,7 @@ export async function sendPromptPi(
     | (<T>(cmd: string, args?: Record<string, unknown>) => Promise<T>),
   invokeFnParam?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>,
   streamingBehavior?: PromptStreamingBehavior,
-  target?: PromptSessionTarget | null
+  target?: WebTurnTarget | null
 ): Promise<SendPromptResult> {
   let images: PromptImageAttachment[] | undefined;
   let invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke;
@@ -390,12 +399,11 @@ export async function sendPromptPi(
     throw new Error('Desktop runtime unavailable: cannot send prompt outside Tauri');
   }
 
+  const web = isWebShim();
+  if (!web && target?.runtimeId !== undefined) throw new Error('Explicit turn targets require the web viewer');
   // Only the web bridge routes by session; desktop keeps its own active session.
-  const args = buildSendPromptArgs(id, message, images, streamingBehavior, isWebShim() ? target : null);
-  const result = await invokeFn<SendPromptResult>(
-    'send_prompt',
-    args as unknown as Record<string, unknown>
-  );
+  const args = buildSendPromptArgs(id, message, images, streamingBehavior, web ? target : null);
+  const result = await invokeFn<SendPromptResult>('send_prompt', args as unknown as Record<string, unknown>);
 
   if (!result || typeof result !== 'object' || !result.id) {
     throw new Error('Backend response missing required request ID');
@@ -427,9 +435,10 @@ export async function sendExtensionUiResponsePi(
     throw new Error('Extension UI response missing required request ID');
   }
 
+  const { runtimeId, ...nativePayload } = payload;
   const result = await invokeFn<SendExtensionUiResponseResult>(
     'send_extension_ui_response',
-    { payload }
+    { payload: runtimeId !== undefined && !isWebShim() ? nativePayload : payload }
   );
 
   if (!result || typeof result !== 'object' || !result.id) {
@@ -444,17 +453,16 @@ export async function sendExtensionUiResponsePi(
  */
 export async function abortPi(
   invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke,
-  target?: PromptSessionTarget | null
+  target?: WebTurnTarget | null
 ): Promise<void> {
+  const web = isWebShim();
+  if (!web && target?.runtimeId !== undefined) throw new Error('Explicit turn targets require the web viewer');
   if (!isTauri() && invokeFn === invoke) {
     return;
   }
 
-  if (target && isWebShim()) {
-    await invokeFn('abort', { payload: { sessionFile: target.sessionFile } });
-    return;
-  }
-  await invokeFn('abort');
+  if (web && target) await invokeFn('abort', { payload: target });
+  else await invokeFn('abort');
 }
 
 /**
@@ -508,6 +516,7 @@ export async function listSessionsPi(
 export interface SwitchSessionOptions {
   loadAll?: boolean;
   limit?: number;
+  workingDirectory?: string;
 }
 
 /**
@@ -536,13 +545,7 @@ export async function switchSessionPi(
     throw new Error('Desktop runtime unavailable: cannot switch session outside Tauri');
   }
 
-  const payload: Record<string, unknown> = { sessionPath };
-  if (options?.loadAll !== undefined) payload.loadAll = options.loadAll;
-  if (options?.limit !== undefined) payload.limit = options.limit;
-
-  return await invokeFn<SwitchSessionResult>('switch_session', {
-    payload,
-  });
+  return invokeSessionSelection(sessionPath, options, invokeFn);
 }
 
 /**
@@ -553,22 +556,41 @@ export async function loadSessionMessagesPi(
   options?: SwitchSessionOptions,
   invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke
 ): Promise<SwitchSessionResult> {
-  return await switchSessionPi(sessionPath, options, invokeFn);
+  if (!isWebShim()) return switchSessionPi(sessionPath, options, invokeFn);
+  return invokeSessionSelection(sessionPath, options, invokeFn, true);
+}
+
+function invokeSessionSelection(
+  sessionPath: string,
+  options: SwitchSessionOptions | undefined,
+  invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>,
+  readOnly = false,
+): Promise<SwitchSessionResult> {
+  const payload: Record<string, unknown> = { sessionPath };
+  if (options?.loadAll !== undefined) payload.loadAll = options.loadAll;
+  if (options?.limit !== undefined) payload.limit = options.limit;
+  if (isWebShim() && options?.workingDirectory !== undefined) payload.workingDirectory = options.workingDirectory;
+  if (readOnly) payload.readOnly = true;
+  return invokeFn<SwitchSessionResult>('switch_session', { payload });
 }
 
 /**
  * Delete a session file from disk via Tauri IPC.
  */
+type SessionMutationOwner = Pick<WebTurnTarget, 'cwd' | 'runtimeId'>;
+
 export async function deleteSessionPi(
   sessionPath: string,
-  invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke
+  invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke,
+  owner?: SessionMutationOwner,
 ): Promise<DeleteSessionResult> {
   if (!isTauri() && invokeFn === invoke) {
     throw new Error('Desktop runtime unavailable: cannot delete session outside Tauri');
   }
 
+  if (owner && !isWebShim()) throw new Error('Explicit session owners require the web viewer');
   return await invokeFn<DeleteSessionResult>('delete_session', {
-    payload: { sessionPath },
+    payload: { sessionPath, ...owner },
   });
 }
 
@@ -580,14 +602,16 @@ export async function deleteSessionPi(
 export async function renameSessionPi(
   sessionPath: string,
   name: string,
-  invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke
+  invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke,
+  owner?: SessionMutationOwner,
 ): Promise<SessionSummary> {
   if (!isTauri() && invokeFn === invoke) {
     throw new Error('Desktop runtime unavailable: cannot rename session outside Tauri');
   }
 
+  if (owner && !isWebShim()) throw new Error('Explicit session owners require the web viewer');
   return await invokeFn<SessionSummary>('rename_session', {
-    payload: { sessionPath, name },
+    payload: { sessionPath, name, ...owner },
   });
 }
 
@@ -862,13 +886,15 @@ export async function getAvailableModelsPi(
 export async function setModelPi(
   provider: string,
   modelId: string,
-  invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke
+  invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke,
+  target?: WebTurnTarget,
 ): Promise<ModelInfo> {
   if (!isTauri() && invokeFn === invoke) {
     throw new Error('Desktop runtime unavailable: cannot set model outside Tauri');
   }
 
-  return await invokeFn<ModelInfo>('set_model', { provider, modelId });
+  if (target && !isWebShim()) throw new Error('Explicit turn targets require the web viewer');
+  return await invokeFn<ModelInfo>('set_model', { ...target, provider, modelId });
 }
 
 /**
@@ -895,13 +921,15 @@ export async function getAvailableThinkingLevelsPi(
  */
 export async function setThinkingLevelPi(
   level: ThinkingLevel,
-  invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke
+  invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke,
+  target?: WebTurnTarget,
 ): Promise<void> {
   if (!isTauri() && invokeFn === invoke) {
     return;
   }
 
-  await invokeFn('set_thinking_level', { level });
+  if (target && !isWebShim()) throw new Error('Explicit turn targets require the web viewer');
+  await invokeFn('set_thinking_level', { ...target, level });
 }
 
 /**

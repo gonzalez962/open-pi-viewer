@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
+import { createInitialMultiProjectState, INITIAL_STATE, multiProjectChatReducer } from '@core/reducer';
 import { DefaultDirectorySetupModal } from '@features/projects/components/DefaultDirectorySetupModal';
 import {
   pickDirectoryPi,
@@ -31,6 +32,7 @@ import {
   ProjectItem,
   PROJECTS_STORAGE_KEY,
   ProjectsRegistry,
+  queueProjectsWrite,
   removeProject,
   saveProjectsRegistry,
   setActiveProject,
@@ -1736,6 +1738,131 @@ test('useProjects: handleSelectProject calls onActivateProject and applyWorkingD
   hookResult.handleSelectProject(proj2);
   assert.strictEqual(activatedId, null, 'Selecting already-active project must NOT call onActivateProject');
   assert.strictEqual(appliedPath, null, 'Selecting already-active project must NOT call applyWorkingDirectory');
+});
+
+test('S4.1: selecting projects focuses visible panes and replaces only the focused pane while B works', async (t) => {
+  const storage = createMockStorage();
+  const [a, b, c] = ['A', 'B', 'C'].map(id => ({
+    id, path: `/workspace/${id}`, createdAt: '2026-01-01', lastOpenedAt: '2026-01-01',
+  }));
+  const registry: ProjectsRegistry = { activeProjectId: a.id, projects: [a, b, c] };
+  storage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify(registry));
+
+  const previousWindow = globalThis.window;
+  const rpc: string[] = [];
+  globalThis.window = {
+    localStorage: storage,
+    __IS_WEB_IPC__: true,
+    __TAURI_INTERNALS__: { invoke: async (cmd: string) => { rpc.push(cmd); return {}; } },
+  } as unknown as Window & typeof globalThis;
+  t.after(() => {
+    if (previousWindow === undefined) Reflect.deleteProperty(globalThis, 'window');
+    else globalThis.window = previousWindow;
+  });
+
+  const runningB = {
+    sessionId: 'session-b', sessionFile: '/sessions/b.jsonl', runtimeId: 'runtime-b',
+    agentActivity: 'busy', connectionStatus: 'connected',
+  } as const;
+  let chats = multiProjectChatReducer(createInitialMultiProjectState(a.id), {
+    type: 'INIT_PROJECT_STATE', payload: { projectId: b.id, state: { ...INITIAL_STATE, ...runningB } },
+  });
+
+  // The shell supplies the assignments; only the real selection handler changes them.
+  type SplitLayout = { leftProjectId: string; rightProjectId: string; focusedPane: 'left' | 'right' };
+  let layout: SplitLayout = { leftProjectId: a.id, rightProjectId: b.id, focusedPane: 'left' };
+  const activations: string[] = [];
+  const appliedPaths: string[] = [];
+  let hook!: UseProjectsResult;
+  function Harness() {
+    const options = {
+      workingDirectory: a.path,
+      isBusy: true,
+      webChatSplit: { layout, onChange: (next: SplitLayout) => { layout = next; } },
+      applyWorkingDirectory: (path: string) => { appliedPaths.push(path); },
+      onActivateProject: (projectId: string) => {
+        activations.push(projectId);
+        chats = multiProjectChatReducer(chats, { type: 'SET_ACTIVE_PROJECT', payload: { projectId } });
+      },
+    };
+    hook = useProjects(options);
+    return null;
+  }
+
+  renderToStaticMarkup(React.createElement(Harness));
+  const transitions = [b, c, a].map(project => {
+    hook.handleSelectProject(project);
+    renderToStaticMarkup(React.createElement(Harness));
+    const background = chats.projects[b.id];
+    return {
+      layout: { ...layout },
+      dockProjectId: hook.projectsRegistry.activeProjectId,
+      chatProjectId: chats.activeProjectId,
+      activated: activations.splice(0),
+      appliedPaths: appliedPaths.splice(0),
+      b: background && {
+        sessionId: background.sessionId, sessionFile: background.sessionFile, runtimeId: background.runtimeId,
+        agentActivity: background.agentActivity, connectionStatus: background.connectionStatus,
+      },
+    };
+  });
+  await queueProjectsWrite(async () => {});
+
+  assert.deepStrictEqual({ transitions, lifecycleCommands: rpc.filter(cmd => ['abort', 'disconnect', 'stop_session'].includes(cmd)) }, {
+    transitions: [
+      {
+        layout: { leftProjectId: a.id, rightProjectId: b.id, focusedPane: 'right' },
+        dockProjectId: b.id, chatProjectId: b.id, activated: [b.id], appliedPaths: [], b: runningB,
+      },
+      {
+        layout: { leftProjectId: a.id, rightProjectId: c.id, focusedPane: 'right' },
+        dockProjectId: c.id, chatProjectId: c.id, activated: [c.id], appliedPaths: [c.path], b: runningB,
+      },
+      {
+        layout: { leftProjectId: a.id, rightProjectId: c.id, focusedPane: 'left' },
+        dockProjectId: a.id, chatProjectId: a.id, activated: [a.id], appliedPaths: [], b: runningB,
+      },
+    ],
+    lifecycleCommands: [],
+  });
+});
+
+test('S4.1 PRESERVE: single-pane web selection still applies a different project once while busy', async (t) => {
+  const storage = createMockStorage();
+  const previousWindow = globalThis.window;
+  globalThis.window = {
+    localStorage: storage,
+    __IS_WEB_IPC__: true,
+    __TAURI_INTERNALS__: { invoke: async () => ({}) },
+  } as unknown as Window & typeof globalThis;
+  t.after(() => {
+    if (previousWindow === undefined) Reflect.deleteProperty(globalThis, 'window');
+    else globalThis.window = previousWindow;
+  });
+  const initial = addProject({ projects: [], activeProjectId: null }, '/workspace/A');
+  const other = addProject(initial.registry, '/workspace/B', undefined, { activate: false });
+  assert.deepStrictEqual(saveProjectsRegistry(other.registry, storage), { success: true });
+  const activations: string[] = [];
+  const appliedPaths: string[] = [];
+  let hook!: UseProjectsResult;
+  function Harness() {
+    hook = useProjects({
+      workingDirectory: initial.project.path,
+      isBusy: true,
+      applyWorkingDirectory: (path) => { appliedPaths.push(path); },
+      onActivateProject: (projectId) => { activations.push(projectId); },
+    });
+    return null;
+  }
+
+  renderToStaticMarkup(React.createElement(Harness));
+  hook.handleSelectProject(other.project);
+  hook.handleSelectProject(other.project);
+  await queueProjectsWrite(async () => {});
+
+  assert.deepStrictEqual(activations, [other.project.id]);
+  assert.deepStrictEqual(appliedPaths, [other.project.path]);
+  assert.strictEqual(loadProjectsRegistry(storage).registry.activeProjectId, other.project.id);
 });
 
 test('sidebar removal S1.2: canonical cwd discovery leaves a removed project out until an explicit add', async (t) => {

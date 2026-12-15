@@ -47,10 +47,20 @@ export function removeSseClient(res: ServerResponse): void {
   syncHeartbeat();
 }
 
-export function broadcastSse(event: string, payload: any, owner?: string): void {
+/** Web runtime metadata is additive to the SSE envelope, never to the legacy payload. */
+export interface RuntimeEventMetadata {
+  runtimeId: string;
+  sequence?: number;
+  cwd?: string;
+  sessionFile?: string | null;
+  assistantMessageId?: string;
+  requestId?: string;
+}
+
+export function broadcastSse(event: string, payload: any, owner?: string, runtime?: RuntimeEventMetadata): void {
   // Authentication prompts must never fall back to the shared event stream.
   if (event === 'pi://oauth-event' && !owner) return;
-  const data = `data: ${JSON.stringify({ event, payload })}\n\n`;
+  const data = `data: ${JSON.stringify({ event, payload, ...(runtime ? { runtime } : {}) })}\n\n`;
   for (const [client, session] of sseClients) {
     if (owner && (owner !== session.owner || (session.authorized && !session.authorized()))) continue;
     try {

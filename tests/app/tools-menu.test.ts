@@ -22,7 +22,7 @@ for (const web of [false, true]) {
     const html = renderToStaticMarkup(React.createElement(ToolsMenu, {
       web, locale: 'en', isOpen: true, isZenMode: false,
       onToggleZen: () => {}, onSelectDocker: () => {},
-    } as any));
+    }));
     assert.match(html, /<button\b[^>]*aria-haspopup="menu"/);
     assert.match(html, /aria-expanded="true"/);
     assert.match(html, /role="menu"/);
@@ -39,4 +39,15 @@ test('S3.1 desktop Tools does not expose an Issues launcher', async () => {
   }));
   assert.match(html, /role="menuitem"[^>]*>[^<]*Zen/i, 'the desktop menu is open');
   assert.doesNotMatch(html, /issues/i);
+});
+
+test('S1 preserve: an existing web Issues action still appears alongside Zen and Docker', async () => {
+  const { ToolsMenu } = await import('@app/components/ToolsMenu');
+  const html = renderToStaticMarkup(React.createElement(ToolsMenu, {
+    web: true, locale: 'en', isOpen: true, isZenMode: false,
+    onToggleZen: () => {}, onSelectDocker: () => {}, onSelectGitHubIssues: () => {},
+  }));
+  for (const label of ['Zen', 'Docker', 'GitHub Issues']) {
+    assert.match(html, new RegExp(`role="menuitem"[^>]*>[^<]*${label}`));
+  }
 });

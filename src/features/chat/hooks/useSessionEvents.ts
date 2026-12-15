@@ -10,10 +10,11 @@ import {
 } from '@infra/bridge';
 import { SessionEventController, shouldRefreshWorkspaceOnEvent, type PendingPromptSnapshot, type ProjectAttentionEvent } from '@features/chat/session-events';
 import type { ExtensionUiDialogAdapter } from '@core/protocol';
-import type { ChatAction } from '@core/reducer';
+import type { ChatAction, ProjectChatAction } from '@core/reducer';
+import type { ChatSessionState } from '@core/types/chat-state';
 import type { ConnectConfig } from '@core/types/connection';
 import type { ExtensionUiRequest } from '@core/types/events';
-import { isWindowsPath, normalizeWorkingDirectory } from '@core/session';
+import { isSameProjectPath } from '@core/project-registry';
 
 export interface ProjectItem {
   id: string;
@@ -21,18 +22,6 @@ export interface ProjectItem {
   customName?: string;
   createdAt?: string;
   lastOpenedAt?: string;
-}
-
-function isSameProjectPath(pathA: string, pathB: string): boolean {
-  const normA = normalizeWorkingDirectory(pathA);
-  const normB = normalizeWorkingDirectory(pathB);
-  if (!normA && !normB) return true;
-  if (!normA || !normB) return false;
-  if (normA === normB) return true;
-  if (isWindowsPath(normA) && isWindowsPath(normB)) {
-    return normA.toLowerCase() === normB.toLowerCase();
-  }
-  return false;
 }
 
 function findProjectByCwd(
@@ -68,10 +57,11 @@ export interface UseSessionEventsOptions {
   /** Fresh every render, same reasoning as `config`. */
   sessionId: string | null;
   projectSessionIds?: Record<string, string | null>;
+  projectConversations?: Record<string, ChatSessionState>;
   projects?: ProjectItem[];
   activeProjectId?: string | null;
   onAttention?: (event: ProjectAttentionEvent) => boolean | void;
-  dispatch: (action: ChatAction & { targetProjectId?: string }) => void;
+  dispatch: (action: ProjectChatAction) => void;
   /**
    * Real branching this hook must not import the workspace feature to perform (T5 plan:
    * "the session-events hook must take an onWorkspaceChanged callback"). App.tsx wires
@@ -291,6 +281,7 @@ export function useSessionEvents({
   config,
   sessionId,
   projectSessionIds,
+  projectConversations,
   projects,
   activeProjectId,
   onAttention,
@@ -312,6 +303,8 @@ export function useSessionEvents({
   sessionIdRef.current = sessionId;
   const projectSessionIdsRef = useRef(projectSessionIds);
   projectSessionIdsRef.current = projectSessionIds;
+  const projectConversationsRef = useRef(projectConversations);
+  projectConversationsRef.current = projectConversations;
   const projectsRef = useRef<ProjectItem[]>(projects ?? []);
   projectsRef.current = projects ?? [];
   const activeProjectIdRef = useRef<string | null>(activeProjectId ?? null);
@@ -322,7 +315,7 @@ export function useSessionEvents({
   dialogAdapterRef.current = dialogAdapter;
 
   // Wrapped event dispatcher to reactively trigger workspace updates upon tool completion.
-  const handleEventDispatch = (action: ChatAction & { targetProjectId?: string }) => {
+  const handleEventDispatch = (action: ProjectChatAction) => {
     dispatch(action);
     if (shouldRefreshWorkspaceOnEvent(action)) {
       onWorkspaceChanged();
@@ -340,6 +333,7 @@ export function useSessionEvents({
       getProjectSessionId: (projectId) => projectSessionIdsRef.current
         ? projectSessionIdsRef.current[projectId] ?? null
         : sessionIdRef.current,
+      getProjectConversation: projectId => projectConversationsRef.current?.[projectId],
       dispatch: handleEventDispatch,
       refreshSessionStatsFn: (owner) => getSessionStatsPi(owner),
       onStorageWarning: (warning) => onStorageWarning(warning),
@@ -353,6 +347,7 @@ export function useSessionEvents({
         cancelPending: (cwd, activeCwd) => {
           dialogAdapterRef.current?.cancelPending?.(cwd, activeCwd);
         },
+        retireWebDialogs: (owner, pendingIds) => dialogAdapterRef.current?.retireWebDialogs?.(owner, pendingIds),
       },
       resolveTargetProjectId: (cwd?: string) => {
         if (!cwd) return activeProjectIdRef.current ?? undefined;
