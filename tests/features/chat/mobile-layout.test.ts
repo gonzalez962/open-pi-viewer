@@ -228,13 +228,14 @@ test('mobile-layout: only the prompt status hint is visually hidden at the mobil
   assert.match(css, /@media \(max-width: 768px\)\s*\{(?:(?!@media)[\s\S])*?#prompt-status-hint\s*\{\s*display:\s*none;\s*\}/);
 });
 
-test('mobile-layout: the context trigger retains its meter and token counts without an inline percentage on either viewport', () => {
+test('mobile-layout: the context trigger shows progress on the border and retains token counts without an inline percentage on either viewport', () => {
   for (const mobileOptions of [undefined, { open: false, onToggle: () => {}, relatedIds: [] }]) {
     const html = renderToStaticMarkup(React.createElement(PromptControls, createDefaultProps({ mobileOptions })));
     const trigger = html.match(/<button[^>]*\bstats-btn\b[^>]*>(.*?)<\/button>/);
     assert.ok(trigger);
     assert.match(trigger[0], /aria-expanded="false" aria-haspopup="dialog" title="Session context and token usage"/);
-    assert.match(trigger[1], /class="context-mini-fill" style="width:7\.1%"/);
+    assert.match(trigger[0], /style="--context-progress:7\.1%"/);
+    assert.doesNotMatch(trigger[1], /context-mini-bar|context-mini-fill/);
     assert.equal(trigger[1].replace(/<[^>]+>/g, ''), '14.2k/200k');
   }
 });

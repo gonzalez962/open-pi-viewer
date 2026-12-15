@@ -417,6 +417,10 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
   );
   const isHighContext = isHighContextProp ?? calculatedIsHighContext;
   const usageLevel = getContextUsageLevel(usagePercent);
+  const contextProgress = `${Math.min(100, Math.max(0, usagePercent))}%`;
+  const engramCloudState = !cloudStatus?.configured ? ''
+    : !cloudStatus.enrolled ? ' configured'
+    : cloudStatus.cloudPermitted === false ? ' forbidden' : ' enrolled';
 
   const handleModelClick = async (m: ModelInfo) => {
     if (!m.id || !m.provider) return;
@@ -491,6 +495,7 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
       <button
         type="button"
         className={`prompt-control-btn stats-btn level-${usageLevel} ${isHighContext ? 'context-pulse-red' : ''}`}
+        style={{ '--context-progress': contextProgress } as React.CSSProperties}
         onClick={() => {
           setIsStatsOpen(!isStatsOpen);
           setIsModelOpen(false);
@@ -506,13 +511,6 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
         aria-haspopup="dialog"
         title={t('prompt_controls.context_meter_title')}
       >
-        {/* Mini progress ring or bar */}
-        <span className="context-mini-bar" aria-hidden="true">
-          <span
-            className="context-mini-fill"
-            style={{ width: `${Math.min(100, Math.max(0, usagePercent))}%` }}
-          />
-        </span>
         <span className="control-text stats-text">
           {contextWindow > 0 ? (
             <>
@@ -536,7 +534,7 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
           <div className="stats-meter-large">
             <div
               className={`stats-meter-fill level-${usageLevel} ${isHighContext ? 'context-pulse-red' : ''}`}
-              style={{ width: `${Math.min(100, Math.max(0, usagePercent))}%` }}
+              style={{ width: contextProgress }}
             />
           </div>
 
@@ -617,6 +615,7 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
             <svg className="control-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
             </svg>
+            <span className="control-text file-attach-label">{t('prompt_controls.attach_file')}</span>
           </button>
 
           {isFileAttachOpen && (
@@ -1335,7 +1334,7 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
         <div className="prompt-control-wrapper engram-project-wrapper" ref={engramRef}>
           <button
             type="button"
-            className="prompt-control-btn engram-project-badge engram-project-btn"
+            className="prompt-control-btn engram-project-btn"
             onClick={() => {
               const next = !isCloudPopoverOpen;
               setIsCloudPopoverOpen(next);
@@ -1357,19 +1356,7 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
             aria-expanded={isCloudPopoverOpen}
             aria-haspopup="dialog"
           >
-            <span className="control-icon-emoji" aria-hidden="true">🧠</span>
-            {cloudStatus?.configured && (
-              <span
-                className={`engram-cloud-dot ${
-                  cloudStatus.enrolled && cloudStatus.cloudPermitted === false
-                    ? 'forbidden'
-                    : cloudStatus.enrolled
-                      ? 'enrolled'
-                      : 'configured'
-                }`}
-                aria-hidden="true"
-              />
-            )}
+            <span className={`control-icon-emoji engram-brain${engramCloudState}`} aria-hidden="true">🧠</span>
           </button>
 
           {isCloudPopoverOpen && (
@@ -1505,7 +1492,7 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
                   )}
                   {(cloudStatus?.cloudPermitted === false || cloudStatus?.reasonCode === 'policy_forbidden') && (
                     <div className="engram-permission-alert">
-                      <div className="permission-alert-title">⚠️ Proyecto no permitido en el servidor</div>
+                      <div className="permission-alert-title"><span className="permission-alert-emoji" aria-hidden="true">⚠️ </span>Proyecto no permitido en el servidor</div>
                       <div className="permission-alert-desc">
                         {cloudStatus.cloudPermissionMessage || 'Acceso denegado por política del servidor (403 Forbidden). Verifique ENGRAM_CLOUD_ALLOWED_PROJECTS en el servidor Cloud.'}
                       </div>
@@ -1602,7 +1589,8 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
       {selectors}
       {showGentleFire && (
         <span className="prompt-gentle-mode" role="status" aria-label="Gentle" aria-describedby={gentleModeTooltipId} tabIndex={0}>
-          <span aria-hidden="true">🔥</span>
+          <span className="prompt-gentle-emoji" aria-hidden="true">🔥</span>
+          <span className="prompt-gentle-label" aria-hidden="true">Gentle</span>
           <span className="prompt-gentle-tooltip" id={gentleModeTooltipId} role="tooltip">{displayedGentleMode}</span>
         </span>
       )}

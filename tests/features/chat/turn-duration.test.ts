@@ -386,9 +386,10 @@ test('Disabled audio recording keeps the mobile prompt microphone absent', () =>
   assert.equal(await mic.count(), 0);
 }));
 
-test('Attach is square with no side padding on desktop and mobile', () => withViewer(async page => {
+test('The mobile toolbar uses text instead of SVG icons and keeps Attach usable', () => withViewer(async page => {
   await page.addStyleTag({ path: 'src/features/chat/chat.css' });
-  const attach = page.locator('.file-attach-btn');
+  const attach = page.getByRole('button', { name: 'Attach', exact: true });
+  const toolbar = page.locator('.prompt-controls-bar');
   for (const width of [1200, 768, 480]) {
     await page.setViewportSize({ width, height: 800 });
     if (width <= 768) await page.locator('.prompt-options-toggle').click();
@@ -398,17 +399,27 @@ test('Attach is square with no side padding on desktop and mobile', () => withVi
       const { paddingLeft, paddingRight } = getComputedStyle(button);
       return { width, height, paddingLeft, paddingRight };
     });
+    const icons = toolbar.locator('.prompt-control-btn > svg:visible');
     assert.ok(layout.width > 0);
-    assert.equal(layout.width, layout.height);
-    assert.deepEqual([layout.paddingLeft, layout.paddingRight], ['0px', '0px']);
-    if (width <= 768) await page.locator('.prompt-options-toggle').click();
+    if (width > 768) {
+      assert.equal(layout.width, layout.height);
+      assert.deepEqual([layout.paddingLeft, layout.paddingRight], ['0px', '0px']);
+      assert.equal(await attach.locator('svg').isVisible(), true);
+      assert.equal(await attach.innerText(), '');
+      assert.ok(await icons.count() > 1);
+    } else {
+      assert.equal(await attach.innerText(), 'Attach');
+      assert.equal(await icons.count(), 0);
+      await attach.click();
+      assert.equal(await attach.getAttribute('aria-expanded'), 'true');
+      await page.keyboard.press('Escape');
+      await page.locator('.prompt-options-toggle').click();
+    }
   }
-  await page.locator('.prompt-options-toggle').click();
-  await attach.click();
-  assert.equal(await attach.getAttribute('aria-expanded'), 'true');
 }));
 
-test('S4: effort matches Engram spacing on desktop and retains mobile spacing', () => withViewer(async page => {
+test('The toolbar hides the effort emoji on mobile and keeps Engram visible without a container', () => withViewer(async page => {
+  await page.addStyleTag({ path: 'src/shared/styles/tokens.css' });
   await page.addStyleTag({ path: 'src/features/chat/chat.css' });
   const effort = page.locator('.thinking-btn');
   const engram = page.locator('.engram-project-btn');
@@ -417,6 +428,17 @@ test('S4: effort matches Engram spacing on desktop and retains mobile spacing', 
     return [style.gap, style.padding];
   });
   await engram.waitFor();
+  const brain = engram.getByText('🧠', { exact: true });
+  const assertBareEngram = async (verticalPadding: string) => {
+    assert.equal(await brain.isVisible(), true);
+    assert.deepEqual(await engram.evaluate(el => {
+      const style = getComputedStyle(el);
+      return [style.backgroundColor, style.borderTopColor, style.padding];
+    }), ['rgba(0, 0, 0, 0)', 'rgba(0, 0, 0, 0)', verticalPadding]);
+  };
+  await assertBareEngram('4px 0px');
+  await engram.hover();
+  await assertBareEngram('4px 0px');
   const bolt = effort.locator('.control-icon-emoji');
   const readBoltLayout = () => bolt.evaluate(el => {
     const label = el.nextElementSibling!.getBoundingClientRect();
@@ -427,15 +449,19 @@ test('S4: effort matches Engram spacing on desktop and retains mobile spacing', 
     return { width: box.width, overlapsLabel: glyph.right > label.left };
   });
   assert.equal(await bolt.textContent(), '⚡');
-  assert.deepEqual(await spacing(effort), await spacing(engram));
+  assert.deepEqual(await spacing(effort), ['5px', '4px 9px']);
   assert.deepEqual(await readBoltLayout(), { width: 14, overlapsLabel: false });
-  for (const [width, gap, padding] of [[768, '5px', '4px 8px'], [480, '4px', '3px 6px']] as const) {
+  for (const [width, gap, padding, engramPadding] of [
+    [768, '5px', '4px 8px', '4px 0px'],
+    [480, '4px', '3px 6px', '3px 0px'],
+  ] as const) {
     await page.setViewportSize({ width, height: 800 });
     const options = page.locator('.prompt-options-toggle');
     await options.click();
     assert.equal(await effort.isVisible(), true);
     assert.deepEqual(await spacing(effort), [gap, padding]);
-    assert.deepEqual(await readBoltLayout(), { width: 14, overlapsLabel: false });
+    assert.equal(await bolt.isVisible(), false);
+    await assertBareEngram(engramPadding);
     await options.click();
   }
 }));

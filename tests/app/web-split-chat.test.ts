@@ -891,12 +891,27 @@ async function accessibleComposer(page: Page, scope: Locator, p: Project) {
   for (const [trigger, popup, role] of entries) {
     assert.equal(await trigger.count(), 1, `${p.customName}: expected one ${trigger} in the toolbar`);
     await horizontallyReachable(trigger);
+    if (trigger === entries[3][0]) {
+      const progress = p === a ? '7.1%' : '14.2%';
+      const border = await trigger.evaluate(el => getComputedStyle(el, '::before').backgroundImage);
+      assert.ok(border.startsWith('conic-gradient(') && border.includes(progress), border);
+    }
     assert.equal(await trigger.getAttribute('aria-haspopup'), role);
     await openPopup(page, trigger, popup, true);
     try {
       await horizontallyReachable(popup);
+      if (trigger === entries[1][0]) {
+        const bolt = popup.getByRole('option').first().getByText('⚡', { exact: true });
+        assert.equal(await bolt.isVisible(), (page.viewportSize()?.width ?? 0) > 768);
+      }
       if (trigger === entries[3][0]) {
         await popup.getByText(`${usedTokens(p)} / 200k tokens`, { exact: true }).waitFor();
+      }
+      if (trigger === entries[7][0]) {
+        const brain = trigger.getByText('🧠', { exact: true });
+        await brain.waitFor();
+        const glow = await brain.evaluate(el => getComputedStyle(el).filter);
+        assert.match(glow, /drop-shadow\(rgb\(59, 130, 246\) 0px 0px 4px\)/);
       }
     } finally {
       await page.keyboard.press('Escape');

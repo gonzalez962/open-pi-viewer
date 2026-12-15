@@ -658,7 +658,7 @@ test('PopoverSearchBar: uses default clearAriaLabel when omitted', () => {
   assert.strictEqual(clearBtn.props['aria-label'], 'Clear search');
 });
 
-test('PromptControls: renders an icon-only Attach button with the same name and menu when supported', () => {
+test('PromptControls: renders an Attach icon and mobile label with the same name and menu when supported', () => {
   const modelWithFiles: ModelInfo = {
     id: 'claude-3-5-sonnet',
     provider: 'anthropic',
@@ -691,7 +691,7 @@ test('PromptControls: renders an icon-only Attach button with the same name and 
   assert.match(trigger[0], /aria-haspopup="menu"/);
   assert.match(trigger[0], /title="prompt_controls\.attach_file_title"/);
   assert.match(trigger[1], /<svg[^>]*aria-hidden="true"/);
-  assert.equal(trigger[1].replace(/<[^>]+>/g, ''), '');
+  assert.match(trigger[1], /class="control-text file-attach-label">prompt_controls\.attach_file<\/span>/);
   assert.ok(markup.includes('file-attach-wrapper'));
 });
 
@@ -1094,11 +1094,12 @@ test('PromptControls: renders only the brain in the unconfigured Engram trigger 
   assert.match(trigger[0], /aria-label="Engram: my-engram-app"/);
   assert.match(trigger[0], /aria-expanded="true" aria-haspopup="dialog"/);
   assert.equal(trigger[1].replace(/<[^>]+>/g, ''), '🧠');
-  assert.doesNotMatch(trigger[1], /engram-cloud-dot/);
+  assert.match(trigger[1], /class="control-icon-emoji engram-brain"/);
+  assert.doesNotMatch(trigger[0], /engram-project-badge|engram-cloud-dot/);
   assert.match(html, /role="dialog" aria-label="Engram Cloud Sync".*?>Proyecto:<\/span><span[^>]*>my-engram-app<\/span>/);
 });
 
-test('PromptControls: does NOT render engram-project-badge when engramProject is null or omitted', () => {
+test('PromptControls: does NOT render an Engram button when engramProject is null or omitted', () => {
   const htmlNull = renderToStaticMarkup(
     React.createElement(PromptControls, {
       modelInfo: null,
@@ -1116,7 +1117,7 @@ test('PromptControls: does NOT render engram-project-badge when engramProject is
     })
   );
 
-  assert.strictEqual(htmlNull.includes('engram-project-badge'), false);
+  assert.strictEqual(htmlNull.includes('engram-project-btn'), false);
   assert.strictEqual(htmlNull.includes('🧠'), false);
 
   const htmlOmitted = renderToStaticMarkup(
@@ -1135,7 +1136,7 @@ test('PromptControls: does NOT render engram-project-badge when engramProject is
     })
   );
 
-  assert.strictEqual(htmlOmitted.includes('engram-project-badge'), false);
+  assert.strictEqual(htmlOmitted.includes('engram-project-btn'), false);
   assert.strictEqual(htmlOmitted.includes('🧠'), false);
 });
 
@@ -1246,7 +1247,7 @@ test('bridge: getEngramCloudStatusPi handles successful invoke, null, and errors
   assert.strictEqual(undefinedResult, null);
 });
 
-test('PromptControls: renders engram cloud indicator dot with enrolled class when enrolled', () => {
+test('PromptControls: renders engram brain with the enrolled glow when enrolled', () => {
   const cloudStatus: EngramCloudStatus = {
     configured: true,
     serverUrl: 'https://engram.myshortener.xyz/',
@@ -1281,11 +1282,11 @@ test('PromptControls: renders engram cloud indicator dot with enrolled class whe
 
   const trigger = html.match(/<button[^>]*engram-project-btn[^>]*>(.*?)<\/button>/);
   assert.ok(trigger);
-  assert.match(trigger[1], /class="engram-cloud-dot enrolled" aria-hidden="true"/);
+  assert.match(trigger[1], /class="control-icon-emoji engram-brain enrolled" aria-hidden="true"/);
   assert.equal(trigger[1].replace(/<[^>]+>/g, ''), '🧠');
 });
 
-test('PromptControls: renders engram cloud indicator dot with configured class when not enrolled', () => {
+test('PromptControls: renders engram brain with the configured glow when not enrolled', () => {
   const cloudStatus: EngramCloudStatus = {
     configured: true,
     serverUrl: 'https://engram.myshortener.xyz/',
@@ -1318,7 +1319,7 @@ test('PromptControls: renders engram cloud indicator dot with configured class w
     })
   );
 
-  assert.ok(html.includes('engram-cloud-dot configured'), 'Expected configured class on dot indicator');
+  assert.ok(html.includes('engram-brain configured'), 'Expected configured class on the brain');
 });
 
 test('bridge: enrollEngramProjectPi invokes enroll_engram_project via mock invoke and handles errors safely', async () => {
@@ -1599,14 +1600,14 @@ test('PromptControls: renders Permisos Cloud row with No permitido (403) and dis
   assert.ok(html.includes('No permitido (403)'), 'Expected No permitido (403) text');
   assert.ok(html.includes('status-error'), 'Expected status-error class');
   assert.ok(html.includes('engram-permission-alert'), 'Expected engram-permission-alert class');
-  assert.ok(html.includes('⚠️ Proyecto no permitido en el servidor'), 'Expected alert title');
+  assert.match(html, /class="permission-alert-title"><span[^>]*>⚠️ <\/span>Proyecto no permitido en el servidor<\/div>/);
   assert.ok(
     html.includes('Acceso denegado por política del servidor (403 Forbidden). Verifique ENGRAM_CLOUD_ALLOWED_PROJECTS en el servidor Cloud.'),
     'Expected alert desc message'
   );
 });
 
-test('PromptControls: renders engram-cloud-dot.forbidden when enrolled is true but cloudPermitted is false', () => {
+test('PromptControls: renders the forbidden glow on the brain when cloudPermitted is false', () => {
   const cloudStatus: EngramCloudStatus = {
     configured: true,
     serverUrl: 'https://engram.myshortener.xyz/',
@@ -1636,8 +1637,8 @@ test('PromptControls: renders engram-cloud-dot.forbidden when enrolled is true b
     })
   );
 
-  assert.ok(html.includes('engram-cloud-dot forbidden'), 'Expected engram-cloud-dot forbidden class');
-  assert.strictEqual(html.includes('engram-cloud-dot enrolled'), false, 'Should not have enrolled class when forbidden');
+  assert.ok(html.includes('engram-brain forbidden'), 'Expected forbidden class on the brain');
+  assert.strictEqual(html.includes('engram-brain enrolled'), false, 'Should not have enrolled class when forbidden');
 });
 
 test('bridge: getEngramCloudStatusPi roundtrips cloudPermitted and cloudPermissionMessage', async () => {
@@ -1702,7 +1703,7 @@ test('PromptControls: does not render .engram-error-block and renders .engram-pe
   assert.strictEqual(html.includes('engram-error-block'), false, 'Should not render .engram-error-block when policy_forbidden');
   assert.strictEqual(html.includes('Error: policy_forbidden'), false, 'Should omit Error: policy_forbidden message');
   assert.ok(html.includes('engram-permission-alert'), 'Expected engram-permission-alert in markup');
-  assert.ok(html.includes('⚠️ Proyecto no permitido en el servidor'), 'Expected alert title');
+  assert.match(html, /class="permission-alert-title"><span[^>]*>⚠️ <\/span>Proyecto no permitido en el servidor<\/div>/);
   assert.ok(
     html.includes('Acceso denegado por política del servidor (403 Forbidden). Verifique ENGRAM_CLOUD_ALLOWED_PROJECTS en el servidor Cloud.'),
     'Expected cloudPermissionMessage in alert description'
@@ -1857,7 +1858,7 @@ test('prompt-controls-utils: calculateContextMetrics calculates metrics with tok
   assert.strictEqual(metricsExplicitLow.isHighContext, false);
 });
 
-test('PromptControls: the context meter fill uses the same window as the displayed token counts', () => {
+test('PromptControls: the context border uses the same window as the displayed token counts', () => {
   const model: ModelInfo = {
     id: 'large-context',
     provider: 'openai',
@@ -1882,7 +1883,8 @@ test('PromptControls: the context meter fill uses the same window as the display
     })
   );
   assert.match(html, /stats-tokens">35k<.*stats-limit">1\.05M</);
-  assert.match(html, /context-mini-fill" style="width:3\.33%"/);
+  assert.match(html, /style="--context-progress:3\.33%"/);
+  assert.doesNotMatch(html, /context-mini-bar|context-mini-fill/);
 });
 
 test('PromptControls: caps the selected model label at 15 characters without shortening its name or changing the menu', () => {
