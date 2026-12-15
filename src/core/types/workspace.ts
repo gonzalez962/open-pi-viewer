@@ -61,6 +61,8 @@ export interface WorkspaceGitStatus {
   repoName?: string | null;
   branch?: string | null;
   upstreamBranch?: string | null;
+  /** The repository was detected, but its changes could not be read. */
+  statusUnavailable?: true;
   modifiedFiles: string[];
   addedFiles: string[];
   untrackedFiles: string[];
