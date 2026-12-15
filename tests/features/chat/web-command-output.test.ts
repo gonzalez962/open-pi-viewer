@@ -249,6 +249,7 @@ test('S1–S2 the web viewer displays literal notices and only the active known 
       localStorage.setItem('pi_viewer_connect_config', JSON.stringify({ nodePath: '/node', piEntrypoint: '/pi.js', workingDirectory: owner.cwd }));
     })()` });
     await page.goto(url);
+    await page.addStyleTag({ content: readFileSync('src/shared/styles/tokens.css', 'utf8') });
     await page.addStyleTag({ content: readFileSync('src/features/chat/chat.css', 'utf8') });
     await page.addScriptTag({ content: bundle.outputFiles[0].text });
     await page.locator('.prompt-textarea').filter({ visible: true }).waitFor();
@@ -294,9 +295,12 @@ test('S1–S2 the web viewer displays literal notices and only the active known 
 
     for (const width of [1280, 390]) {
       await page.setViewportSize({ width, height: 720 });
+      await toolbar.getByRole('button', { name: 'More', exact: true })
+        .waitFor({ state: width <= 768 ? 'visible' : 'detached' });
       const context = toolbar.locator('.stats-btn');
       assert.doesNotMatch(await context.textContent() ?? '', /%/);
-      assert.equal(await context.locator('.context-mini-bar').isVisible(), true);
+      assert.equal(await context.locator('.context-mini-bar').count(), 0);
+      assert.match(await context.evaluate(el => getComputedStyle(el, '::before').backgroundImage), /conic-gradient\(.*0%/);
       await context.click();
       const details = page.getByRole('dialog', { name: 'Session Token Statistics' });
       await details.waitFor();
@@ -306,6 +310,11 @@ test('S1–S2 the web viewer displays literal notices and only the active known 
       await page.keyboard.press('Escape');
       await details.waitFor({ state: 'detached' });
     }
+    await mode.waitFor();
+    assert.equal(await mode.innerText(), 'Gentle');
+    await mode.focus();
+    assert.equal(await tooltip.innerText(), 'super-yolo');
+
     const notice = page.locator('.message-system .message-literal');
     assert.equal(await notice.textContent(), message);
     assert.equal(await notice.locator('strong, literal').count(), 0);

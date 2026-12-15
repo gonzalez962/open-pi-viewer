@@ -984,12 +984,24 @@
   padding-top: 2px;
 }
 
+.prompt-options-toggle {
+  margin-inline-start: auto;
+}
+
+.prompt-options-toggle ~ .prompt-attachment-notice {
+  flex-basis: 100%;
+}
+
 .prompt-gentle-mode {
   display: inline-flex;
   align-items: center;
   position: relative;
   padding: 4px;
   font-size: 11px;
+}
+
+.prompt-gentle-label {
+  display: none;
 }
 
 .prompt-gentle-tooltip {
@@ -1016,7 +1028,6 @@
   display: contents;
 }
 
-.prompt-controls-bar > .btn-cancel[hidden],
 .prompt-attachments-list[hidden] {
   display: none;
 }
@@ -1194,40 +1205,32 @@
   margin-left: 2px;
 }
 
-/* Context meter button */
+/* Trace progress around the button without covering its text or focus ring. */
 .stats-btn {
+  position: relative;
   font-family: var(--font-mono);
   font-size: 10.5px;
+  --context-progress-color: var(--status-green);
 }
 
-.context-mini-bar {
-  display: inline-block;
-  width: 32px;
-  height: 6px;
-  border-radius: 3px;
-  background-color: var(--border-muted);
-  overflow: hidden;
-  vertical-align: middle;
-  flex-shrink: 0;
+.stats-btn::before {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  padding: 2px;
+  border-radius: inherit;
+  background: conic-gradient(var(--context-progress-color) var(--context-progress), var(--border-muted) 0);
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
 }
 
-.context-mini-fill {
-  display: block;
-  height: 100%;
-  border-radius: 3px;
-  transition: width 0.3s ease;
+.stats-btn.level-warning {
+  --context-progress-color: var(--status-orange);
 }
 
-.stats-btn.level-normal .context-mini-fill {
-  background-color: var(--status-green);
-}
-
-.stats-btn.level-warning .context-mini-fill {
-  background-color: var(--status-orange);
-}
-
-.stats-btn.level-critical .context-mini-fill {
-  background-color: var(--status-red);
+.stats-btn.level-critical {
+  --context-progress-color: var(--status-red);
 }
 
 .stats-text {
@@ -2062,14 +2065,11 @@
 }
 
 .stats-btn.context-pulse-red {
+  --context-progress-color: var(--status-red);
   border-color: var(--status-red);
   color: var(--status-red);
   background-color: var(--status-red-bg);
   animation: contextRedPulseBtn 2s ease-in-out infinite;
-}
-
-.stats-btn.context-pulse-red .context-mini-fill {
-  background-color: var(--status-red);
 }
 
 .stats-btn.context-pulse-red:hover:not(:disabled) {
@@ -3064,7 +3064,6 @@
   justify-content: center;
 }
 
-
 .file-attach-popover {
   min-width: 240px;
 }
@@ -3798,57 +3797,32 @@
   display: none;
 }
 
-.engram-project-badge {
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  background-color: var(--bg-surface);
-  border: 1px solid var(--border-muted);
-  color: var(--fg-muted);
-  padding: 4px 9px;
-  border-radius: var(--radius-md);
-  font-size: 11px;
-  font-weight: 500;
-  font-family: inherit;
-  line-height: inherit;
-  text-align: left;
-  user-select: none;
-  transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease, transform 0.1s ease;
+.prompt-control-btn.engram-project-btn {
+  padding-inline: 0;
+  transition: color 0.15s ease;
 }
 
-.engram-project-badge:hover {
-  border-color: var(--border-active);
-  color: var(--fg-default);
-  background-color: var(--bg-surface-elevated);
+.engram-project-btn,
+.engram-project-btn:hover:not(:disabled) {
+  background-color: transparent;
+  border-color: transparent;
 }
 
-.engram-project-badge:active {
-  transform: scale(0.98);
+.engram-brain {
+  font-size: 15px;
+  filter: drop-shadow(0 0 4px var(--engram-glow, transparent));
 }
 
-.engram-cloud-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  display: inline-block;
-  margin-left: 2px;
-  flex-shrink: 0;
+.engram-brain.enrolled {
+  --engram-glow: var(--status-green);
 }
 
-.engram-cloud-dot.enrolled {
-  background-color: var(--status-green, #10b981);
-  box-shadow: 0 0 5px rgba(16, 185, 129, 0.5);
+.engram-brain.configured {
+  --engram-glow: var(--status-blue, #3b82f6);
 }
 
-.engram-cloud-dot.configured {
-  background-color: var(--status-blue, #3b82f6);
-  box-shadow: 0 0 5px rgba(59, 130, 246, 0.5);
-}
-
-.engram-cloud-dot.forbidden {
-  background-color: var(--status-red, #ef4444);
-  box-shadow: 0 0 5px rgba(239, 68, 68, 0.5);
+.engram-brain.forbidden {
+  --engram-glow: var(--status-red);
 }
 
 .engram-cloud-popover {
@@ -4396,6 +4370,18 @@
   .extension-prompt-actions {
     flex-wrap: wrap;
     gap: 6px;
+  }
+
+  .prompt-controls-bar .prompt-control-btn:not(.file-attach-btn) > .control-icon,
+  .thinking-btn > .control-icon-emoji,
+  .model-feature-badge.reasoning,
+  .permission-alert-emoji,
+  .prompt-gentle-emoji {
+    display: none;
+  }
+
+  .prompt-gentle-label {
+    display: inline;
   }
 
   /* Prompt Controls Toolbar Reflow */

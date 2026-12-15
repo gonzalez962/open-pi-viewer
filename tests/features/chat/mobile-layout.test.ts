@@ -169,7 +169,7 @@ test('mobile-layout: collapsed options hide selectors and Stop but leave Send, Q
       }),
       React.createElement(PromptControls, createDefaultProps({ isBusy, attachedFiles, mobileOptions })),
     ));
-    const toggle = html.match(/<button[^>]*class="[^"]*prompt-options-toggle"[^>]*>More options<\/button>/)?.[0];
+    const toggle = html.match(/<button[^>]*class="[^"]*prompt-options-toggle"[^>]*>More<\/button>/)?.[0];
     assert.ok(toggle, 'renders a single localized disclosure button');
     assert.equal(html.match(/prompt-options-toggle/g)?.length, 1);
     assert.match(toggle, /type="button"/);
@@ -186,29 +186,33 @@ test('mobile-layout: collapsed options hide selectors and Stop but leave Send, Q
     assert.match(send, /type="submit"/);
     assert.ok(send.includes(t(isBusy ? 'action.queue' : 'action.send')));
     assert.doesNotMatch(send, /hidden/);
-    assert.ok(html.indexOf(send) < html.indexOf(selectors));
+    assert.ok(html.indexOf(send) < html.indexOf(toggle));
     const count = html.match(/<span[^>]*role="status"[^>]*>Attachments \(1\)<\/span>/)?.[0];
-    assert.ok(count && html.indexOf(count) < html.indexOf(selectors));
+    assert.ok(count && html.indexOf(count) > html.indexOf(toggle));
     if (isBusy) {
       const stop = html.match(/<button[^>]*class="prompt-action-btn btn-cancel"[^>]*>/)?.[0];
       assert.ok(stop);
       assert.match(stop, /hidden=""/);
+      assert.ok(html.indexOf(stop) > html.indexOf(selectors));
       assert.ok(controlled.includes(stop.match(/id="([^"]+)"/)![1]));
     }
   }
 });
 
-test('mobile-layout: one context indicator stays beside More options when collapsed or expanded', () => {
+test('mobile-layout: More ends the primary controls and disclosed options appear below', () => {
   for (const open of [false, true]) {
     const html = renderToStaticMarkup(React.createElement(PromptControls, createDefaultProps({
       mobileOptions: { open, onToggle: () => {}, relatedIds: [] },
     })));
     assert.equal(html.match(/\bstats-btn\b/g)?.length, 1);
-    assert.match(html, />More options<\/button><div class="prompt-control-wrapper stats-control-wrapper"><button[^>]*\bstats-btn\b[^>]*aria-expanded="false"[^>]*aria-haspopup="dialog"/);
+    assert.equal(html.match(/\bmodel-btn\b/g)?.length, 1);
     const selectorsStart = html.indexOf('class="prompt-secondary-controls"');
-    assert.ok(selectorsStart > html.indexOf('stats-btn'));
-    for (const control of ['file-attach-btn', 'profile-btn', 'model-btn', 'thinking-btn', 'mcp-btn', 'ext-btn', 'engram-project-btn']) {
-      assert.ok(html.indexOf(control) > selectorsStart, `${control} stays with the disclosed selectors`);
+    const toggleStart = html.indexOf('prompt-options-toggle');
+    assert.ok(html.indexOf('model-btn') < toggleStart);
+    assert.ok(html.indexOf('stats-btn') < toggleStart);
+    assert.ok(toggleStart < selectorsStart);
+    for (const control of ['file-attach-btn', 'profile-btn', 'thinking-btn', 'mcp-btn', 'ext-btn', 'engram-project-btn']) {
+      assert.ok(html.indexOf(control) > selectorsStart, `${control} stays in the secondary row`);
     }
   }
 });
@@ -228,13 +232,14 @@ test('mobile-layout: only the prompt status hint is visually hidden at the mobil
   assert.match(css, /@media \(max-width: 768px\)\s*\{(?:(?!@media)[\s\S])*?#prompt-status-hint\s*\{\s*display:\s*none;\s*\}/);
 });
 
-test('mobile-layout: the context trigger retains its meter and token counts without an inline percentage on either viewport', () => {
+test('mobile-layout: the context trigger shows progress on the border and retains token counts without an inline percentage on either viewport', () => {
   for (const mobileOptions of [undefined, { open: false, onToggle: () => {}, relatedIds: [] }]) {
     const html = renderToStaticMarkup(React.createElement(PromptControls, createDefaultProps({ mobileOptions })));
     const trigger = html.match(/<button[^>]*\bstats-btn\b[^>]*>(.*?)<\/button>/);
     assert.ok(trigger);
     assert.match(trigger[0], /aria-expanded="false" aria-haspopup="dialog" title="Session context and token usage"/);
-    assert.match(trigger[1], /class="context-mini-fill" style="width:7\.1%"/);
+    assert.match(trigger[0], /style="--context-progress:7\.1%"/);
+    assert.doesNotMatch(trigger[1], /context-mini-bar|context-mini-fill/);
     assert.equal(trigger[1].replace(/<[^>]+>/g, ''), '14.2k/200k');
   }
 });
@@ -261,7 +266,7 @@ test('mobile-layout: expanded options expose secondary controls and retain deskt
     mobileOptions,
     t: (key, params) => translate('es', key, params),
   })));
-  assert.match(html, /<button[^>]*prompt-options-toggle[^>]*aria-expanded="true"[^>]*>Más opciones<\/button>/);
+  assert.match(html, /<button[^>]*prompt-options-toggle[^>]*aria-expanded="true"[^>]*>Más<\/button>/);
   assert.doesNotMatch(html, / hidden=""/);
   const desktop = renderToStaticMarkup(React.createElement(PromptControls, createDefaultProps({ isBusy: true })));
   assert.ok(desktop.indexOf('btn-cancel') < desktop.indexOf('btn-send'));

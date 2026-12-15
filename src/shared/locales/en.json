@@ -233,6 +233,7 @@
   "file_tree.empty": "No files found in workspace",
   "file_tree.git_repo": "Repository",
   "file_tree.git_branch": "Branch",
+  "file_tree.git_status_unavailable": "Git status unavailable",
   "file_tree.git_modified": "Modified",
   "file_tree.git_added": "Added",
   "file_tree.git_untracked": "Untracked",
@@ -617,7 +618,7 @@
   "settings.file_tree_interval_60s": "1 minute",
 
   "prompt_controls.toolbar_aria": "Prompt controls and session context",
-  "prompt_controls.more_options": "More options",
+  "prompt_controls.more": "More",
   "prompt_controls.attachment_count": "Attachments ({count})",
   "prompt_controls.default_model": "Select model",
   "prompt_controls.select_model_title": "Active Model — Click to switch model",

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { getHomeDir, getBridgeConfig } from '../config';
 import { withGithubCredentials } from '../github-credentials';
 import { HOME_DIR, getActiveCwd, getSessionsRootDir } from './state';
@@ -770,7 +770,118 @@ export function handleReadWorkspaceFile(args: any = {}) {
   };
 }
 
-export function handleGetWorkspaceGitStatus(args: any = {}): WorkspaceGitStatus {
+type WorkspaceGitChanges = Pick<WorkspaceGitStatus, 'modifiedFiles' | 'addedFiles' | 'untrackedFiles'>;
+
+function readWorkspaceGitChanges(cwd: string, canonicalTop: string, canonicalCwd: string): Promise<WorkspaceGitChanges | null> {
+  const modifiedFiles: string[] = [];
+  const addedFiles: string[] = [];
+  const untrackedFiles: string[] = [];
+
+  function classify(token: string) {
+    const x = token[0];
+    const y = token[1];
+    // The delimiter at index 2 leaves whitespace and Unicode in the path intact.
+    const rawPath = token.slice(3);
+
+    // Git porcelain v1 paths are repository-root relative regardless of status.relativePaths.
+    // Rebase against targetCwd and exclude files outside the active workspace.
+    const fullFilePath = path.resolve(canonicalTop, rawPath);
+    const relToWorkspace = path.relative(canonicalCwd, fullFilePath);
+
+    if (relToWorkspace.startsWith('..') || path.isAbsolute(relToWorkspace) || !relToWorkspace) {
+      return;
+    }
+
+    const workspacePath = process.platform === 'win32'
+      ? relToWorkspace.replace(/\\/g, '/')
+      : relToWorkspace;
+
+    // Handle staged/worktree classifications:
+    // - ?? : untracked files
+    // - !! : ignored files (skip)
+    // - U in X/Y or AA or DD : conflicts
+    // - T in X/Y : type changes
+    // - A in X (without unstaged modification) : added
+    // - All others (M, R, C, D, AM, etc.) : modified
+    if (x === '?' && y === '?') {
+      untrackedFiles.push(workspacePath);
+    } else if (x === '!' && y === '!') {
+      return;
+    } else if (
+      x === 'U' ||
+      y === 'U' ||
+      (x === 'A' && y === 'A') ||
+      (x === 'D' && y === 'D') ||
+      x === 'T' ||
+      y === 'T'
+    ) {
+      modifiedFiles.push(workspacePath);
+    } else if (x === 'A' && y !== 'M') {
+      addedFiles.push(workspacePath);
+    } else {
+      modifiedFiles.push(workspacePath);
+    }
+  }
+
+  return new Promise((resolve) => {
+    const child = spawn('git', ['status', '--porcelain=v1', '-z', '--untracked-files=all'], {
+      cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    let remainder = '';
+    let skipRenameSource = false;
+    let stdoutEnded = false;
+    let settled = false;
+
+    const finish = (changes: WorkspaceGitChanges | null) => {
+      settled = true;
+      clearTimeout(deadline);
+      resolve(changes);
+    };
+    const abort = () => {
+      if (settled) return;
+      finish(null);
+      try { child.kill('SIGKILL'); } catch { /* The process may already have exited. */ }
+      child.stdout.destroy();
+    };
+    const deadline = setTimeout(abort, 10_000);
+
+    // Node decodes UTF-8 across chunk boundaries; retain only the unfinished NUL record.
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      if (settled) return;
+      let start = 0;
+      for (let end = chunk.indexOf('\0'); end !== -1; end = chunk.indexOf('\0', start)) {
+        const token = remainder + chunk.slice(start, end);
+        remainder = '';
+        start = end + 1;
+        if (skipRenameSource) {
+          skipRenameSource = false;
+          continue;
+        }
+        if (token.length < 4 || token[2] !== ' ') {
+          abort();
+          return;
+        }
+        // In -z output the destination comes first; the next record is the source.
+        skipRenameSource = token[0] === 'R' || token[1] === 'R' || token[0] === 'C' || token[1] === 'C';
+        classify(token);
+      }
+      remainder += chunk.slice(start);
+    });
+    child.stdout.once('end', () => { stdoutEnded = true; });
+    child.stdout.on('error', abort);
+    child.on('error', abort);
+    child.once('close', (code, signal) => {
+      if (settled) return;
+      // Only publish paths after Git exits successfully with a complete stream.
+      finish(code === 0 && signal === null && stdoutEnded && !remainder && !skipRenameSource
+        ? { modifiedFiles, addedFiles, untrackedFiles }
+        : null);
+    });
+  });
+}
+
+export async function handleGetWorkspaceGitStatus(args: any = {}): Promise<WorkspaceGitStatus> {
   const payload = args.payload || {};
   const targetCwd = resolveCrossPlatformCwd(payload.workingDirectory || getActiveCwd());
   try {
@@ -843,93 +954,11 @@ export function handleGetWorkspaceGitStatus(args: any = {}): WorkspaceGitStatus 
       }
     } catch {}
 
-    const out = execFileSync(
-      'git',
-      ['status', '--porcelain=v1', '-z', '--untracked-files=all'],
-      {
-        cwd: targetCwd,
-        encoding: 'utf8',
-        timeout: 2500,
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }
-    );
-
-    const modifiedFiles: string[] = [];
-    const addedFiles: string[] = [];
-    const untrackedFiles: string[] = [];
-
-    const tokens = out.split('\0');
-
-    for (let i = 0; i < tokens.length; i++) {
-      const token = tokens[i];
-      if (!token || token.length < 3) continue;
-
-      const x = token[0];
-      const y = token[1];
-      // Git porcelain delimiter is index 2 (a space ' ').
-      // Slicing at index 3 preserves leading/trailing spaces and Unicode in filename.
-      const rawPath = token.slice(3);
-
-      // Git status -z rename/copy format:
-      // Token 0: XY DESTINATION
-      // Token 1: SOURCE (must be consumed, but keep DESTINATION)
-      if (x === 'R' || y === 'R' || x === 'C' || y === 'C') {
-        if (i + 1 < tokens.length) {
-          i++;
-        }
-      }
-
-      if (!rawPath) continue;
-
-      // Git porcelain v1 paths are repository-root relative regardless of status.relativePaths.
-      // Rebase against targetCwd and exclude files outside the active workspace.
-      const fullFilePath = path.resolve(canonicalTop, rawPath);
-      const relToWorkspace = path.relative(canonicalCwd, fullFilePath);
-
-      if (relToWorkspace.startsWith('..') || path.isAbsolute(relToWorkspace) || !relToWorkspace) {
-        continue;
-      }
-
-      const workspacePath = process.platform === 'win32'
-        ? relToWorkspace.replace(/\\/g, '/')
-        : relToWorkspace;
-
-      // Handle staged/worktree classifications:
-      // - ?? : untracked files
-      // - !! : ignored files (skip)
-      // - U in X/Y or AA or DD : conflicts
-      // - T in X/Y : type changes
-      // - A in X (without unstaged modification) : added
-      // - All others (M, R, C, D, AM, etc.) : modified
-      if (x === '?' && y === '?') {
-        untrackedFiles.push(workspacePath);
-      } else if (x === '!' && y === '!') {
-        continue;
-      } else if (
-        x === 'U' ||
-        y === 'U' ||
-        (x === 'A' && y === 'A') ||
-        (x === 'D' && y === 'D') ||
-        x === 'T' ||
-        y === 'T'
-      ) {
-        modifiedFiles.push(workspacePath);
-      } else if (x === 'A' && y !== 'M') {
-        addedFiles.push(workspacePath);
-      } else {
-        modifiedFiles.push(workspacePath);
-      }
-    }
-
-    return {
-      isRepo: true,
-      repoName,
-      branch: branchOut || 'main',
-      upstreamBranch,
-      modifiedFiles,
-      addedFiles,
-      untrackedFiles,
-    };
+    const changes = await readWorkspaceGitChanges(targetCwd, canonicalTop, canonicalCwd).catch(() => null);
+    const metadata = { isRepo: true, repoName, branch: branchOut || 'main', upstreamBranch };
+    return changes
+      ? { ...metadata, ...changes }
+      : { ...metadata, statusUnavailable: true, modifiedFiles: [], addedFiles: [], untrackedFiles: [] };
   } catch {
     return {
       isRepo: false,
