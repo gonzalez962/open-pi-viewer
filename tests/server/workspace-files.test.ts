@@ -14,7 +14,7 @@ import {
   handleCreateWorkspaceBranch,
   handleSwitchWorkspaceBranch,
 } from '@server/bridge/paths';
-import { execSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import {
   MAX_TEXT_FILE_BYTES,
   MAX_MEDIA_FILE_BYTES,
@@ -453,7 +453,7 @@ test('server bridge: handleListWorkspaceDir returns POSIX forward slash relative
   }
 });
 
-test('server bridge: handleGetWorkspaceGitStatus handles nested modified, staged, and untracked files', () => {
+test('server bridge: handleGetWorkspaceGitStatus handles nested modified, staged, and untracked files', async () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-ws-git-status-'));
   try {
     execSync('git init', { cwd: tempDir, stdio: 'ignore' });
@@ -476,7 +476,7 @@ test('server bridge: handleGetWorkspaceGitStatus handles nested modified, staged
     // 3. Nested untracked
     fs.writeFileSync(path.join(subDir, 'untracked.txt'), 'untracked content');
 
-    const status = handleGetWorkspaceGitStatus({
+    const status = await handleGetWorkspaceGitStatus({
       payload: { workingDirectory: tempDir },
     });
 
@@ -489,7 +489,31 @@ test('server bridge: handleGetWorkspaceGitStatus handles nested modified, staged
   }
 });
 
-test('server bridge: handleGetWorkspaceGitStatus enumerates newly untracked dir grandchildren as individual files', () => {
+test('S2.1: workspace Git status reports a detected repo with a corrupt index as unavailable', async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-ws-git-unavailable-'));
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 3 }));
+  const git = (args: string[], input?: string) => execFileSync('git', args, {
+    cwd: tempDir, encoding: 'utf8', input, timeout: 5000, stdio: ['pipe', 'pipe', 'ignore'],
+  }).trim();
+  git(['init', '--quiet', '--template=', '-b', 'status-unavailable']);
+  const tree = git(['mktree'], '');
+  const head = git(['-c', 'user.name=Test User', '-c', 'user.email=test@example.com',
+    '-c', 'commit.gpgsign=false', 'commit-tree', tree, '-m', 'initial']);
+  git(['update-ref', 'HEAD', head]);
+  fs.writeFileSync(path.join(tempDir, '.git', 'index'), 'not a Git index');
+  assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD']), 'status-unavailable');
+  assert.throws(() => git(['status', '--porcelain=v1', '-z', '--untracked-files=all']), { status: 128 });
+
+  const status = await handleGetWorkspaceGitStatus({ payload: { workingDirectory: tempDir } });
+  assert.equal(status.isRepo, true, 'A failing status scan must not erase the detected repository');
+  assert.equal(status.repoName, path.basename(tempDir));
+  assert.equal(status.branch, 'status-unavailable');
+  assert.deepEqual([status.modifiedFiles, status.addedFiles, status.untrackedFiles], [[], [], []]);
+  assert.equal('statusUnavailable' in status && status.statusUnavailable, true,
+    'An unavailable status scan must not look like a successful clean scan');
+});
+
+test('server bridge: handleGetWorkspaceGitStatus enumerates newly untracked dir grandchildren as individual files', async () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-ws-git-grandchild-'));
   try {
     execSync('git init', { cwd: tempDir, stdio: 'ignore' });
@@ -505,7 +529,7 @@ test('server bridge: handleGetWorkspaceGitStatus enumerates newly untracked dir 
     fs.mkdirSync(deepDir, { recursive: true });
     fs.writeFileSync(path.join(deepDir, 'grandchild.txt'), 'untracked nested file');
 
-    const status = handleGetWorkspaceGitStatus({
+    const status = await handleGetWorkspaceGitStatus({
       payload: { workingDirectory: tempDir },
     });
 
@@ -524,7 +548,7 @@ test('server bridge: handleGetWorkspaceGitStatus enumerates newly untracked dir 
   }
 });
 
-test('server bridge: handleGetWorkspaceGitStatus consumes extra rename token, keeps destination, and parses following entry', () => {
+test('server bridge: handleGetWorkspaceGitStatus consumes extra rename token, keeps destination, and parses following entry', async () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-ws-git-rename-'));
   try {
     execSync('git init', { cwd: tempDir, stdio: 'ignore' });
@@ -541,7 +565,7 @@ test('server bridge: handleGetWorkspaceGitStatus consumes extra rename token, ke
     // Modify follower
     fs.writeFileSync(path.join(tempDir, 'z_follower.txt'), 'follower modified');
 
-    const status = handleGetWorkspaceGitStatus({
+    const status = await handleGetWorkspaceGitStatus({
       payload: { workingDirectory: tempDir },
     });
 
@@ -559,7 +583,7 @@ test('server bridge: handleGetWorkspaceGitStatus consumes extra rename token, ke
   }
 });
 
-test('server bridge: handleGetWorkspaceGitStatus preserves leading/trailing whitespace and Unicode', () => {
+test('server bridge: handleGetWorkspaceGitStatus preserves leading/trailing whitespace and Unicode', async () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-ws-git-unicode-'));
   try {
     execSync('git init', { cwd: tempDir, stdio: 'ignore' });
@@ -572,7 +596,7 @@ test('server bridge: handleGetWorkspaceGitStatus preserves leading/trailing whit
     fs.writeFileSync(path.join(tempDir, spacedName), 'spaced');
     fs.writeFileSync(path.join(tempDir, unicodeName), 'unicode');
 
-    const status = handleGetWorkspaceGitStatus({
+    const status = await handleGetWorkspaceGitStatus({
       payload: { workingDirectory: tempDir },
     });
 
@@ -590,7 +614,7 @@ test('server bridge: handleGetWorkspaceGitStatus preserves leading/trailing whit
   }
 });
 
-test('server bridge: handleGetWorkspaceGitStatus nested workspace rebases paths and excludes siblings', () => {
+test('server bridge: handleGetWorkspaceGitStatus nested workspace rebases paths and excludes siblings', async () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-ws-git-nested-'));
   try {
     execSync('git init', { cwd: tempDir, stdio: 'ignore' });
@@ -614,7 +638,7 @@ test('server bridge: handleGetWorkspaceGitStatus nested workspace rebases paths 
     fs.writeFileSync(path.join(nestedInWs, 'deep.txt'), 'deep inside');
 
     // Query status with targetCwd = wsDir
-    const status = handleGetWorkspaceGitStatus({
+    const status = await handleGetWorkspaceGitStatus({
       payload: { workingDirectory: wsDir },
     });
 
@@ -633,7 +657,7 @@ test('server bridge: handleGetWorkspaceGitStatus nested workspace rebases paths 
   }
 });
 
-test('server bridge: handleGetWorkspaceGitStatus classifies merge conflicts in modifiedFiles', () => {
+test('server bridge: handleGetWorkspaceGitStatus classifies merge conflicts in modifiedFiles', async () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-ws-git-conflict-'));
   try {
     execSync('git init', { cwd: tempDir, stdio: 'ignore' });
@@ -656,7 +680,7 @@ test('server bridge: handleGetWorkspaceGitStatus classifies merge conflicts in m
       execSync('git merge branch1', { cwd: tempDir, stdio: 'ignore' });
     } catch {}
 
-    const status = handleGetWorkspaceGitStatus({
+    const status = await handleGetWorkspaceGitStatus({
       payload: { workingDirectory: tempDir },
     });
 
