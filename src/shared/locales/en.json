@@ -233,6 +233,7 @@
   "file_tree.empty": "No files found in workspace",
   "file_tree.git_repo": "Repository",
   "file_tree.git_branch": "Branch",
+  "file_tree.git_status_unavailable": "Git status unavailable",
   "file_tree.git_modified": "Modified",
   "file_tree.git_added": "Added",
   "file_tree.git_untracked": "Untracked",

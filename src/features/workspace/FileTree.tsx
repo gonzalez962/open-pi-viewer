@@ -774,6 +774,12 @@ export const FileTree: React.FC<FileTreeProps> = ({
         </div>
       )}
 
+      {gitStatus?.isRepo && gitStatus.statusUnavailable && (
+        <div className="workspace-git-bar" role="status">
+          {t('file_tree.git_status_unavailable')}
+        </div>
+      )}
+
       {/* File Tree Controls */}
       <div className="file-tree-controls">
         <FileSearchBar
