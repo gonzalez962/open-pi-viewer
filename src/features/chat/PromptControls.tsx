@@ -290,8 +290,8 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
         e.preventDefault();
         return;
       }
-      if (isStatsOpen || (!secondaryControlsHidden && (
-        isModelOpen || isProfileOpen || isFileAttachOpen || isMcpOpen || isExtOpen || isThinkingOpen || isCloudPopoverOpen
+      if (isStatsOpen || isModelOpen || (!secondaryControlsHidden && (
+        isProfileOpen || isFileAttachOpen || isMcpOpen || isExtOpen || isThinkingOpen || isCloudPopoverOpen
       ))) {
         const expanded = toolbarRef.current?.querySelector<HTMLButtonElement>('button[aria-haspopup][aria-expanded="true"]');
         if (expanded && toolbarRef.current?.contains(document.activeElement)) expanded.focus();
@@ -581,8 +581,119 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
     </div>
   );
 
+  const modelSelector = (
+    <div className="prompt-control-wrapper model-control-wrapper" ref={modelRef}>
+      <button
+        type="button"
+        className={`prompt-control-btn model-btn ${isChangingModel ? 'loading' : ''}`}
+        onClick={() => {
+          setIsModelOpen(!isModelOpen);
+          setIsProfileOpen(false);
+          setIsFileAttachOpen(false);
+          setIsMcpOpen(false);
+          setIsExtOpen(false);
+          setIsThinkingOpen(false);
+          setIsStatsOpen(false);
+          setIsCloudPopoverOpen(false);
+        }}
+        disabled={!isConnected || isBusy || isChangingModel}
+        aria-expanded={isModelOpen}
+        aria-haspopup="listbox"
+        aria-label={activeModelName}
+        title={activeModelName}
+      >
+        <svg className="control-icon" viewBox="0 0 16 16" width="13" height="13" fill="currentColor" aria-hidden="true">
+          <path d="M8 1a2 2 0 0 1 2 2v1h3.5a1.5 1.5 0 0 1 1.5 1.5v7a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 1 12.5v-7A1.5 1.5 0 0 1 2.5 4H6V3a2 2 0 0 1 2-2zm-2 4H2.5a.5.5 0 0 0-.5.5v7a.5.5 0 0 0 .5.5h11a.5.5 0 0 0 .5-.5v-7a.5.5 0 0 0-.5-.5H10v1a1 1 0 0 1-2 0V5H6V4zm2-2a1 1 0 0 0-1 1v1h2V3a1 1 0 0 0-1-1z" />
+          <circle cx="5.5" cy="8.5" r="1" />
+          <circle cx="10.5" cy="8.5" r="1" />
+        </svg>
+        <span className="control-text model-name">{compactModelName}</span>
+      </button>
+
+      {isModelOpen && (
+        <div className="prompt-popover model-popover" role="listbox" aria-label={t('prompt_controls.available_models')}>
+          {availableModels.length > 5 && (
+            <PopoverSearchBar
+              placeholder={t('prompt_controls.search_models_placeholder')}
+              value={modelFilter}
+              onChange={setModelFilter}
+              clearAriaLabel={t('sidebar.clear_search')}
+              autoFocus
+            />
+          )}
+          <div className="model-list">
+            {filteredModels.length === 0 ? (
+              <div className="model-empty-item">{t('prompt_controls.no_models_found')}</div>
+            ) : (
+              filteredModels.map((m) => {
+                const isSelected = m.id === activeModelId;
+                const fullName = m.name || m.id || '';
+                const displayName =
+                  fullName.length > 20 ? `${fullName.slice(0, 20)}...` : fullName;
+                return (
+                  <button
+                    key={`${m.provider}-${m.id}`}
+                    type="button"
+                    className={`model-option ${isSelected ? 'selected' : ''}`}
+                    role="option"
+                    aria-selected={isSelected}
+                    onClick={() => void handleModelClick(m)}
+                    title={fullName}
+                  >
+                    <div className="model-option-main">
+                      <span className="model-option-name" title={fullName}>{displayName}</span>
+                      {m.provider && <span className="model-provider-badge">{m.provider}</span>}
+                    </div>
+                    <div className="model-option-meta">
+                      {m.reasoning && (
+                        <span className="model-feature-badge reasoning" title={t('prompt_controls.reasoning_supported')}>
+                          ⚡
+                        </span>
+                      )}
+                      {m.contextWindow && (
+                        <span className="model-context-badge">
+                          {formatTokens(m.contextWindow)}
+                        </span>
+                      )}
+                      {isSelected && <span className="selected-check" aria-hidden="true">✓</span>}
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+
+  const stopButton = isBusy && (
+    <button
+      type="button"
+      id={stopId}
+      hidden={secondaryControlsHidden}
+      className={`prompt-action-btn btn-cancel${isConfirmingCancel ? ' btn-confirming' : ''}`}
+      onClick={handleCancelClick}
+      title={isConfirmingCancel ? t('prompt.confirm_cancel_title') : t('prompt.stop_title')}
+    >
+      {isConfirmingCancel ? t('prompt.confirm_cancel') : t('action.stop')}
+    </button>
+  );
+
+  const attachmentNotices = (
+    <>
+      {secondaryControlsHidden && pendingAttachmentCount > 0 && (
+        <span className="prompt-attachment-notice" role="status">
+          {t('prompt_controls.attachment_count', { count: pendingAttachmentCount })}
+        </span>
+      )}
+      {attachmentNotice && <span className="prompt-attachment-notice" role="status">{attachmentNotice}</span>}
+    </>
+  );
+
   const selectors = (
     <div id={secondaryControlsId} className="prompt-secondary-controls" hidden={secondaryControlsHidden}>
+      {mobileOptions && stopButton}
       {/* File Attachment Selector */}
       {supportsFiles && (
         <div className="prompt-control-wrapper file-attach-wrapper" ref={fileAttachRef}>
@@ -615,7 +726,6 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
             <svg className="control-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
             </svg>
-            <span className="control-text file-attach-label">{t('prompt_controls.attach_file')}</span>
           </button>
 
           {isFileAttachOpen && (
@@ -864,90 +974,7 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
         )}
       </div>}
 
-      {/* 1.5 Model Selector */}
-      <div className="prompt-control-wrapper model-control-wrapper" ref={modelRef}>
-        <button
-          type="button"
-          className={`prompt-control-btn model-btn ${isChangingModel ? 'loading' : ''}`}
-          onClick={() => {
-            setIsModelOpen(!isModelOpen);
-            setIsProfileOpen(false);
-            setIsFileAttachOpen(false);
-            setIsMcpOpen(false);
-            setIsExtOpen(false);
-            setIsThinkingOpen(false);
-            setIsStatsOpen(false);
-            setIsCloudPopoverOpen(false);
-          }}
-          disabled={!isConnected || isBusy || isChangingModel}
-          aria-expanded={isModelOpen}
-          aria-haspopup="listbox"
-          aria-label={activeModelName}
-          title={activeModelName}
-        >
-          <svg className="control-icon" viewBox="0 0 16 16" width="13" height="13" fill="currentColor" aria-hidden="true">
-            <path d="M8 1a2 2 0 0 1 2 2v1h3.5a1.5 1.5 0 0 1 1.5 1.5v7a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 1 12.5v-7A1.5 1.5 0 0 1 2.5 4H6V3a2 2 0 0 1 2-2zm-2 4H2.5a.5.5 0 0 0-.5.5v7a.5.5 0 0 0 .5.5h11a.5.5 0 0 0 .5-.5v-7a.5.5 0 0 0-.5-.5H10v1a1 1 0 0 1-2 0V5H6V4zm2-2a1 1 0 0 0-1 1v1h2V3a1 1 0 0 0-1-1z" />
-            <circle cx="5.5" cy="8.5" r="1" />
-            <circle cx="10.5" cy="8.5" r="1" />
-          </svg>
-          <span className="control-text model-name">{compactModelName}</span>
-        </button>
-
-        {isModelOpen && (
-          <div className="prompt-popover model-popover" role="listbox" aria-label={t('prompt_controls.available_models')}>
-            {availableModels.length > 5 && (
-              <PopoverSearchBar
-                placeholder={t('prompt_controls.search_models_placeholder')}
-                value={modelFilter}
-                onChange={setModelFilter}
-                clearAriaLabel={t('sidebar.clear_search')}
-                autoFocus
-              />
-            )}
-            <div className="model-list">
-              {filteredModels.length === 0 ? (
-                <div className="model-empty-item">{t('prompt_controls.no_models_found')}</div>
-              ) : (
-                filteredModels.map((m) => {
-                  const isSelected = m.id === activeModelId;
-                  const fullName = m.name || m.id || '';
-                  const displayName =
-                    fullName.length > 20 ? `${fullName.slice(0, 20)}...` : fullName;
-                  return (
-                    <button
-                      key={`${m.provider}-${m.id}`}
-                      type="button"
-                      className={`model-option ${isSelected ? 'selected' : ''}`}
-                      role="option"
-                      aria-selected={isSelected}
-                      onClick={() => void handleModelClick(m)}
-                      title={fullName}
-                    >
-                      <div className="model-option-main">
-                        <span className="model-option-name" title={fullName}>{displayName}</span>
-                        {m.provider && <span className="model-provider-badge">{m.provider}</span>}
-                      </div>
-                      <div className="model-option-meta">
-                        {m.reasoning && (
-                          <span className="model-feature-badge reasoning" title={t('prompt_controls.reasoning_supported')}>
-                            ⚡
-                          </span>
-                        )}
-                        {m.contextWindow && (
-                          <span className="model-context-badge">
-                            {formatTokens(m.contextWindow)}
-                          </span>
-                        )}
-                        {isSelected && <span className="selected-check" aria-hidden="true">✓</span>}
-                      </div>
-                    </button>
-                  );
-                })
-              )}
-            </div>
-          </div>
-        )}
-      </div>
+      {!mobileOptions && modelSelector}
 
       {/* 2. Thinking / Reasoning Level Selector */}
       {supportsReasoning && (
@@ -1543,18 +1570,7 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
 
   return (
     <div ref={toolbarRef} className="prompt-controls-bar" role="toolbar" aria-label={t('prompt_controls.toolbar_aria')}>
-      {isBusy && (
-        <button
-          type="button"
-          id={stopId}
-          hidden={secondaryControlsHidden}
-          className={`prompt-action-btn btn-cancel${isConfirmingCancel ? ' btn-confirming' : ''}`}
-          onClick={handleCancelClick}
-          title={isConfirmingCancel ? t('prompt.confirm_cancel_title') : t('prompt.stop_title')}
-        >
-          {isConfirmingCancel ? t('prompt.confirm_cancel') : t('action.stop')}
-        </button>
-      )}
+      {!mobileOptions && stopButton}
       {(!isBusy || canSend) && (
         <button
           type="submit"
@@ -1567,6 +1583,17 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
           {t(isBusy ? 'action.queue' : 'action.send')}
         </button>
       )}
+      {mobileOptions && modelSelector}
+      {mobileOptions && contextMeter}
+      {!mobileOptions && attachmentNotices}
+      {!mobileOptions && selectors}
+      {showGentleFire && (
+        <span className="prompt-gentle-mode" role="status" aria-label="Gentle" aria-describedby={gentleModeTooltipId} tabIndex={0}>
+          <span className="prompt-gentle-emoji" aria-hidden="true">🔥</span>
+          <span className="prompt-gentle-label" aria-hidden="true">Gentle</span>
+          <span className="prompt-gentle-tooltip" id={gentleModeTooltipId} role="tooltip">{displayedGentleMode}</span>
+        </span>
+      )}
       {mobileOptions && (
         <button
           type="button"
@@ -1576,24 +1603,11 @@ export const PromptControls: React.FC<PromptControlsProps> = ({
           aria-controls={[secondaryControlsId, ...(isBusy ? [stopId] : []), ...mobileOptions.relatedIds].join(' ')}
           onClick={mobileOptions.lockedOpen ? undefined : mobileOptions.onToggle}
         >
-          {t('prompt_controls.more_options')}
+          {t('prompt_controls.more')}
         </button>
       )}
-      {mobileOptions && contextMeter}
-      {secondaryControlsHidden && pendingAttachmentCount > 0 && (
-        <span className="prompt-attachment-notice" role="status">
-          {t('prompt_controls.attachment_count', { count: pendingAttachmentCount })}
-        </span>
-      )}
-      {attachmentNotice && <span className="prompt-attachment-notice" role="status">{attachmentNotice}</span>}
-      {selectors}
-      {showGentleFire && (
-        <span className="prompt-gentle-mode" role="status" aria-label="Gentle" aria-describedby={gentleModeTooltipId} tabIndex={0}>
-          <span className="prompt-gentle-emoji" aria-hidden="true">🔥</span>
-          <span className="prompt-gentle-label" aria-hidden="true">Gentle</span>
-          <span className="prompt-gentle-tooltip" id={gentleModeTooltipId} role="tooltip">{displayedGentleMode}</span>
-        </span>
-      )}
+      {mobileOptions && attachmentNotices}
+      {mobileOptions && selectors}
     </div>
   );
 };

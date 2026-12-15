@@ -295,6 +295,8 @@ test('S1–S2 the web viewer displays literal notices and only the active known 
 
     for (const width of [1280, 390]) {
       await page.setViewportSize({ width, height: 720 });
+      await toolbar.getByRole('button', { name: 'More', exact: true })
+        .waitFor({ state: width <= 768 ? 'visible' : 'detached' });
       const context = toolbar.locator('.stats-btn');
       assert.doesNotMatch(await context.textContent() ?? '', /%/);
       assert.equal(await context.locator('.context-mini-bar').count(), 0);
