@@ -28,7 +28,7 @@ Trigger: risk item 3 (async exported handler), item 4 (child lifecycle). Scope i
 
 | ID | Specs | Route | Status | Evidence |
 |---|---|---|---|---|
-| T1 | S1, S2 | delegated | in progress | pending |
+| T1 | S1, S2 | delegated | done | RED 75f1595; GREEN a4dc8d9 |
 
 ## Log
 
@@ -37,3 +37,5 @@ Trigger: risk item 3 (async exported handler), item 4 (child lifecycle). Scope i
 - D1. Choice: stream NUL-delimited git status with UTF-8 chunk handling and rename-source state; retain short metadata probes and existing workspace rebasing. Alternatives: grow maxBuffer or hide errors. Rationale: paths.ts:846 loses changes at 1 MiB. Keep arrays for successful IPC; discard failed scan data and signal statusUnavailable?: true to FileTree, rendering a localized message there, not a tab redesign.
 - D2. Choice: real web IPC JSON and actual cached FileTree / sidebar rendering on a synthetic repository. Alternatives: assert only counts or use live VPS. Rationale: cover transport and rendered values without deployment. Existing tests directly calling the handler must await it. Avoid edits to pending branch pagination, download and split chat work.
 - RED 75f15950e386264f6d1b1ad711584c47aef53731: 34 pass, 3 fail (0/55616 paths, missing message, missing flag); both original HEAD production and local fallback. Slice starts 28af044; earlier web-split-chat commits are outside this feature.
+- GREEN a4dc8d9: 134/134 scoped tests, both TypeScript checks and diff --check passed. Scoped gate S1.1/S2.1 COMPLIANT, exit 0. Full response checked via real Git, loopback HTTP, JSON, React static sidebar rendering (not browser mounting). Stalled-child injection passed at 10082 ms after correcting the probe launcher and NUL escaping. No deployment.
+- Independent review: no blocker; verifier could not repeat test bodies (Windows SystemRoot, then missing explicit tsconfig); relied on gate for execution. Snapshot c5159f67-71bd-4a5d-aaae-9ac1fc25c4dd at .gentle-sdd-snapshots/gentle-sdd-snapshots-auYJiD/{base,candidate,runtime} cleaned after review. Slice 28af044..a4dc8d9 includes moved classification code; exclude earlier split-chat commits from feature review.
