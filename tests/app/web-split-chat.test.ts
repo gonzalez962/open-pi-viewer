@@ -106,6 +106,7 @@ async function fixture(t: TestContext, native = false, savedProjects = projects,
   const sequences = new Map<string, number>();
   const completed = new Map<string, ReturnType<typeof assistant>[]>();
   const delayedB = gate();
+  let heldConnect: { project: Project; name: string; reply: ReturnType<typeof gate> } | undefined;
   let holdB = false;
   let pendingProfile: ReturnType<typeof gate> | undefined;
   let pendingSpeech: ReturnType<typeof gate> | undefined;
@@ -117,6 +118,7 @@ async function fixture(t: TestContext, native = false, savedProjects = projects,
   let storage = { version: 1, projects: registry, connectConfig: config, uiPreferences: fixturePreferences };
   t.after(async () => {
     delayedB.resolve();
+    heldConnect?.reply.resolve();
     pendingProfile?.resolve();
     pendingSpeech?.resolve();
     await context.close();
@@ -144,6 +146,12 @@ async function fixture(t: TestContext, native = false, savedProjects = projects,
       case 'update_viewer_storage_key': storage = { ...storage, [String(payload.key)]: payload.value }; return storage;
       case 'connect': {
         const p = owner();
+        const held = heldConnect;
+        if (held?.project === p) {
+          await held.reply.wait;
+          active.set(p.id, held.name);
+          heldConnect = undefined;
+        }
         const state = snapshot(p, active.get(p.id)!);
         const messages = [...state.messages, ...(completed.get(state.runtimeId) ?? [])];
         return { ...state, model: features.projectControls ? baseModel : state.model,
@@ -363,7 +371,7 @@ async function fixture(t: TestContext, native = false, savedProjects = projects,
   await sidebar(page).getByText(title(a), { exact: true }).waitFor();
   assert.deepEqual(diagnostics, []);
 
-  async function emit(project: Project, payload: Record<string, unknown>) {
+  async function emit(project: Project, payload: Record<string, unknown>, event = 'pi://event') {
     const { cwd, sessionId, sessionFile, runtimeId } = session(project, active.get(project.id));
     const sequence = (sequences.get(runtimeId) ?? 0) + 1;
     sequences.set(runtimeId, sequence);
@@ -372,13 +380,18 @@ async function fixture(t: TestContext, native = false, savedProjects = projects,
       completed.set(runtimeId, [...(completed.get(runtimeId) ?? []), message]);
     }
     await page.evaluate(frame => (window as any).fixtureFrame(frame), {
-      event: 'pi://event', payload: { ...payload, sessionId }, runtime: { cwd, sessionFile, runtimeId, sequence },
+      event, payload: { ...payload, sessionId }, runtime: { cwd, sessionFile, runtimeId, sequence },
     });
   }
   const sent = () => calls.filter(call => call.cmd === 'send_prompt').map(({ args }) => args.payload!);
   const cancelled = () => calls.filter(call => call.cmd === 'abort' || call.cmd === 'disconnect');
   return {
     page, calls, sent, cancelled, turns, emit,
+    holdConnect: (project: Project, name: string) => {
+      const reply = gate();
+      heldConnect = { project, name, reply };
+      return reply.resolve;
+    },
     holdBList: () => { holdB = true; },
     releaseBList: () => { holdB = false; delayedB.resolve(); },
     holdProfile: () => { pendingProfile = gate(); },
@@ -461,6 +474,54 @@ async function submit(page: Page, action: () => Promise<void>) {
   const { result } = await response.json();
   assert.deepEqual(result, { accepted: true, id: response.request().postDataJSON().args.payload.id });
 }
+
+test('Merge S1.1: a deferred single-web reconnect never sends the draft to another session', { timeout: 45_000 }, async t => {
+  const { page, sent, emit, holdConnect } = await fixture(t, false, projects, { projectControls: true });
+  const scope = main(page);
+  const composer = prompt(scope);
+  const message = draft(a);
+  const attachment = 'reconnect-draft.txt';
+  const attached = scope.getByText(attachment, { exact: true });
+  const offline = () => scope.getByText('Offline: sending a prompt reconnects first', { exact: true }).waitFor();
+  await composer.fill(message);
+  await scope.locator('input[type=file]').setInputFiles({ name: attachment, mimeType: 'text/plain', buffer: Buffer.from('fixture') });
+  await attached.waitFor();
+  await emit(a, { state: 'disconnected' }, 'pi://status-change');
+  await offline();
+
+  const recoverArchive = holdConnect(a, 'archive');
+  const [reconnect] = await Promise.all([
+    page.waitForRequest(req => ipcCommand(req, 'connect')),
+    composer.press('Enter'),
+  ]);
+  assert.equal(await composer.inputValue(), message);
+  assert.equal(await attached.isVisible(), true);
+  assert.deepEqual(sent(), []);
+  recoverArchive();
+  assert.equal((await reconnect.response())?.ok(), true);
+  await scope.getByText(history(a, 'archive'), { exact: true }).waitFor();
+  const archive = {
+    optimisticMessages: await scope.getByText(message, { exact: true }).count(),
+    draft: await composer.inputValue(), attachment: await attached.count(),
+  };
+
+  // The ordinary Retry button can still hydrate a different saved session.
+  await emit(a, { state: 'disconnected' }, 'pi://status-change');
+  await offline();
+  const recoverOriginal = holdConnect(a, 'initial');
+  const [retry] = await Promise.all([
+    page.waitForRequest(req => ipcCommand(req, 'connect')),
+    page.getByRole('button', { name: 'Retry', exact: true }).click(),
+  ]);
+  recoverOriginal();
+  assert.equal((await retry.response())?.ok(), true);
+  await scope.getByText(history(a), { exact: true }).waitFor();
+  assert.deepEqual({ sent: sent().map(item => item.message), archive,
+    original: { draft: await composer.inputValue(), attachment: await attached.count() },
+  }, { sent: [], archive: { optimisticMessages: 0, draft: '', attachment: 0 },
+    original: { draft: message, attachment: 1 },
+  });
+});
 
 const toolbar = (scope: Locator) => scope.getByRole('toolbar', { name: 'Prompt controls and session context', exact: true });
 const button = (scope: Locator, name: string | RegExp) => scope.getByRole('button', { name, exact: typeof name === 'string' });

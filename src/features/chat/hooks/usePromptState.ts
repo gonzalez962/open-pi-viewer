@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import {
   abortPi,
   sendPromptPi,
+  type PromptSessionTarget,
   type WebTurnTarget,
 } from '@infra/bridge';
 import { isWebShim } from '@infra/web-oauth-access';
@@ -51,6 +52,19 @@ function buildHelpMarkdown(
   ].join('\n');
 }
 
+export interface PromptConversation {
+  projectId: string | null;
+  sessionId: string | null;
+  epoch?: number;
+  target: WebTurnTarget | null;
+}
+
+export type PromptReloadOutcome = ReloadOutcome | { status: 'success'; conversation: PromptConversation };
+export type PromptReloadRequest = Extract<ReloadRequest, { status: 'busy' }> | {
+  status: 'started';
+  result: Promise<PromptReloadOutcome>;
+};
+
 type PromptDrafts = Map<string, {
   prompt: string;
   attachedFiles: AttachedFile[];
@@ -77,6 +91,16 @@ export interface UsePromptStateOptions {
    * idle send; the two are mutually exclusive since `isReadyToSend` requires `!isBusy`.
    */
   canQueue: boolean;
+  /**
+   * True when the session is offline but a reconnect can be started (not already
+   * connecting or resetting). A prompt sent in this state reconnects first, then sends.
+   */
+  canReconnect?: boolean;
+  /**
+   * The session shown on screen. Prompts and aborts are aimed at it explicitly so a
+   * connect made for another project cannot redirect them.
+   */
+  sessionTarget?: PromptSessionTarget | null;
   pendingPromptId: string | null;
   dispatch: React.Dispatch<ProjectChatAction>;
   /**
@@ -101,7 +125,7 @@ export interface UsePromptStateOptions {
    * flow as the header's Retry button (`App.tsx`'s `requestRetry`). Returns 'busy' when a
    * connection/reset is already in progress, otherwise the started attempt's real outcome.
    */
-  onReload: () => ReloadRequest;
+  onReload: (forPrompt?: boolean) => PromptReloadRequest;
   /**
    * Exports the loaded conversation (Issue #59's "/export" client command).
    * Receives the trailing arguments (e.g. "" for default md, "md", "json", or invalid args).
@@ -126,7 +150,7 @@ export interface UsePromptStateOptions {
 }
 
 export interface PromptDispatchPlan {
-  action: 'client_command' | 'send_prompt' | 'blocked';
+  action: 'client_command' | 'send_prompt' | 'reconnect_then_send' | 'blocked';
   commandId?: string;
   args?: string;
 }
@@ -135,7 +159,8 @@ export interface PromptDispatchPlan {
  * Pure decision planner for prompt submission dispatch:
  * - Rejects empty inputs.
  * - Recognizes '/export' locally regardless of attached files (preserving drafts).
- * - Enforces standard readiness guards (blocked offline; permitted when idle ready or busy with queueing).
+ * - Enforces standard readiness guards (permitted when idle ready or busy with queueing).
+ * - Offline, a prompt reconnects first when a reconnect can start; client commands stay blocked.
  * - Preserves existing dispatch behavior for all other commands and messages.
  */
 export function planPromptDispatch({
@@ -143,12 +168,14 @@ export function planPromptDispatch({
   hasAttachments,
   isReadyToSend,
   canQueue,
+  canReconnect = false,
   commands = COMMANDS,
 }: {
   prompt: string;
   hasAttachments: boolean;
   isReadyToSend: boolean;
   canQueue: boolean;
+  canReconnect?: boolean;
   commands?: readonly CommandSpec[];
 }): PromptDispatchPlan {
   const trimmed = prompt.trim();
@@ -175,7 +202,7 @@ export function planPromptDispatch({
   }
 
   if (!isReadyToSend && !canQueue) {
-    return { action: 'blocked' };
+    return { action: canReconnect ? 'reconnect_then_send' : 'blocked' };
   }
 
   return { action: 'send_prompt' };
@@ -195,6 +222,8 @@ export function usePromptState({
   isReadyToSend,
   isBusy,
   canQueue,
+  canReconnect = false,
+  sessionTarget = null,
   pendingPromptId,
   dispatch,
   pinAndJumpToBottom,
@@ -210,14 +239,17 @@ export function usePromptState({
   const web = isWebShim();
   const localDrafts = usePromptDrafts();
   const [drafts, setDrafts] = draftsState ?? localDrafts;
-  const draftKey = JSON.stringify([projectId, sessionId, web ? turnTarget?.sessionFile : undefined]);
+  const target: WebTurnTarget | null = turnTarget ?? sessionTarget;
+  const conversation: PromptConversation = { projectId, sessionId, epoch: conversationEpoch, target };
+  const draftKey = JSON.stringify([projectId, sessionId, web ? target?.sessionFile : undefined]);
   const draft = drafts.get(draftKey);
   const prompt = draft?.prompt ?? '';
   const attachedFiles = draft?.attachedFiles ?? [];
-  const route = (action: ChatAction) => {
-    if (!web || !projectId) return dispatch(action);
-    dispatch({ ...action, targetProjectId: projectId, conversation: {
-      sessionId, sessionFile: turnTarget?.sessionFile, runtimeId: turnTarget?.runtimeId, epoch: conversationEpoch,
+  const route = (action: ChatAction, owner = conversation) => {
+    if (!web || !owner.projectId) return dispatch(action);
+    dispatch({ ...action, targetProjectId: owner.projectId, conversation: {
+      sessionId: owner.sessionId, sessionFile: owner.target?.sessionFile,
+      runtimeId: owner.target?.runtimeId, epoch: owner.epoch,
     } });
   };
   const stillOwnsConversation = useCallback(() => !web || !projectId || !isConversationCurrent ||
@@ -381,11 +413,51 @@ export function usePromptState({
       hasAttachments,
       isReadyToSend,
       canQueue,
+      canReconnect,
       commands,
     });
 
     if (plan.action === 'blocked') {
       return;
+    }
+
+    // Offline: reconnect the same way Retry does, then send. The draft stays until the
+    // reconnect succeeds, and nothing is dispatched earlier because the session hydration
+    // that follows a reconnect replaces the transcript.
+    let sendOwner = conversation;
+    if (plan.action === 'reconnect_then_send') {
+      const notify = (notice: ReloadNotice) =>
+        route({
+          type: 'ADD_SYSTEM_MESSAGE',
+          payload: { content: translate(language, notice.key, notice.params) },
+        });
+      const request = onReload(true);
+      if (request.status === 'busy') {
+        notify(describeReloadOutcome(request));
+        return;
+      }
+      const outcome = await request.result.catch(
+        (err: unknown): ReloadOutcome => ({
+          status: 'error',
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+      if (outcome.status !== 'success') {
+        notify(describeReloadOutcome(outcome));
+        return;
+      }
+      // A web retry can hydrate another saved session. Adopt a new runtime only
+      // for the project, session ID and file that own the submitted draft.
+      if ('conversation' in outcome) {
+        const recovered = outcome.conversation;
+        if (recovered.projectId !== projectId || (web && (
+          recovered.sessionId !== sessionId || recovered.target?.sessionFile !== target?.sessionFile
+        ))) return;
+        sendOwner = recovered;
+      } else {
+        if (web) return;
+        sendOwner = { ...conversation, target: null };
+      }
     }
 
     if (plan.action === 'client_command' && plan.commandId) {
@@ -394,7 +466,9 @@ export function usePromptState({
       return;
     }
 
-    if (web && !turnTarget) return;
+    const stillOwnsSend = () => !web || !sendOwner.projectId || !isConversationCurrent ||
+      isConversationCurrent(sendOwner.projectId, sendOwner.sessionId, sendOwner.epoch ?? 0, sendOwner.target?.runtimeId);
+    if (web && (!sendOwner.target || !stillOwnsSend())) return;
 
     const defaultAttachmentText = attachedFiles.some((f) => f.type === 'image')
       ? '(see attached image)'
@@ -416,7 +490,7 @@ export function usePromptState({
         message: trimmed || defaultAttachmentText,
         images: imageAttachments.length > 0 ? imageAttachments : undefined,
       },
-    });
+    }, sendOwner);
 
     const textFiles = attachedFiles.filter((f) => f.type === 'text' && f.content !== undefined);
     let messageToSend = trimmed;
@@ -440,8 +514,9 @@ export function usePromptState({
     }
 
     const clearedDraft = { prompt: '', attachedFiles: [] };
-    setDrafts(previous => new Map(previous).set(draftKey, clearedDraft));
-    pinAndJumpToBottom();
+    setDrafts(previous => previous.get(draftKey) === draft ? new Map(previous).set(draftKey, clearedDraft) : previous);
+    // Rehydration already restores the web viewport; the single shell may now show another project.
+    if (!web || plan.action !== 'reconnect_then_send') pinAndJumpToBottom();
 
     try {
       const res = await sendPromptPi(
@@ -450,11 +525,11 @@ export function usePromptState({
         imageAttachments.length > 0 ? imageAttachments : undefined,
         undefined,
         queuing ? 'steer' : undefined,
-        web ? turnTarget : undefined
+        sendOwner.target
       );
-      if (web && !stillOwnsConversation()) return;
+      if (web && !stillOwnsSend()) return;
       if (web && res.id !== reqId) {
-        route({ type: 'WEB_PROMPT_UNKNOWN', payload: { id: reqId } });
+        route({ type: 'WEB_PROMPT_UNKNOWN', payload: { id: reqId } }, sendOwner);
         return;
       }
       // An RPC-handled submission is reconciled by its session-scoped activity event,
@@ -463,14 +538,14 @@ export function usePromptState({
         route({
           type: 'PROMPT_ACCEPTED',
           payload: { id: res.id },
-        });
+        }, sendOwner);
       }
     } catch (err: unknown) {
-      if (web && !stillOwnsConversation()) return;
+      if (web && !stillOwnsSend()) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (web && ((err instanceof Error && err.name === 'WebIpcDeliveryUnknown') ||
           /^(Timeout waiting for response to prompt|Subprocess terminated for request|Backend response missing required request ID)/.test(msg))) {
-        route({ type: 'WEB_PROMPT_UNKNOWN', payload: { id: reqId } });
+        route({ type: 'WEB_PROMPT_UNKNOWN', payload: { id: reqId } }, sendOwner);
         return;
       }
       if (web) {
@@ -480,21 +555,21 @@ export function usePromptState({
       route({
         type: queuing ? 'QUEUED_PROMPT_REJECTED' : 'PROMPT_REJECTED',
         payload: { id: reqId, error: msg, ...(web ? { recoverable: true } : {}) },
-      });
+      }, sendOwner);
     }
   };
 
   const handleAbort = async () => {
-    if (!isBusy || (web && (!turnTarget || !stillOwnsConversation()))) return;
+    if (!isBusy || (web && (!target || !stillOwnsConversation()))) return;
     const targetPromptId = pendingPromptId;
     route({ type: 'ABORT_CLICKED' });
     try {
-      await abortPi(undefined, web ? turnTarget : undefined);
+      await abortPi(undefined, target);
       // Web Pi's scoped settlement is authoritative; a late abort ACK must not
       // finalize an unrelated or newer turn. Native still uses its legacy cleanup.
     } catch (err) {
-      if (web && sessionId && turnTarget) route({ type: 'WEB_COMMAND_NOTICE', payload: {
-        sessionId, sessionFile: turnTarget.sessionFile, content: err instanceof Error ? err.message : String(err),
+      if (web && sessionId && target) route({ type: 'WEB_COMMAND_NOTICE', payload: {
+        sessionId, sessionFile: target.sessionFile, content: err instanceof Error ? err.message : String(err),
       } });
     } finally {
       if (!web) route({ type: 'ABORT_COMPLETED', payload: { promptId: targetPromptId } });

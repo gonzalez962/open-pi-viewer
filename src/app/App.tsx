@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import {
   getCustomProvidersPi,
   disconnectPi,
@@ -122,7 +123,7 @@ import {
   updateWindowTitle,
 } from '@infra/icon-status';
 import type { ConnectConfig, ConnectResult } from '@core/types/connection';
-import { buildCommandCatalog, filterVisibleCommands, type ReloadRequest } from '@core/commands';
+import { buildCommandCatalog, filterVisibleCommands } from '@core/commands';
 import { useWorkspaceView } from '@features/workspace/hooks/useWorkspaceView';
 import { normalizeWorkspaceKey } from '@features/workspace/workspace-cache';
 import { useChatScroll } from '@features/chat/hooks/useChatScroll';
@@ -153,7 +154,7 @@ import {
   wasProjectPathRemoved,
 } from '@features/projects/projects';
 import { useSessions } from '@features/sessions/hooks/useSessions';
-import { usePromptDrafts, usePromptState } from '@features/chat/hooks/usePromptState';
+import { usePromptDrafts, usePromptState, type PromptConversation, type PromptReloadOutcome, type PromptReloadRequest } from '@features/chat/hooks/usePromptState';
 import { useConversationExport } from '@features/chat/hooks/useConversationExport';
 import { ExportToast } from '@features/chat/components/ExportToast';
 import { resolveExportTitle } from '@features/chat/conversation-export';
@@ -202,6 +203,10 @@ export const App: React.FC = () => {
   const draftsState = usePromptDrafts();
   const paneStartups = useRef(new Map<string, StartupManager>());
   const paneStartupOptions = useRef<UseConnectionOptions | null>(null);
+  const promptReconnects = useRef(new Map<string, {
+    isOriginCurrent: () => boolean;
+    conversation?: PromptConversation;
+  }>());
   useEffect(() => {
     const startups = paneStartups.current;
     return () => {
@@ -222,6 +227,9 @@ export const App: React.FC = () => {
     (!isWebShim() || Boolean(state.sessionFile && !state.isSwitchingSession));
   const isReadyToSend = composerReady && !isBusy;
   const canQueue = composerReady && isBusy;
+  // Offline with nothing in flight: sending a prompt reconnects first (same flow as Retry).
+  const canReconnectOnSend = canRetryConnection(state.connectionStatus) && !state.isResetting &&
+    (!isWebShim() || !state.isSwitchingSession);
   const { isHighContext } = calculateContextMetrics(state.sessionStats, state.modelInfo, state.availableModels);
 
   // Separate Settings draft state for connection configuration. settingsDraft's initial
@@ -312,7 +320,9 @@ export const App: React.FC = () => {
         targetProjectId = projectsRegistryRef.current.activeProjectId ?? undefined;
       }
 
-      if (targetProjectId) {
+      const promptReconnect = targetProjectId ? promptReconnects.current.get(targetProjectId) : undefined;
+      if (promptReconnect && !promptReconnect.isOriginCurrent()) return;
+      if (targetProjectId && !promptReconnect) {
         const targetState = multiProjectStateRef.current.projects[targetProjectId];
         if (
           res.activity === undefined &&
@@ -343,7 +353,7 @@ export const App: React.FC = () => {
       const hydrated = hydrateChatMessages(res.messages ?? []);
       const streaming = isWebShim() && res.streamingMessage && typeof res.streamingMessage === 'object'
         ? convertRpcMessageToChatMessage(res.streamingMessage as Record<string, unknown>, -1) : null;
-      dispatch({
+      const hydrate = () => dispatch({
         type: 'SESSION_READY',
         targetProjectId,
         payload: {
@@ -364,6 +374,19 @@ export const App: React.FC = () => {
               : 'Connected to fresh session',
         },
       });
+      if (promptReconnect && targetProjectId) {
+        // The awaiting submit must see the reducer's new session and epoch before it sends.
+        flushSync(hydrate);
+        const current = multiProjectStateRef.current.projects[targetProjectId];
+        if (current?.isHydrated && !current.isResetting && !current.isSwitchingSession &&
+          res.canonicalCwd && res.sessionFile && current.sessionFile === res.sessionFile &&
+          current.sessionId === res.sessionId && current.agentActivity !== 'busy') {
+          promptReconnect.conversation = {
+            projectId: targetProjectId, sessionId: current.sessionId, epoch: current.conversationEpoch,
+            target: { cwd: res.canonicalCwd, sessionFile: res.sessionFile, runtimeId: current.runtimeId },
+          };
+        }
+      } else hydrate();
       restorePendingExtensionPrompts({
         cwd: res.canonicalCwd,
         sessionId: res.sessionId,
@@ -379,6 +402,8 @@ export const App: React.FC = () => {
         : undefined;
       const targetProjectId = matched?.id;
       if (isWebShim() && !targetProjectId && cfg?.workingDirectory && wasProjectPathRemoved(projectsRegistryRef.current, cfg.workingDirectory)) return;
+      const promptReconnect = targetProjectId ? promptReconnects.current.get(targetProjectId) : undefined;
+      if (promptReconnect && !promptReconnect.isOriginCurrent()) return;
       dispatch({
         type: 'CONNECT_FAIL',
         targetProjectId,
@@ -916,11 +941,28 @@ export const App: React.FC = () => {
   // Explicit retry without replaying prompts. Reports whether a new attempt was started
   // (or one was already running) and, when started, the attempt's real outcome - used by
   // the "/reload" slash command (Issue #9 T6) to tell the user whether it worked.
-  const requestRetry = (): ReloadRequest => {
-    if (isConnecting || state.isResetting) return { status: 'busy' };
-    dispatch({ type: 'CLEAR_ERROR' });
+  const requestRetry = (forPrompt = false): PromptReloadRequest => {
     const projectId = projectsRegistry.activeProjectId;
-    return { status: 'started', result: layout && projectId ? getPaneStartup(projectId).retry(contextConfig) : retryConnection(contextConfig) };
+    if (isConnecting || state.isResetting || (projectId && promptReconnects.current.has(projectId))) return { status: 'busy' };
+    const begin = () => {
+      dispatch({ type: 'CLEAR_ERROR', ...(isWebShim() && projectId ? { targetProjectId: projectId } : {}) });
+      return layout && projectId ? getPaneStartup(projectId).retry(contextConfig) : retryConnection(contextConfig);
+    };
+    if (!forPrompt || !isWebShim()) return { status: 'started', result: begin() };
+    if (!projectId || state.isSwitchingSession) return { status: 'busy' };
+    const pending = {
+      isOriginCurrent: () => {
+        const current = multiProjectStateRef.current.projects[projectId];
+        return !current?.isResetting && !current?.isSwitchingSession &&
+          isConversationCurrent(projectId, state.sessionId, state.conversationEpoch ?? 0, state.runtimeId);
+      },
+      conversation: undefined as PromptConversation | undefined,
+    };
+    promptReconnects.current.set(projectId, pending);
+    return { status: 'started', result: begin().then((outcome): PromptReloadOutcome => {
+      if (outcome.status !== 'success') return outcome;
+      return pending.conversation ? { ...outcome, conversation: pending.conversation } : { status: 'cancelled' };
+    }).finally(() => { promptReconnects.current.delete(projectId); }) };
   };
 
   const handleRetry = () => {
@@ -998,6 +1040,8 @@ export const App: React.FC = () => {
   // command dispatcher it now owns needs onReload (handleRetry) and onNewConversation
   // (useSessions.handleNewConversation), both declared just above. `pinAndJumpToBottom` is
   // T5a's scroll primitive, injected here rather than imported by the hook itself.
+  const promptCanReconnect = !layout && canReconnectOnSend && isConfigReady(contextConfig) &&
+    (!isWebShim() || Boolean(projectsRegistry.activeProjectId));
   const {
     prompt,
     setPrompt,
@@ -1020,6 +1064,7 @@ export const App: React.FC = () => {
     isReadyToSend,
     isBusy,
     canQueue,
+    canReconnect: promptCanReconnect,
     pendingPromptId: state.pendingPromptId,
     dispatch,
     pinAndJumpToBottom,
@@ -2217,7 +2262,9 @@ export const App: React.FC = () => {
                         ? t('prompt.hint_hydrating')
                         : isConnecting
                           ? t('prompt.hint_connecting')
-                          : t('prompt.hint_disabled')}
+                          : promptCanReconnect
+                            ? t('prompt.hint_reconnect_on_send')
+                            : t('prompt.hint_disabled')}
                 </span>
               )}
             </div>
@@ -2248,16 +2295,18 @@ export const App: React.FC = () => {
                       ? t('prompt.placeholder_resetting')
                       : !state.isHydrated && isConnected
                         ? t('prompt.placeholder_hydrating')
-                        : state.connectionStatus === 'error'
-                          ? t('prompt.placeholder_error')
-                          : !isConnected
-                            ? t('prompt.placeholder_offline')
-                            : isBusy
-                              ? t('prompt.placeholder_busy')
-                              : t('prompt.hint_ready')
+                        : promptCanReconnect
+                          ? t('prompt.placeholder_reconnect_on_send')
+                          : state.connectionStatus === 'error'
+                            ? t('prompt.placeholder_error')
+                            : !isConnected
+                              ? t('prompt.placeholder_offline')
+                              : isBusy
+                                ? t('prompt.placeholder_busy')
+                                : t('prompt.hint_ready')
                 }
-                disabled={!isReadyToSend && !canQueue}
-                aria-disabled={!isReadyToSend && !canQueue}
+                disabled={!isReadyToSend && !canQueue && !promptCanReconnect}
+                aria-disabled={!isReadyToSend && !canQueue && !promptCanReconnect}
                 aria-describedby={isReadyToSend ? undefined : "prompt-status-hint"}
                 rows={3}
               />
@@ -2306,7 +2355,7 @@ export const App: React.FC = () => {
               isHighContext={isHighContext}
               isConnected={isConnected}
               isBusy={isBusy}
-              canSend={(isReadyToSend || canQueue) && (prompt.trim().length > 0 || attachedFiles.length > 0)}
+              canSend={(isReadyToSend || canQueue || promptCanReconnect) && (prompt.trim().length > 0 || attachedFiles.length > 0)}
               attachedFiles={attachedFiles}
               onAttachFiles={addAttachedFiles}
               onAbort={handleAbort}

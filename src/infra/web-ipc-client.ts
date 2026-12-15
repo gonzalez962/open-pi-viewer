@@ -212,6 +212,23 @@ export function initWebIpcClient(): void {
     closeEvents();
   });
 
+  // A backgrounded tab, a sleeping device or a network change can kill the stream
+  // without an error event, so missed events (such as the end of a turn) never
+  // arrive. Reopen it when the page comes back: its onopen refreshes every attached
+  // session from a live snapshot. A stream closed for re-authentication stays closed.
+  const resyncEvents = (): void => {
+    if (sse) connectEvents();
+  };
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') resyncEvents();
+    });
+  }
+  window.addEventListener('pageshow', (event) => {
+    if ((event as PageTransitionEvent).persisted) resyncEvents();
+  });
+  window.addEventListener('online', resyncEvents);
+
   window.addEventListener('pi:oauth-authorized', (event) => {
     const ready = (event as CustomEvent<{ ready?: () => void }>).detail?.ready;
     connectEvents(ready);
@@ -277,7 +294,14 @@ export function initWebIpcClient(): void {
       if (cmd === 'new_session' && payload?.workingDirectory === undefined && selectionCwd) {
         args = { ...args, payload: { ...payload, workingDirectory: selectionCwd } };
       }
-      if ((cmd === 'send_prompt' || (cmd === 'abort' && foreground !== uncertainAbortForeground)) && foreground &&
+      if (cmd === 'send_prompt' && typeof payload?.sessionFile === 'string' && payload.sessionFile &&
+        typeof payload.cwd === 'string' && payload.cwd && payload.runtimeId === undefined) {
+        // Canonicalize a session-only prompt without repairing a crossed or partial target.
+        const { cwd, sessionFile } = payload;
+        const attached = [...attachedSessions.values()].find(({ payload: binding }) =>
+          binding.sessionFile === sessionFile && isSameProjectPath(binding.workingDirectory, cwd));
+        if (attached) args = { ...args, payload: { ...payload, cwd: attached.payload.workingDirectory } };
+      } else if ((cmd === 'send_prompt' || (cmd === 'abort' && foreground !== uncertainAbortForeground)) && foreground &&
         payload?.cwd === undefined && payload?.sessionFile === undefined && payload?.runtimeId === undefined) {
         // Only legacy calls with no target inherit the foreground binding.
         args = { ...args, payload: { ...payload, ...foreground } };

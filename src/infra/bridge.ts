@@ -317,9 +317,7 @@ export interface PromptImageAttachment {
 export type PromptStreamingBehavior = 'steer' | 'followUp';
 
 /** Exact web session binding; a runtime ID pins commands to one running Pi. */
-export interface WebTurnTarget {
-  cwd: string;
-  sessionFile: string;
+export interface WebTurnTarget extends PromptSessionTarget {
   runtimeId?: string;
 }
 
@@ -328,6 +326,18 @@ export interface SendPromptPayload {
   message: string;
   images?: PromptImageAttachment[];
   streamingBehavior?: PromptStreamingBehavior;
+  /** Web only: project directory of the session the prompt belongs to. */
+  cwd?: string;
+  /** Web only: session file the prompt belongs to. */
+  sessionFile?: string;
+  /** Web only: the running Pi instance the prompt belongs to. */
+  runtimeId?: string;
+}
+
+/** The session a prompt or abort is aimed at: the one shown on screen. */
+export interface PromptSessionTarget {
+  cwd: string;
+  sessionFile: string;
 }
 
 export interface SendPromptArgs {
@@ -342,7 +352,8 @@ export function buildSendPromptArgs(
   id: string,
   message: string,
   images?: PromptImageAttachment[],
-  streamingBehavior?: PromptStreamingBehavior
+  streamingBehavior?: PromptStreamingBehavior,
+  target?: WebTurnTarget | null
 ): SendPromptArgs {
   return {
     payload: {
@@ -350,6 +361,8 @@ export function buildSendPromptArgs(
       message,
       ...(images && images.length > 0 ? { images } : {}),
       ...(streamingBehavior ? { streamingBehavior } : {}),
+      ...(target ? { cwd: target.cwd, sessionFile: target.sessionFile } : {}),
+      ...(target?.runtimeId !== undefined ? { runtimeId: target.runtimeId } : {}),
     },
   };
 }
@@ -367,7 +380,7 @@ export async function sendPromptPi(
     | (<T>(cmd: string, args?: Record<string, unknown>) => Promise<T>),
   invokeFnParam?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>,
   streamingBehavior?: PromptStreamingBehavior,
-  target?: WebTurnTarget
+  target?: WebTurnTarget | null
 ): Promise<SendPromptResult> {
   let images: PromptImageAttachment[] | undefined;
   let invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke;
@@ -386,12 +399,11 @@ export async function sendPromptPi(
     throw new Error('Desktop runtime unavailable: cannot send prompt outside Tauri');
   }
 
-  if (target && !isWebShim()) throw new Error('Explicit turn targets require the web viewer');
-  const args = buildSendPromptArgs(id, message, images, streamingBehavior);
-  const result = await invokeFn<SendPromptResult>(
-    'send_prompt',
-    target ? { payload: { ...args.payload, ...target } } : args as unknown as Record<string, unknown>
-  );
+  const web = isWebShim();
+  if (!web && target?.runtimeId !== undefined) throw new Error('Explicit turn targets require the web viewer');
+  // Only the web bridge routes by session; desktop keeps its own active session.
+  const args = buildSendPromptArgs(id, message, images, streamingBehavior, web ? target : null);
+  const result = await invokeFn<SendPromptResult>('send_prompt', args as unknown as Record<string, unknown>);
 
   if (!result || typeof result !== 'object' || !result.id) {
     throw new Error('Backend response missing required request ID');
@@ -441,14 +453,15 @@ export async function sendExtensionUiResponsePi(
  */
 export async function abortPi(
   invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> = invoke,
-  target?: WebTurnTarget
+  target?: WebTurnTarget | null
 ): Promise<void> {
-  if (target && !isWebShim()) throw new Error('Explicit turn targets require the web viewer');
+  const web = isWebShim();
+  if (!web && target?.runtimeId !== undefined) throw new Error('Explicit turn targets require the web viewer');
   if (!isTauri() && invokeFn === invoke) {
     return;
   }
 
-  if (target) await invokeFn('abort', { payload: target });
+  if (web && target) await invokeFn('abort', { payload: target });
   else await invokeFn('abort');
 }
 

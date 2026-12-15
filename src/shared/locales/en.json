@@ -552,6 +552,8 @@
   "prompt.hint_ready": "Enter to send, Shift+Enter for newline",
   "prompt.hint_connecting": "Starting Pi RPC process...",
   "prompt.hint_disabled": "Disabled: bridge offline or connection failed (Retry or New available)",
+  "prompt.hint_reconnect_on_send": "Offline: sending a prompt reconnects first",
+  "prompt.placeholder_reconnect_on_send": "Offline. Send a prompt to reconnect, or click Retry...",
 
   "prompt.placeholder_connecting": "Starting Pi RPC bridge; prompt input will enable automatically...",
   "prompt.placeholder_resetting": "Starting new conversation...",
