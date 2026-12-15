@@ -984,6 +984,14 @@
   padding-top: 2px;
 }
 
+.prompt-options-toggle {
+  margin-inline-start: auto;
+}
+
+.prompt-options-toggle ~ .prompt-attachment-notice {
+  flex-basis: 100%;
+}
+
 .prompt-gentle-mode {
   display: inline-flex;
   align-items: center;
@@ -1020,7 +1028,6 @@
   display: contents;
 }
 
-.prompt-controls-bar > .btn-cancel[hidden],
 .prompt-attachments-list[hidden] {
   display: none;
 }
@@ -3057,10 +3064,6 @@
   justify-content: center;
 }
 
-.file-attach-label {
-  display: none;
-}
-
 .file-attach-popover {
   min-width: 240px;
 }
@@ -4369,7 +4372,7 @@
     gap: 6px;
   }
 
-  .prompt-controls-bar .prompt-control-btn > .control-icon,
+  .prompt-controls-bar .prompt-control-btn:not(.file-attach-btn) > .control-icon,
   .thinking-btn > .control-icon-emoji,
   .model-feature-badge.reasoning,
   .permission-alert-emoji,
@@ -4416,13 +4419,7 @@
   }
 
   .prompt-control-btn.file-attach-btn {
-    inline-size: auto;
-    block-size: auto;
-    padding: 4px 8px;
-  }
-
-  .file-attach-label {
-    display: inline;
+    --attach-size: 30px;
   }
 
   .model-name {
@@ -4518,7 +4515,7 @@
   }
 
   .prompt-control-btn.file-attach-btn {
-    padding: 3px 6px;
+    --attach-size: 28px;
   }
 
   .model-name {

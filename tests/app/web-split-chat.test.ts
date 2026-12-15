@@ -533,7 +533,7 @@ const contextButton = (scope: Locator, p: Project) => button(toolbar(scope), new
 const mic = (scope: Locator) => scope.getByRole('button').and(scope.locator('.prompt-mic-btn'));
 
 async function expandPaneOptions(page: Page) {
-  for (const p of projects) await button(toolbar(pane(page, p)), 'More options').click();
+  for (const p of projects) await button(toolbar(pane(page, p)), 'More').click();
 }
 
 async function splitReady(page: Page) {
@@ -866,17 +866,28 @@ async function horizontallyReachable(locator: Locator) {
 }
 
 async function accessibleComposer(page: Page, scope: Locator, p: Project) {
-  const optionsButton = button(toolbar(scope), 'More options');
+  const optionsButton = button(toolbar(scope), 'More');
   if (await optionsButton.count()) {
     assert.equal(await optionsButton.getAttribute('aria-expanded'), 'false');
     const controlled = (await optionsButton.getAttribute('aria-controls'))?.split(' ') ?? [];
     assert.ok(controlled.length > 0);
     for (const id of controlled) assert.equal(await page.locator(`[id=${JSON.stringify(id)}]`).count(), 1);
     assert.equal(await button(toolbar(scope), 'Attach').count(), 0);
+    await horizontallyReachable(button(toolbar(scope), baseModel.name));
     await horizontallyReachable(contextButton(scope, p));
+    const positionInToolbar = () => optionsButton.evaluate(el => {
+      const button = el.getBoundingClientRect();
+      const toolbar = el.closest('.prompt-controls-bar')!.getBoundingClientRect();
+      return [toolbar.right - button.right, button.top - toolbar.top];
+    });
+    const collapsedPosition = await positionInToolbar();
     await optionsButton.focus();
     await page.keyboard.press('Enter');
     assert.equal(await optionsButton.getAttribute('aria-expanded'), 'true');
+    assert.deepEqual(await positionInToolbar(), collapsedPosition);
+    const attach = button(toolbar(scope), 'Attach');
+    await attach.waitFor();
+    assert.ok((await attach.boundingBox())!.y > (await optionsButton.boundingBox())!.y);
   }
   const entries = [
     [button(toolbar(scope), 'Attach'), page.getByRole('menu').filter({ hasText: 'Select file type' }), 'menu'],
@@ -1016,7 +1027,7 @@ test('Wide split panes toggle mobile prompt options independently', async t => {
   await splitReady(page);
   const bars = projects.map(project => toolbar(pane(page, project)));
   for (const bar of bars) await bar.waitFor();
-  const toggles = bars.map(bar => button(bar, 'More options'));
+  const toggles = bars.map(bar => button(bar, 'More'));
   const expanded = () => Promise.all(toggles.map(toggle => toggle.getAttribute('aria-expanded')));
   const attachments = () => Promise.all(bars.map(bar => button(bar, 'Attach').count()));
   assert.deepEqual(await Promise.all(toggles.map(toggle => toggle.count())), [1, 1]);
@@ -1121,7 +1132,7 @@ test('S2.1 review: the first Escape dismisses pane A close confirmation over an 
   const { page, sent, cancelled } = await fixture(t, false, projects, { projectControls: true });
   await preparePaneClose(page);
   const left = pane(page, a);
-  await button(toolbar(left), 'More options').click();
+  await button(toolbar(left), 'More').click();
   const profiles = page.getByRole('listbox', { name: 'Profiles', exact: true });
   await openPopup(page, profileButton(left), profiles, true);
   await profiles.getByRole('option', { name: profileName(a), exact: true }).waitFor();

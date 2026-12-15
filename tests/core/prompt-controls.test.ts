@@ -658,7 +658,7 @@ test('PopoverSearchBar: uses default clearAriaLabel when omitted', () => {
   assert.strictEqual(clearBtn.props['aria-label'], 'Clear search');
 });
 
-test('PromptControls: renders an Attach icon and mobile label with the same name and menu when supported', () => {
+test('PromptControls: renders the icon-only Attach trigger with the same name and menu when supported', () => {
   const modelWithFiles: ModelInfo = {
     id: 'claude-3-5-sonnet',
     provider: 'anthropic',
@@ -691,7 +691,7 @@ test('PromptControls: renders an Attach icon and mobile label with the same name
   assert.match(trigger[0], /aria-haspopup="menu"/);
   assert.match(trigger[0], /title="prompt_controls\.attach_file_title"/);
   assert.match(trigger[1], /<svg[^>]*aria-hidden="true"/);
-  assert.match(trigger[1], /class="control-text file-attach-label">prompt_controls\.attach_file<\/span>/);
+  assert.equal(trigger[1].replace(/<[^>]+>/g, ''), '');
   assert.ok(markup.includes('file-attach-wrapper'));
 });
 

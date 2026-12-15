@@ -386,13 +386,32 @@ test('Disabled audio recording keeps the mobile prompt microphone absent', () =>
   assert.equal(await mic.count(), 0);
 }));
 
-test('The mobile toolbar uses text instead of SVG icons and keeps Attach usable', () => withViewer(async page => {
+test('On mobile Attach keeps the only toolbar SVG and Model is usable before opening More', () => withViewer(async page => {
   await page.addStyleTag({ path: 'src/features/chat/chat.css' });
   const attach = page.getByRole('button', { name: 'Attach', exact: true });
   const toolbar = page.locator('.prompt-controls-bar');
-  for (const width of [1200, 768, 480]) {
+  const modelButton = toolbar.getByRole('button', { name: model.name, exact: true });
+  for (const width of [1200, 768, 480, 390]) {
     await page.setViewportSize({ width, height: 800 });
-    if (width <= 768) await page.locator('.prompt-options-toggle').click();
+    const more = toolbar.getByRole('button', { name: 'More', exact: true });
+    if (width <= 768) {
+      assert.equal(await more.getAttribute('aria-expanded'), 'false');
+      const positionInToolbar = () => more.evaluate(el => {
+        const button = el.getBoundingClientRect();
+        const bar = el.closest('.prompt-controls-bar')!.getBoundingClientRect();
+        return [button.right - bar.right, button.top - bar.top];
+      });
+      await modelButton.click();
+      await toolbar.getByRole('listbox', { name: 'Available models' }).waitFor();
+      await page.keyboard.press('Escape');
+      assert.equal(await modelButton.getAttribute('aria-expanded'), 'false');
+      assert.equal(await modelButton.evaluate(el => el === document.activeElement), true);
+      const collapsedPosition = await positionInToolbar();
+      await more.click();
+      await attach.waitFor();
+      assert.deepEqual(await positionInToolbar(), collapsedPosition);
+      assert.ok((await attach.boundingBox())!.y > (await more.boundingBox())!.y);
+    }
     await attach.waitFor();
     const layout = await attach.evaluate(button => {
       const { width, height } = button.getBoundingClientRect();
@@ -401,19 +420,19 @@ test('The mobile toolbar uses text instead of SVG icons and keeps Attach usable'
     });
     const icons = toolbar.locator('.prompt-control-btn > svg:visible');
     assert.ok(layout.width > 0);
+    assert.equal(layout.width, layout.height);
+    assert.deepEqual([layout.paddingLeft, layout.paddingRight], ['0px', '0px']);
+    assert.equal(await attach.locator('svg').isVisible(), true);
+    assert.equal(await attach.innerText(), '');
     if (width > 768) {
-      assert.equal(layout.width, layout.height);
-      assert.deepEqual([layout.paddingLeft, layout.paddingRight], ['0px', '0px']);
-      assert.equal(await attach.locator('svg').isVisible(), true);
-      assert.equal(await attach.innerText(), '');
       assert.ok(await icons.count() > 1);
     } else {
-      assert.equal(await attach.innerText(), 'Attach');
-      assert.equal(await icons.count(), 0);
+      assert.equal(await icons.count(), 1);
+      assert.equal(await modelButton.isVisible(), true);
       await attach.click();
       assert.equal(await attach.getAttribute('aria-expanded'), 'true');
       await page.keyboard.press('Escape');
-      await page.locator('.prompt-options-toggle').click();
+      await more.click();
     }
   }
 }));
